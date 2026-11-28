@@ -4,6 +4,7 @@
 package secrets
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -111,7 +112,35 @@ var (
 	ErrNotRegular  = errors.New("secret source is not a regular file")
 )
 
-const maxSecretBytes = 64 << 10
+const (
+	maxSecretBytes     = 64 << 10
+	maxPrivateKeyBytes = 256 << 10
+)
+
+// ReadPrivateKeyFile reads raw TLS private key bytes from path. It opens once
+// and stats the open handle (avoiding stat/open TOCTOU), requires a regular
+// file, enforces mode 0600 or stricter on Unix-like systems, bounds the read to
+// maxPrivateKeyBytes (256 KiB), and rejects empty or whitespace-only files with
+// ErrEmpty. Returned errors name the path and failed check, never file bytes.
+func ReadPrivateKeyFile(path string) ([]byte, error) {
+	f, err := openSecretFile(path, "TLS private key file")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close() // read-only handle
+
+	b, err := io.ReadAll(io.LimitReader(f, maxPrivateKeyBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read TLS private key file %q: %w", path, err)
+	}
+	if len(b) > maxPrivateKeyBytes {
+		return nil, fmt.Errorf("TLS private key file %q: %w", path, ErrTooLarge)
+	}
+	if len(bytes.TrimSpace(b)) == 0 {
+		return nil, fmt.Errorf("TLS private key file %q: %w", path, ErrEmpty)
+	}
+	return b, nil
+}
 
 // FromFile reads a credential from path. It opens first and stats the open handle
 // (avoiding stat/open TOCTOU), requires a regular file, enforces mode 0600 or

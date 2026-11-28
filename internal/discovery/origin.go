@@ -25,10 +25,11 @@ func ParseOrigin(hit string) (string, error) {
 }
 
 // ParseEndpointOrigin extracts a canonical scheme://host origin from raw for
-// http, https, ws, wss, and stdio endpoints. HTTP(S) and WS(S) URLs require a
-// non-empty hostname and no userinfo. Stdio endpoints must begin with stdio://,
-// reject userinfo, and return "stdio://" + host or "stdio://local" when host is
-// empty. Errors never embed raw URL strings that could contain credentials.
+// http, https, ws, wss, grpc, grpcs, and stdio endpoints. HTTP(S), WS(S), and
+// gRPC(S) URLs require a non-empty hostname and no userinfo. Stdio endpoints
+// must begin with stdio://, reject userinfo, and return "stdio://" + host or
+// "stdio://local" when host is empty. Errors never embed raw URL strings that
+// could contain credentials.
 func ParseEndpointOrigin(raw string) (string, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -42,7 +43,7 @@ func ParseEndpointOrigin(raw string) (string, error) {
 		return "", errors.New("endpoint URL must not contain embedded userinfo")
 	}
 	switch u.Scheme {
-	case "http", "https", "ws", "wss":
+	case "http", "https", "ws", "wss", "grpc", "grpcs":
 		if u.Host == "" || u.Hostname() == "" {
 			return "", fmt.Errorf("endpoint URL with %s scheme must include a host", u.Scheme)
 		}
@@ -56,7 +57,7 @@ func ParseEndpointOrigin(raw string) (string, error) {
 		}
 		return "stdio://" + u.Host, nil
 	default:
-		return "", errors.New("endpoint URL must use http, https, ws, wss, or stdio scheme")
+		return "", errors.New("endpoint URL must use http, https, ws, wss, grpc, grpcs, or stdio scheme")
 	}
 }
 
@@ -66,6 +67,8 @@ func endpointSchemeFamily(origin string) string {
 		return "http"
 	case strings.HasPrefix(origin, "ws://"), strings.HasPrefix(origin, "wss://"):
 		return "ws"
+	case strings.HasPrefix(origin, "grpc://"), strings.HasPrefix(origin, "grpcs://"):
+		return "grpc"
 	case strings.HasPrefix(origin, "stdio://"):
 		return "stdio"
 	default:
@@ -76,8 +79,8 @@ func endpointSchemeFamily(origin string) string {
 // ParseTargets splits comma-separated target URLs, trims whitespace, rejects
 // empty entries, validates each entry with ParseEndpointOrigin, enforces a
 // homogeneous scheme family across the pool (http/https together, ws/wss
-// together, and at most one stdio target), and deduplicates entries while
-// preserving first-seen order.
+// together, grpc/grpcs together, and at most one stdio target), and
+// deduplicates entries while preserving first-seen order.
 func ParseTargets(raw string) ([]string, error) {
 	parts := strings.Split(raw, ",")
 	targets := make([]string, 0, len(parts))
@@ -203,10 +206,10 @@ func PathOf(raw string) string {
 }
 
 // DomainFromURL extracts a filesystem-safe host[-port] identifier from hit,
-// supporting http(s)://, ws(s)://, stdio://, and comma-separated multi-target
-// pools (sanitizing the first target host and appending "-pool" when more than
-// one target is specified). Path separators, traversal sequences, and
-// unexpected characters are stripped.
+// supporting http(s)://, ws(s)://, grpc(s)://, stdio://, and comma-separated
+// multi-target pools (sanitizing the first target host and appending "-pool"
+// when more than one target is specified). Path separators, traversal
+// sequences, and unexpected characters are stripped.
 func DomainFromURL(hit string) string {
 	first := strings.TrimSpace(hit)
 	isPool := false
@@ -239,7 +242,7 @@ func DomainFromURL(hit string) string {
 	} else {
 		host = first
 		lower := strings.ToLower(host)
-		for _, prefix := range []string{"https://", "http://", "wss://", "ws://", "stdio://"} {
+		for _, prefix := range []string{"https://", "http://", "wss://", "ws://", "grpcs://", "grpc://", "stdio://"} {
 			if strings.HasPrefix(lower, prefix) {
 				host = host[len(prefix):]
 				break

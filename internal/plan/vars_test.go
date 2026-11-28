@@ -488,3 +488,39 @@ func FuzzLookupJSONPath(f *testing.F) {
 		}
 	})
 }
+
+func TestVarStore_Render_EdgeCasesAndBounds(t *testing.T) {
+	// Nil VarStore renders plain text, unescapes \{{, invokes built-in generators, and fails closed on unset vars.
+	var nilVS *VarStore
+	if got, err := nilVS.Render("plain \\{{lit}} ${ENV}", nil); err != nil || got != "plain {{lit}} ${ENV}" {
+		t.Fatalf("nilVS.Render plain = (%q, %v)", got, err)
+	}
+	if got, err := nilVS.Render("{{lower \"ABC\"}}", nil); err != nil || got != "abc" {
+		t.Fatalf("nilVS.Render generator = (%q, %v)", got, err)
+	}
+	if _, err := nilVS.Render("{{unset_var}}", nil); err == nil {
+		t.Fatal("nilVS.Render unset var expected error")
+	}
+
+	// RenderAny handles map[any]any, map[string]string, []byte, nil containers, and depth limit.
+	vs := NewVarStore()
+	_ = vs.Set("x", "ok")
+	in := map[any]any{
+		"s":    "{{x}}",
+		"m":    map[string]string{"k": "{{upper \"hi\"}}"},
+		"b":    []byte("raw"),
+		"nilM": map[string]any(nil),
+	}
+	outAny, err := vs.RenderAny(in, nil)
+	if err != nil {
+		t.Fatalf("RenderAny: %v", err)
+	}
+	out := outAny.(map[any]any)
+	if out["s"] != "ok" || out["m"].(map[string]string)["k"] != "HI" || string(out["b"].([]byte)) != "raw" {
+		t.Fatalf("RenderAny mismatch: %+v", out)
+	}
+	out["b"].([]byte)[0] = 'X'
+	if string(in["b"].([]byte)) != "raw" {
+		t.Fatal("RenderAny aliased []byte")
+	}
+}

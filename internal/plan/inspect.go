@@ -224,6 +224,77 @@ func InspectResponse(in ResponseInput) (PageEvidence, []string) {
 	return p, links
 }
 
+// InspectPoll reports whether a polled response satisfies all expectations
+// configured on poll (WantStatus, WantBody, and WantJSON).
+//
+// When WantStatus is empty, non-zero HTTP status codes must match 2xx; when
+// status == 0 (non-HTTP protocols), at least one WantBody or WantJSON check
+// must be configured and pass.
+func InspectPoll(poll *PlanPoll, status int, _ http.Header, body []byte) bool {
+	if poll == nil {
+		return true
+	}
+	if !poll.WantStatus.IsEmpty() {
+		if !poll.WantStatus.Matches(status) {
+			return false
+		}
+	} else if status != 0 {
+		if !poll.WantStatus.Matches(status) {
+			return false
+		}
+	} else if len(poll.WantBody) == 0 && len(poll.WantJSON) == 0 {
+		return false
+	}
+
+	for _, wb := range poll.WantBody {
+		if wb.Contains != "" && !bytes.Contains(body, []byte(wb.Contains)) {
+			return false
+		}
+		if wb.NotContains != "" && bytes.Contains(body, []byte(wb.NotContains)) {
+			return false
+		}
+	}
+
+	for _, ej := range poll.WantJSON {
+		if ok, _ := evaluateJSONExpectation(body, ej); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// InspectGRPCCode compares an observed gRPC status code name against want
+// (defaulting to "OK" when want is empty). Both values are normalized against
+// canonical gRPC code names (supporting both SCREAMING_SNAKE_CASE and Go
+// codes.Code.String() forms).
+func InspectGRPCCode(want, got string) CheckResult {
+	wantTrim := strings.TrimSpace(want)
+	if wantTrim == "" {
+		wantTrim = "OK"
+	}
+	wantCanon, okWant := canonicalGRPCCode(wantTrim)
+	if !okWant {
+		wantCanon = strings.ToUpper(wantTrim)
+	}
+
+	gotTrim := strings.TrimSpace(got)
+	gotCanon, okGot := canonicalGRPCCode(gotTrim)
+	if !okGot {
+		gotCanon = strings.ToUpper(gotTrim)
+	}
+	gotDisplay := gotCanon
+	if gotDisplay == "" {
+		gotDisplay = "(empty)"
+	}
+
+	passed := okWant && okGot && wantCanon == gotCanon
+	return CheckResult{
+		Name:   "grpc-code",
+		Passed: passed,
+		Detail: secrets.ScrubText(fmt.Sprintf("received %s (want %s)", discovery.Clip(gotDisplay, 64), discovery.Clip(wantCanon, 64))),
+	}
+}
+
 func evaluateJSONExpectation(body []byte, j ExpectJSON) (bool, string) {
 	if !json.Valid(body) {
 		return false, "response body is not valid JSON"

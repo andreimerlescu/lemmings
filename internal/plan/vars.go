@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/andreimerlescu/lemmings/v2/internal/discovery"
 )
 
 // Bounds for per-lemming runtime variable extraction and interpolation (R3).
@@ -245,6 +247,397 @@ func (vs *VarStore) interpolateAnyDepth(v any, depth int) (any, error) {
 	default:
 		return v, nil
 	}
+}
+
+// Render expands {{...}} expressions in s using variables in vs, data feeders
+// in ctx.Feeds, and built-in generators in a single left-to-right pass so
+// substituted values are NEVER re-expanded (S9).
+//
+// Resolution rules inside {{...}} (after trimming surrounding whitespace):
+//   - feed.<name>.<col>: looks up ctx.Feeds[name][col]
+//   - gen.<name> [args...]: invokes the named built-in generator unconditionally
+//   - bare <name>: checks vs.Get(name) first for 100% backwards compatibility,
+//     else invokes EvalGenerator if <name> is a registered built-in generator
+//   - <name> <args...>: invokes EvalGenerator(name, args, ctx)
+//
+// Escaped \{{ emits literal {{, startup ${ENV_VAR} references are left
+// untouched, output size is bounded at maxInterpolatedBytes (R3), and unknown
+// or unset references fail closed without echoing secret values (S5, S7).
+func (vs *VarStore) Render(s string, ctx *EvalContext) (string, error) {
+	if !strings.Contains(s, "{{") {
+		return s, nil
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	n := len(s)
+	for i := 0; i < n; {
+		if s[i] == '\\' && i+2 < n && s[i+1] == '{' && s[i+2] == '{' {
+			if b.Len()+2 > maxInterpolatedBytes {
+				return "", fmt.Errorf("rendered string exceeds maximum size of %d bytes", maxInterpolatedBytes)
+			}
+			b.WriteString("{{")
+			i += 3
+			continue
+		}
+		if s[i] == '{' && i+1 < n && s[i+1] == '{' {
+			// Preserve outer '{' in JSON triple braces like {"nested":{{{id}}}}.
+			if i+2 < n && s[i+2] == '{' {
+				if b.Len()+1 > maxInterpolatedBytes {
+					return "", fmt.Errorf("rendered string exceeds maximum size of %d bytes", maxInterpolatedBytes)
+				}
+				b.WriteByte('{')
+				i++
+				continue
+			}
+			closeIdx, ok := findTemplateClose(s, i+2)
+			if !ok {
+				return "", errors.New("unclosed template expression")
+			}
+			inner := s[i+2 : closeIdx]
+			val, _, err := evalTemplateExpr(inner, vs, ctx, false)
+			if err != nil {
+				return "", err
+			}
+			if b.Len()+len(val) > maxInterpolatedBytes {
+				return "", fmt.Errorf("rendered string exceeds maximum size of %d bytes", maxInterpolatedBytes)
+			}
+			b.WriteString(val)
+			i = closeIdx + 2
+			continue
+		}
+		if b.Len()+1 > maxInterpolatedBytes {
+			return "", fmt.Errorf("rendered string exceeds maximum size of %d bytes", maxInterpolatedBytes)
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String(), nil
+}
+
+// RenderAny recursively deep-copies map[string]any, map[any]any,
+// map[string]string, []any, []string, and []byte values while rendering all
+// string values via Render. Shared plan templates are never mutated (R1).
+func (vs *VarStore) RenderAny(v any, ctx *EvalContext) (any, error) {
+	return vs.renderAnyDepth(v, ctx, 0)
+}
+
+func (vs *VarStore) renderAnyDepth(v any, ctx *EvalContext, depth int) (any, error) {
+	if depth > maxNestingDepth {
+		return nil, fmt.Errorf("nested value exceeds maximum depth of %d", maxNestingDepth)
+	}
+	switch x := v.(type) {
+	case nil:
+		return nil, nil
+	case string:
+		return vs.Render(x, ctx)
+	case map[string]any:
+		if x == nil {
+			return map[string]any(nil), nil
+		}
+		out := make(map[string]any, len(x))
+		for k, elem := range x {
+			val, err := vs.renderAnyDepth(elem, ctx, depth+1)
+			if err != nil {
+				return nil, fmt.Errorf("field %q: %w", k, err)
+			}
+			out[k] = val
+		}
+		return out, nil
+	case map[any]any:
+		if x == nil {
+			return map[any]any(nil), nil
+		}
+		out := make(map[any]any, len(x))
+		for k, elem := range x {
+			val, err := vs.renderAnyDepth(elem, ctx, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = val
+		}
+		return out, nil
+	case map[string]string:
+		if x == nil {
+			return map[string]string(nil), nil
+		}
+		out := make(map[string]string, len(x))
+		for k, elem := range x {
+			val, err := vs.Render(elem, ctx)
+			if err != nil {
+				return nil, fmt.Errorf("field %q: %w", k, err)
+			}
+			out[k] = val
+		}
+		return out, nil
+	case []any:
+		if x == nil {
+			return []any(nil), nil
+		}
+		out := make([]any, len(x))
+		for i, elem := range x {
+			val, err := vs.renderAnyDepth(elem, ctx, depth+1)
+			if err != nil {
+				return nil, fmt.Errorf("index %d: %w", i, err)
+			}
+			out[i] = val
+		}
+		return out, nil
+	case []string:
+		if x == nil {
+			return []string(nil), nil
+		}
+		out := make([]string, len(x))
+		for i, elem := range x {
+			val, err := vs.Render(elem, ctx)
+			if err != nil {
+				return nil, fmt.Errorf("index %d: %w", i, err)
+			}
+			out[i] = val
+		}
+		return out, nil
+	case []byte:
+		return slices.Clone(x), nil
+	default:
+		return v, nil
+	}
+}
+
+type templateToken struct {
+	val    string
+	quoted bool
+}
+
+// findTemplateClose finds the index of the closing "}}" starting from start,
+// skipping over single- and double-quoted string literals inside the expression.
+func findTemplateClose(s string, start int) (int, bool) {
+	var quote byte
+	n := len(s)
+	for i := start; i < n; i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == '\\' && i+1 < n {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			continue
+		}
+		if c == '}' && i+1 < n && s[i+1] == '}' {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+func tokenizeTemplateExpr(s string) ([]templateToken, error) {
+	var toks []templateToken
+	n := len(s)
+	i := 0
+	for i < n {
+		for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		if s[i] == '"' || s[i] == '\'' {
+			q := s[i]
+			i++
+			var sb strings.Builder
+			closed := false
+			for i < n {
+				c := s[i]
+				if c == '\\' && i+1 < n {
+					next := s[i+1]
+					switch next {
+					case 'n':
+						sb.WriteByte('\n')
+					case 'r':
+						sb.WriteByte('\r')
+					case 't':
+						sb.WriteByte('\t')
+					case '\\', '"', '\'':
+						sb.WriteByte(next)
+					default:
+						sb.WriteByte('\\')
+						sb.WriteByte(next)
+					}
+					i += 2
+					continue
+				}
+				if c == q {
+					i++
+					closed = true
+					break
+				}
+				sb.WriteByte(c)
+				i++
+			}
+			if !closed {
+				return nil, errors.New("unclosed quote in template expression")
+			}
+			toks = append(toks, templateToken{val: sb.String(), quoted: true})
+			continue
+		}
+		start := i
+		for i < n && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' {
+			if s[i] == '"' || s[i] == '\'' {
+				return nil, errors.New("unexpected quote in template token")
+			}
+			i++
+		}
+		toks = append(toks, templateToken{val: s[start:i]})
+	}
+	return toks, nil
+}
+
+func parseFeedRef(ref string) (feedName, col string, err error) {
+	rest := strings.TrimPrefix(ref, "feed.")
+	feedName, col, ok := strings.Cut(rest, ".")
+	if !ok || !isEnvVarName(feedName) || col == "" {
+		return "", "", fmt.Errorf("invalid feeder reference %q (expected feed.<name>.<column>)", discovery.Clip(ref, 64))
+	}
+	return feedName, col, nil
+}
+
+func validateTemplateExprSyntax(inner string) error {
+	trimmed := strings.TrimSpace(inner)
+	if trimmed == "" {
+		return errors.New("empty template expression")
+	}
+	toks, err := tokenizeTemplateExpr(trimmed)
+	if err != nil {
+		return err
+	}
+	if len(toks) == 0 {
+		return errors.New("empty template expression")
+	}
+	head := toks[0]
+	if head.quoted {
+		return errors.New("template expression must start with a variable, feeder, or generator name")
+	}
+	if strings.HasPrefix(head.val, "feed.") {
+		if len(toks) > 1 {
+			return errors.New("feeder reference does not accept arguments")
+		}
+		_, _, err := parseFeedRef(head.val)
+		return err
+	}
+	if strings.HasPrefix(head.val, "gen.") {
+		genName := strings.TrimPrefix(head.val, "gen.")
+		if !isRegisteredGenerator(genName) {
+			return fmt.Errorf("unknown generator %q", discovery.Clip(genName, 64))
+		}
+		return nil
+	}
+	if len(toks) == 1 {
+		if !isEnvVarName(head.val) && !isRegisteredGenerator(head.val) {
+			return fmt.Errorf("invalid template expression %q", discovery.Clip(head.val, 64))
+		}
+		return nil
+	}
+	if !isRegisteredGenerator(head.val) {
+		return fmt.Errorf("unknown generator %q", discovery.Clip(head.val, 64))
+	}
+	return nil
+}
+
+func evalTemplateExpr(inner string, vs *VarStore, ctx *EvalContext, missingAsAbsent bool) (string, bool, error) {
+	trimmed := strings.TrimSpace(inner)
+	if trimmed == "" {
+		return "", false, errors.New("empty template expression")
+	}
+	toks, err := tokenizeTemplateExpr(trimmed)
+	if err != nil {
+		return "", false, err
+	}
+	if len(toks) == 0 {
+		return "", false, errors.New("empty template expression")
+	}
+	head := toks[0]
+	if head.quoted {
+		return "", false, errors.New("template expression must start with a variable, feeder, or generator name")
+	}
+
+	if strings.HasPrefix(head.val, "feed.") {
+		if len(toks) > 1 {
+			return "", false, errors.New("feeder reference does not accept arguments")
+		}
+		feedName, col, err := parseFeedRef(head.val)
+		if err != nil {
+			return "", false, err
+		}
+		if ctx == nil || ctx.Feeds == nil {
+			if missingAsAbsent {
+				return "", false, nil
+			}
+			return "", false, fmt.Errorf("feeder %q is not loaded", feedName)
+		}
+		row, ok := ctx.Feeds[feedName]
+		if !ok {
+			if missingAsAbsent {
+				return "", false, nil
+			}
+			return "", false, fmt.Errorf("feeder %q is not loaded", feedName)
+		}
+		val, ok := row[col]
+		if !ok {
+			if missingAsAbsent {
+				return "", false, nil
+			}
+			return "", false, fmt.Errorf("feeder %q has no column %q", feedName, col)
+		}
+		return val, true, nil
+	}
+
+	if strings.HasPrefix(head.val, "gen.") {
+		genName := strings.TrimPrefix(head.val, "gen.")
+		args := make([]string, len(toks)-1)
+		for i := 1; i < len(toks); i++ {
+			args[i-1] = toks[i].val
+		}
+		val, err := EvalGenerator(genName, args, ctx)
+		if err != nil {
+			return "", false, err
+		}
+		return val, true, nil
+	}
+
+	if len(toks) == 1 {
+		if val, ok := vs.Get(head.val); ok {
+			return val, true, nil
+		}
+		if isRegisteredGenerator(head.val) {
+			val, err := EvalGenerator(head.val, nil, ctx)
+			if err != nil {
+				return "", false, err
+			}
+			return val, true, nil
+		}
+		if missingAsAbsent && isEnvVarName(head.val) {
+			return "", false, nil
+		}
+		if isEnvVarName(head.val) {
+			return "", false, fmt.Errorf("variable %q is not set", head.val)
+		}
+		return "", false, fmt.Errorf("unknown template expression %q", discovery.Clip(head.val, 64))
+	}
+
+	args := make([]string, len(toks)-1)
+	for i := 1; i < len(toks); i++ {
+		args[i-1] = toks[i].val
+	}
+	val, err := EvalGenerator(head.val, args, ctx)
+	if err != nil {
+		return "", false, err
+	}
+	return val, true, nil
 }
 
 // LookupJSONPath resolves a dotted path such as "result.tools.0.name",

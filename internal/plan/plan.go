@@ -33,6 +33,12 @@ const (
 	minPlanReadBytes     int64 = 1 << 20  // 1 MiB floor
 	maxPlanReadBytes     int64 = 64 << 20 // 64 MiB ceiling
 	planReadBytesPerItem int64 = 4096
+
+	MaxMultipartFileBytes int64 = 8 << 20 // 8 MiB ceiling per multipart file or synthetic bytes part
+	DefaultPollInterval         = 500 * time.Millisecond
+	minPollInterval             = 10 * time.Millisecond
+	maxPollTimeout              = 5 * time.Minute
+	maxRetryAttempts            = 20
 )
 
 var (
@@ -55,6 +61,37 @@ var (
 		"jsonrpc": true,
 		"ws":      true,
 		"sse":     true,
+		"grpc":    true,
+	}
+
+	canonicalGRPCCodes = map[string]string{
+		"OK":                  "OK",
+		"CANCELLED":           "CANCELLED",
+		"CANCELED":            "CANCELLED",
+		"UNKNOWN":             "UNKNOWN",
+		"INVALID_ARGUMENT":    "INVALID_ARGUMENT",
+		"INVALIDARGUMENT":     "INVALID_ARGUMENT",
+		"DEADLINE_EXCEEDED":   "DEADLINE_EXCEEDED",
+		"DEADLINEEXCEEDED":    "DEADLINE_EXCEEDED",
+		"NOT_FOUND":           "NOT_FOUND",
+		"NOTFOUND":            "NOT_FOUND",
+		"ALREADY_EXISTS":      "ALREADY_EXISTS",
+		"ALREADYEXISTS":       "ALREADY_EXISTS",
+		"PERMISSION_DENIED":   "PERMISSION_DENIED",
+		"PERMISSIONDENIED":    "PERMISSION_DENIED",
+		"RESOURCE_EXHAUSTED":  "RESOURCE_EXHAUSTED",
+		"RESOURCEEXHAUSTED":   "RESOURCE_EXHAUSTED",
+		"FAILED_PRECONDITION": "FAILED_PRECONDITION",
+		"FAILEDPRECONDITION":  "FAILED_PRECONDITION",
+		"ABORTED":             "ABORTED",
+		"OUT_OF_RANGE":        "OUT_OF_RANGE",
+		"OUTOFRANGE":          "OUT_OF_RANGE",
+		"UNIMPLEMENTED":       "UNIMPLEMENTED",
+		"INTERNAL":            "INTERNAL",
+		"UNAVAILABLE":         "UNAVAILABLE",
+		"DATA_LOSS":           "DATA_LOSS",
+		"DATALOSS":            "DATA_LOSS",
+		"UNAUTHENTICATED":     "UNAUTHENTICATED",
 	}
 )
 
@@ -731,45 +768,93 @@ func parseStatusCode(s string) (int, error) {
 	return code, nil
 }
 
+// PlanRetry configures bounded per-step retry behavior on transport errors or
+// matching HTTP status codes (E4, R3).
+type PlanRetry struct {
+	Attempts   int            `yaml:"attempts" json:"attempts"`
+	Backoff    *time.Duration `yaml:"backoff,omitempty" json:"backoff,omitempty"`
+	MaxBackoff *time.Duration `yaml:"max-backoff,omitempty" json:"max_backoff,omitempty"`
+	OnStatus   StatusSpec     `yaml:"on-status,omitempty" json:"on_status,omitempty"`
+}
+
+// PlanPoll configures bounded step polling until the response satisfies
+// WantStatus, WantJSON, and WantBody (R3).
+type PlanPoll struct {
+	Timeout    time.Duration  `yaml:"timeout" json:"timeout"`
+	Interval   *time.Duration `yaml:"interval,omitempty" json:"interval,omitempty"`
+	WantStatus StatusSpec     `yaml:"want-status,omitempty" json:"want_status,omitempty"`
+	WantJSON   []ExpectJSON   `yaml:"want-json,omitempty" json:"want_json,omitempty"`
+	WantBody   []ExpectBody   `yaml:"want-body,omitempty" json:"want_body,omitempty"`
+}
+
+// EffectiveInterval returns the configured poll interval, defaulting to
+// DefaultPollInterval (500ms) when unset.
+func (p *PlanPoll) EffectiveInterval() time.Duration {
+	if p == nil || p.Interval == nil {
+		return DefaultPollInterval
+	}
+	return *p.Interval
+}
+
+// MultipartField describes one field or file part in a multipart/form-data
+// request body. Exactly one of Value, File, or Bytes (> 0) must be set.
+type MultipartField struct {
+	Name        string `yaml:"name" json:"name"`
+	Value       string `yaml:"value,omitempty" json:"-"`
+	File        string `yaml:"file,omitempty" json:"file,omitempty"`
+	Filename    string `yaml:"filename,omitempty" json:"filename,omitempty"`
+	ContentType string `yaml:"content-type,omitempty" json:"content_type,omitempty"`
+	Bytes       int64  `yaml:"bytes,omitempty" json:"bytes,omitempty"`
+}
+
 // PlanItem is one ordered HTTP or protocol step in a Plan.
 //
 // PlanItem values returned by ParsePlanYAML/LoadSuite are immutable templates
 // shared across lemming goroutines (R1). Callers interpolating runtime
-// variables into MCPArgs or RPCParams must use VarStore.InterpolateAny to deep-
-// copy before mutating or marshaling.
+// variables into MCPArgs, RPCParams, or GRPCBody must use
+// VarStore.InterpolateAny / VarStore.RenderAny to deep-copy before mutating or
+// marshaling.
 type PlanItem struct {
-	Name            string         `yaml:"name" json:"name"`
-	Path            string         `yaml:"path" json:"path"`
-	Method          string         `yaml:"method,omitempty" json:"method,omitempty"`
-	Protocol        string         `yaml:"protocol,omitempty" json:"protocol,omitempty"`
-	Chill           *time.Duration `yaml:"chill,omitempty" json:"chill,omitempty"`
-	FollowRedirects *bool          `yaml:"follow-redirects,omitempty" json:"follow_redirects,omitempty"`
-	StopOnFail      *bool          `yaml:"stop-on-fail,omitempty" json:"stop_on_fail,omitempty"`
-	WithCookies     []PlanCookie   `yaml:"with-cookies,omitempty" json:"-"`
-	WithHeaders     []PlanHeader   `yaml:"with-headers,omitempty" json:"-"`
-	WithBody        []PlanBody     `yaml:"with-body,omitempty" json:"-"`
-	Body            string         `yaml:"body,omitempty" json:"-"`
-	WantStatus      StatusSpec     `yaml:"want-status,omitempty" json:"want_status,omitempty"`
-	WantHeaders     []ExpectHeader `yaml:"want-headers,omitempty" json:"want_headers,omitempty"`
-	WantCookies     []ExpectCookie `yaml:"want-cookies,omitempty" json:"want_cookies,omitempty"`
-	WantBody        []ExpectBody   `yaml:"want-body,omitempty" json:"want_body,omitempty"`
-	WantContentType string         `yaml:"want-content-type,omitempty" json:"want_content_type,omitempty"`
-	WantTitle       string         `yaml:"want-title,omitempty" json:"want_title,omitempty"`
-	WantSelectors   []string       `yaml:"want-selectors,omitempty" json:"want_selectors,omitempty"`
-	Extract         []PlanExtract  `yaml:"extract,omitempty" json:"extract,omitempty"`
-	WantJSON        []ExpectJSON   `yaml:"want-json,omitempty" json:"want_json,omitempty"`
-	MCPMethod       string         `yaml:"mcp-method,omitempty" json:"mcp_method,omitempty"`
-	MCPTool         string         `yaml:"mcp-tool,omitempty" json:"mcp_tool,omitempty"`
-	MCPArgs         map[string]any `yaml:"mcp-args,omitempty" json:"-"`
-	RPCMethod       string         `yaml:"rpc-method,omitempty" json:"rpc_method,omitempty"`
-	RPCParams       any            `yaml:"rpc-params,omitempty" json:"-"`
-	WSSend          string         `yaml:"ws-send,omitempty" json:"-"`
-	WSExpect        string         `yaml:"ws-expect,omitempty" json:"ws_expect,omitempty"`
-	WSWait          *time.Duration `yaml:"ws-wait,omitempty" json:"ws_wait,omitempty"`
-	WSClose         bool           `yaml:"ws-close,omitempty" json:"ws_close,omitempty"`
-	SSEEvents       int            `yaml:"sse-events,omitempty" json:"sse_events,omitempty"`
-	SSEDuration     *time.Duration `yaml:"sse-duration,omitempty" json:"sse_duration,omitempty"`
-	WantEvent       string         `yaml:"want-event,omitempty" json:"want_event,omitempty"`
+	Name            string           `yaml:"name" json:"name"`
+	Path            string           `yaml:"path" json:"path"`
+	Method          string           `yaml:"method,omitempty" json:"method,omitempty"`
+	Protocol        string           `yaml:"protocol,omitempty" json:"protocol,omitempty"`
+	If              string           `yaml:"if,omitempty" json:"if,omitempty"`
+	Chill           *time.Duration   `yaml:"chill,omitempty" json:"chill,omitempty"`
+	FollowRedirects *bool            `yaml:"follow-redirects,omitempty" json:"follow_redirects,omitempty"`
+	StopOnFail      *bool            `yaml:"stop-on-fail,omitempty" json:"stop_on_fail,omitempty"`
+	Retry           *PlanRetry       `yaml:"retry,omitempty" json:"retry,omitempty"`
+	PollUntil       *PlanPoll        `yaml:"poll-until,omitempty" json:"poll_until,omitempty"`
+	WithCookies     []PlanCookie     `yaml:"with-cookies,omitempty" json:"-"`
+	WithHeaders     []PlanHeader     `yaml:"with-headers,omitempty" json:"-"`
+	WithBody        []PlanBody       `yaml:"with-body,omitempty" json:"-"`
+	Body            string           `yaml:"body,omitempty" json:"-"`
+	Multipart       []MultipartField `yaml:"multipart,omitempty" json:"-"`
+	WantStatus      StatusSpec       `yaml:"want-status,omitempty" json:"want_status,omitempty"`
+	WantHeaders     []ExpectHeader   `yaml:"want-headers,omitempty" json:"want_headers,omitempty"`
+	WantCookies     []ExpectCookie   `yaml:"want-cookies,omitempty" json:"want_cookies,omitempty"`
+	WantBody        []ExpectBody     `yaml:"want-body,omitempty" json:"want_body,omitempty"`
+	WantContentType string           `yaml:"want-content-type,omitempty" json:"want_content_type,omitempty"`
+	WantTitle       string           `yaml:"want-title,omitempty" json:"want_title,omitempty"`
+	WantSelectors   []string         `yaml:"want-selectors,omitempty" json:"want_selectors,omitempty"`
+	Extract         []PlanExtract    `yaml:"extract,omitempty" json:"extract,omitempty"`
+	WantJSON        []ExpectJSON     `yaml:"want-json,omitempty" json:"want_json,omitempty"`
+	MCPMethod       string           `yaml:"mcp-method,omitempty" json:"mcp_method,omitempty"`
+	MCPTool         string           `yaml:"mcp-tool,omitempty" json:"mcp_tool,omitempty"`
+	MCPArgs         map[string]any   `yaml:"mcp-args,omitempty" json:"-"`
+	RPCMethod       string           `yaml:"rpc-method,omitempty" json:"rpc_method,omitempty"`
+	RPCParams       any              `yaml:"rpc-params,omitempty" json:"-"`
+	WSSend          string           `yaml:"ws-send,omitempty" json:"-"`
+	WSExpect        string           `yaml:"ws-expect,omitempty" json:"ws_expect,omitempty"`
+	WSWait          *time.Duration   `yaml:"ws-wait,omitempty" json:"ws_wait,omitempty"`
+	WSClose         bool             `yaml:"ws-close,omitempty" json:"ws_close,omitempty"`
+	SSEEvents       int              `yaml:"sse-events,omitempty" json:"sse_events,omitempty"`
+	SSEDuration     *time.Duration   `yaml:"sse-duration,omitempty" json:"sse_duration,omitempty"`
+	WantEvent       string           `yaml:"want-event,omitempty" json:"want_event,omitempty"`
+	GRPCMethod      string           `yaml:"grpc-method,omitempty" json:"grpc_method,omitempty"`
+	GRPCBody        any              `yaml:"grpc-body,omitempty" json:"-"`
+	GRPCMetadata    []PlanHeader     `yaml:"grpc-metadata,omitempty" json:"-"`
+	WantGRPCCode    string           `yaml:"want-grpc-code,omitempty" json:"want_grpc_code,omitempty"`
 }
 
 // EffectiveMethod returns the canonical uppercase HTTP method, defaulting to GET.
@@ -782,8 +867,8 @@ func (item PlanItem) EffectiveMethod() string {
 }
 
 // EffectiveProtocol resolves the step's effective protocol, inferring from
-// protocol-specific fields first ("mcp", "jsonrpc", "ws", "sse"), then falling
-// back through item.Protocol -> planProto -> defaultProto -> "http".
+// protocol-specific fields first ("mcp", "jsonrpc", "ws", "sse", "grpc"), then
+// falling back through item.Protocol -> planProto -> defaultProto -> "http".
 func (item PlanItem) EffectiveProtocol(planProto, defaultProto string) string {
 	switch {
 	case item.MCPTool != "" || item.MCPMethod != "":
@@ -794,6 +879,8 @@ func (item PlanItem) EffectiveProtocol(planProto, defaultProto string) string {
 		return "ws"
 	case item.SSEEvents > 0 || item.SSEDuration != nil || item.WantEvent != "":
 		return "sse"
+	case item.GRPCMethod != "":
+		return "grpc"
 	}
 	if p := normalizeProtocol(item.Protocol); p != "" {
 		return p
@@ -827,49 +914,58 @@ func (item PlanItem) ShouldStopOnFail(planDefault bool) bool {
 }
 
 // HasRequestBody reports whether the step carries a request payload via
-// WithBody or Body.
+// WithBody, Body, or Multipart.
 func (item PlanItem) HasRequestBody() bool {
-	return len(item.WithBody) > 0 || item.Body != ""
+	return len(item.WithBody) > 0 || item.Body != "" || len(item.Multipart) > 0
 }
 
 // Plan is one ordered sequence of HTTP or protocol steps representing a user
 // persona or scenario.
 type Plan struct {
-	Name       string     `yaml:"name,omitempty" json:"name"`
-	Weight     int        `yaml:"weight,omitempty" json:"weight"`
-	StopOnFail bool       `yaml:"stop-on-fail,omitempty" json:"stop_on_fail,omitempty"`
-	Loop       bool       `yaml:"loop,omitempty" json:"loop,omitempty"`
-	Protocol   string     `yaml:"protocol,omitempty" json:"protocol,omitempty"`
-	Items      []PlanItem `yaml:"plan" json:"plan"`
+	Name          string             `yaml:"name,omitempty" json:"name"`
+	Weight        int                `yaml:"weight,omitempty" json:"weight"`
+	StopOnFail    bool               `yaml:"stop-on-fail,omitempty" json:"stop_on_fail,omitempty"`
+	Loop          bool               `yaml:"loop,omitempty" json:"loop,omitempty"`
+	Protocol      string             `yaml:"protocol,omitempty" json:"protocol,omitempty"`
+	Feeders       []FeederConfig     `yaml:"feeders,omitempty" json:"feeders,omitempty"`
+	Setup         []PlanItem         `yaml:"setup,omitempty" json:"setup,omitempty"`
+	Teardown      []PlanItem         `yaml:"teardown,omitempty" json:"teardown,omitempty"`
+	Items         []PlanItem         `yaml:"plan" json:"plan"`
+	LoadedFeeders map[string]*Feeder `yaml:"-" json:"-"`
 }
 
-// HasNonHTTP reports whether any step in the plan resolves to a protocol other
-// than "http" (such as mcp, jsonrpc, ws, or sse).
+// HasNonHTTP reports whether any step in the plan (including setup and
+// teardown) resolves to a protocol other than "http" (such as mcp, jsonrpc,
+// ws, sse, or grpc).
 func (p *Plan) HasNonHTTP() bool {
 	if p == nil {
 		return false
 	}
-	for _, item := range p.Items {
-		if item.EffectiveProtocol(p.Protocol, "http") != "http" {
-			return true
+	for _, list := range [][]PlanItem{p.Setup, p.Items, p.Teardown} {
+		for _, item := range list {
+			if item.EffectiveProtocol(p.Protocol, "http") != "http" {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// HasNonGET reports whether any step in the plan uses a non-HTTP protocol or an
-// HTTP method other than GET (keeping browser Scouts safely off non-HTTP and
-// state-changing steps).
+// HasNonGET reports whether any step in the plan (including setup and
+// teardown) uses a non-HTTP protocol or an HTTP method other than GET (keeping
+// browser Scouts safely off non-HTTP and state-changing steps).
 func (p *Plan) HasNonGET() bool {
 	if p == nil {
 		return false
 	}
-	for _, item := range p.Items {
-		if item.EffectiveProtocol(p.Protocol, "http") != "http" {
-			return true
-		}
-		if item.EffectiveMethod() != http.MethodGet {
-			return true
+	for _, list := range [][]PlanItem{p.Setup, p.Items, p.Teardown} {
+		for _, item := range list {
+			if item.EffectiveProtocol(p.Protocol, "http") != "http" {
+				return true
+			}
+			if item.EffectiveMethod() != http.MethodGet {
+				return true
+			}
 		}
 	}
 	return false
@@ -1076,7 +1172,49 @@ func loadPlanFile(file, hit string, maxItems int) ([]*Plan, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", file, err)
 	}
+
+	planDir := filepath.Dir(file)
+	for _, p := range plans {
+		if len(p.Feeders) > 0 {
+			p.LoadedFeeders = make(map[string]*Feeder, len(p.Feeders))
+			for _, fc := range p.Feeders {
+				loaded, err := LoadFeeder(fc, planDir)
+				if err != nil {
+					return nil, fmt.Errorf("%s: plan %q: %w", file, p.Name, err)
+				}
+				p.LoadedFeeders[loaded.Name()] = loaded
+			}
+		}
+		if err := resolveMultipartFiles(p.Name, p.Setup, planDir); err != nil {
+			return nil, fmt.Errorf("%s: %w", file, err)
+		}
+		if err := resolveMultipartFiles(p.Name, p.Items, planDir); err != nil {
+			return nil, fmt.Errorf("%s: %w", file, err)
+		}
+		if err := resolveMultipartFiles(p.Name, p.Teardown, planDir); err != nil {
+			return nil, fmt.Errorf("%s: %w", file, err)
+		}
+	}
 	return plans, nil
+}
+
+func resolveMultipartFiles(planName string, items []PlanItem, planDir string) error {
+	for i := range items {
+		for j := range items[i].Multipart {
+			mf := &items[i].Multipart[j]
+			if mf.File == "" {
+				continue
+			}
+			label := fmt.Sprintf("plan %q step %q multipart[%d] %q", planName, items[i].Name, j, mf.Name)
+			fh, resolved, err := openConfinedRegularFile(mf.File, planDir, MaxMultipartFileBytes, label)
+			if err != nil {
+				return err
+			}
+			_ = fh.Close()
+			mf.File = resolved
+		}
+	}
+	return nil
 }
 
 // ParsePlanYAML decodes and validates either a single-plan YAML document
@@ -1140,6 +1278,9 @@ func ParsePlanYAML(r io.Reader, defaultName, hit string, maxItems int) ([]*Plan,
 			StopOnFail: raw.StopOnFail,
 			Loop:       raw.Loop,
 			Protocol:   raw.Protocol,
+			Feeders:    raw.Feeders,
+			Setup:      raw.Setup,
+			Teardown:   raw.Teardown,
 			Items:      raw.Plan,
 		}
 		p, err := buildPlan(rp, baseName, baseHit, maxItems)
@@ -1148,8 +1289,9 @@ func ParsePlanYAML(r io.Reader, defaultName, hit string, maxItems int) ([]*Plan,
 		}
 		plans = []*Plan{p}
 	} else {
-		if raw.Name != "" || raw.Weight != 0 || raw.StopOnFail || raw.Loop || raw.Protocol != "" {
-			return nil, fmt.Errorf("plan %q: top-level name, weight, stop-on-fail, loop, and protocol cannot be set alongside \"plans\"", defaultName)
+		if raw.Name != "" || raw.Weight != 0 || raw.StopOnFail || raw.Loop || raw.Protocol != "" ||
+			len(raw.Feeders) > 0 || len(raw.Setup) > 0 || len(raw.Teardown) > 0 {
+			return nil, fmt.Errorf("plan %q: top-level name, weight, stop-on-fail, loop, protocol, feeders, setup, and teardown cannot be set alongside \"plans\"", defaultName)
 		}
 		if len(*raw.Plans) == 0 {
 			return nil, fmt.Errorf("plan %q: \"plans\" must contain at least 1 plan", defaultName)
@@ -1228,6 +1370,50 @@ func (d *yamlSSEDuration) UnmarshalYAML(node *yaml.Node) error {
 	return nil
 }
 
+type yamlBackoff time.Duration
+
+func (d *yamlBackoff) UnmarshalYAML(node *yaml.Node) error {
+	parsed, err := unmarshalYAMLDuration(node, "backoff")
+	if err != nil {
+		return err
+	}
+	*d = yamlBackoff(parsed)
+	return nil
+}
+
+type yamlMaxBackoff time.Duration
+
+func (d *yamlMaxBackoff) UnmarshalYAML(node *yaml.Node) error {
+	parsed, err := unmarshalYAMLDuration(node, "max-backoff")
+	if err != nil {
+		return err
+	}
+	*d = yamlMaxBackoff(parsed)
+	return nil
+}
+
+type yamlPollTimeout time.Duration
+
+func (d *yamlPollTimeout) UnmarshalYAML(node *yaml.Node) error {
+	parsed, err := unmarshalYAMLDuration(node, "poll-until.timeout")
+	if err != nil {
+		return err
+	}
+	*d = yamlPollTimeout(parsed)
+	return nil
+}
+
+type yamlPollInterval time.Duration
+
+func (d *yamlPollInterval) UnmarshalYAML(node *yaml.Node) error {
+	parsed, err := unmarshalYAMLDuration(node, "poll-until.interval")
+	if err != nil {
+		return err
+	}
+	*d = yamlPollInterval(parsed)
+	return nil
+}
+
 func unmarshalYAMLDuration(node *yaml.Node, field string) (time.Duration, error) {
 	node = derefAlias(node)
 	if node == nil || node.Kind != yaml.ScalarNode {
@@ -1250,12 +1436,39 @@ func unmarshalYAMLDuration(node *yaml.Node, field string) (time.Duration, error)
 	return parsed, nil
 }
 
+type rawPlanRetry struct {
+	Attempts   int             `yaml:"attempts"`
+	Backoff    *yamlBackoff    `yaml:"backoff"`
+	MaxBackoff *yamlMaxBackoff `yaml:"max-backoff"`
+	OnStatus   StatusSpec      `yaml:"on-status"`
+}
+
+type rawPlanPoll struct {
+	Timeout    *yamlPollTimeout  `yaml:"timeout"`
+	Interval   *yamlPollInterval `yaml:"interval"`
+	WantStatus StatusSpec        `yaml:"want-status"`
+	WantJSON   []ExpectJSON      `yaml:"want-json"`
+	WantBody   []ExpectBody      `yaml:"want-body"`
+}
+
+type rawMultipartField struct {
+	Name        string  `yaml:"name"`
+	Value       *string `yaml:"value"`
+	File        string  `yaml:"file"`
+	Filename    string  `yaml:"filename"`
+	ContentType string  `yaml:"content-type"`
+	Bytes       int64   `yaml:"bytes"`
+}
+
 type rawPlanFile struct {
 	Name       string         `yaml:"name"`
 	Weight     int            `yaml:"weight"`
 	StopOnFail bool           `yaml:"stop-on-fail"`
 	Loop       bool           `yaml:"loop"`
 	Protocol   string         `yaml:"protocol"`
+	Feeders    []FeederConfig `yaml:"feeders"`
+	Setup      []rawPlanItem  `yaml:"setup"`
+	Teardown   []rawPlanItem  `yaml:"teardown"`
 	Plan       *[]rawPlanItem `yaml:"plan"`
 	Plans      *[]rawPlan     `yaml:"plans"`
 }
@@ -1266,42 +1479,53 @@ type rawPlan struct {
 	StopOnFail bool           `yaml:"stop-on-fail"`
 	Loop       bool           `yaml:"loop"`
 	Protocol   string         `yaml:"protocol"`
+	Feeders    []FeederConfig `yaml:"feeders"`
+	Setup      []rawPlanItem  `yaml:"setup"`
+	Teardown   []rawPlanItem  `yaml:"teardown"`
 	Items      *[]rawPlanItem `yaml:"plan"`
 }
 
 type rawPlanItem struct {
-	Name            string           `yaml:"name"`
-	Path            string           `yaml:"path"`
-	Method          string           `yaml:"method"`
-	Protocol        string           `yaml:"protocol"`
-	Chill           *yamlDuration    `yaml:"chill"`
-	FollowRedirects *bool            `yaml:"follow-redirects"`
-	StopOnFail      *bool            `yaml:"stop-on-fail"`
-	WithCookies     []PlanCookie     `yaml:"with-cookies"`
-	WithHeaders     []PlanHeader     `yaml:"with-headers"`
-	WithBody        *[]PlanBody      `yaml:"with-body"`
-	Body            *string          `yaml:"body"`
-	WantStatus      StatusSpec       `yaml:"want-status"`
-	WantHeaders     []ExpectHeader   `yaml:"want-headers"`
-	WantCookies     []ExpectCookie   `yaml:"want-cookies"`
-	WantBody        []ExpectBody     `yaml:"want-body"`
-	WantContentType string           `yaml:"want-content-type"`
-	WantTitle       string           `yaml:"want-title"`
-	WantSelectors   []string         `yaml:"want-selectors"`
-	Extract         []PlanExtract    `yaml:"extract"`
-	WantJSON        []ExpectJSON     `yaml:"want-json"`
-	MCPMethod       string           `yaml:"mcp-method"`
-	MCPTool         string           `yaml:"mcp-tool"`
-	MCPArgs         map[string]any   `yaml:"mcp-args"`
-	RPCMethod       string           `yaml:"rpc-method"`
-	RPCParams       any              `yaml:"rpc-params"`
-	WSSend          string           `yaml:"ws-send"`
-	WSExpect        string           `yaml:"ws-expect"`
-	WSWait          *yamlWSWait      `yaml:"ws-wait"`
-	WSClose         bool             `yaml:"ws-close"`
-	SSEEvents       int              `yaml:"sse-events"`
-	SSEDuration     *yamlSSEDuration `yaml:"sse-duration"`
-	WantEvent       string           `yaml:"want-event"`
+	Name            string               `yaml:"name"`
+	Path            string               `yaml:"path"`
+	Method          string               `yaml:"method"`
+	Protocol        string               `yaml:"protocol"`
+	If              string               `yaml:"if"`
+	Chill           *yamlDuration        `yaml:"chill"`
+	FollowRedirects *bool                `yaml:"follow-redirects"`
+	StopOnFail      *bool                `yaml:"stop-on-fail"`
+	Retry           *rawPlanRetry        `yaml:"retry"`
+	PollUntil       *rawPlanPoll         `yaml:"poll-until"`
+	WithCookies     []PlanCookie         `yaml:"with-cookies"`
+	WithHeaders     []PlanHeader         `yaml:"with-headers"`
+	WithBody        *[]PlanBody          `yaml:"with-body"`
+	Body            *string              `yaml:"body"`
+	Multipart       *[]rawMultipartField `yaml:"multipart"`
+	WantStatus      StatusSpec           `yaml:"want-status"`
+	WantHeaders     []ExpectHeader       `yaml:"want-headers"`
+	WantCookies     []ExpectCookie       `yaml:"want-cookies"`
+	WantBody        []ExpectBody         `yaml:"want-body"`
+	WantContentType string               `yaml:"want-content-type"`
+	WantTitle       string               `yaml:"want-title"`
+	WantSelectors   []string             `yaml:"want-selectors"`
+	Extract         []PlanExtract        `yaml:"extract"`
+	WantJSON        []ExpectJSON         `yaml:"want-json"`
+	MCPMethod       string               `yaml:"mcp-method"`
+	MCPTool         string               `yaml:"mcp-tool"`
+	MCPArgs         map[string]any       `yaml:"mcp-args"`
+	RPCMethod       string               `yaml:"rpc-method"`
+	RPCParams       any                  `yaml:"rpc-params"`
+	WSSend          string               `yaml:"ws-send"`
+	WSExpect        string               `yaml:"ws-expect"`
+	WSWait          *yamlWSWait          `yaml:"ws-wait"`
+	WSClose         bool                 `yaml:"ws-close"`
+	SSEEvents       int                  `yaml:"sse-events"`
+	SSEDuration     *yamlSSEDuration     `yaml:"sse-duration"`
+	WantEvent       string               `yaml:"want-event"`
+	GRPCMethod      string               `yaml:"grpc-method"`
+	GRPCBody        any                  `yaml:"grpc-body"`
+	GRPCMetadata    []PlanHeader         `yaml:"grpc-metadata"`
+	WantGRPCCode    string               `yaml:"want-grpc-code"`
 }
 
 func buildPlan(rp rawPlan, fallbackName, hit string, maxItems int) (*Plan, error) {
@@ -1322,6 +1546,32 @@ func buildPlan(rp rawPlan, fallbackName, hit string, maxItems int) (*Plan, error
 		return nil, fmt.Errorf("plan %q: unsupported protocol %q", name, rp.Protocol)
 	}
 
+	var feeders []FeederConfig
+	if len(rp.Feeders) > 0 {
+		if len(rp.Feeders) > MaxFeedersPerPlan {
+			return nil, fmt.Errorf("plan %q: cannot exceed %d feeders (got %d)", name, MaxFeedersPerPlan, len(rp.Feeders))
+		}
+		feeders = make([]FeederConfig, len(rp.Feeders))
+		seenFeeders := make(map[string]bool, len(rp.Feeders))
+		for i, fc := range rp.Feeders {
+			normFmt, normMode, _, err := validateFeederConfig(fc, true)
+			if err != nil {
+				return nil, fmt.Errorf("plan %q: feeders[%d]: %w", name, i, err)
+			}
+			if seenFeeders[fc.Name] {
+				return nil, fmt.Errorf("plan %q: duplicate feeder name %q", name, fc.Name)
+			}
+			seenFeeders[fc.Name] = true
+			feeders[i] = FeederConfig{
+				Name:      fc.Name,
+				File:      fc.File,
+				Format:    normFmt,
+				Mode:      normMode,
+				Delimiter: fc.Delimiter,
+			}
+		}
+	}
+
 	var rawItems []rawPlanItem
 	if rp.Items != nil {
 		rawItems = *rp.Items
@@ -1332,14 +1582,44 @@ func buildPlan(rp rawPlan, fallbackName, hit string, maxItems int) (*Plan, error
 	if len(rawItems) > maxItems {
 		return nil, fmt.Errorf("cannot have more than %d plan items in %q — have %d (override with -max-plan-items)", maxItems, name, len(rawItems))
 	}
+	if len(rp.Setup) > maxItems {
+		return nil, fmt.Errorf("cannot have more than %d setup steps in %q — have %d", maxItems, name, len(rp.Setup))
+	}
+	if len(rp.Teardown) > maxItems {
+		return nil, fmt.Errorf("cannot have more than %d teardown steps in %q — have %d", maxItems, name, len(rp.Teardown))
+	}
+
+	var setup []PlanItem
+	if len(rp.Setup) > 0 {
+		setup = make([]PlanItem, len(rp.Setup))
+		for i, ri := range rp.Setup {
+			item, err := convertAndValidateItem(name, planProto, "setup", i, ri, hit)
+			if err != nil {
+				return nil, err
+			}
+			setup[i] = item
+		}
+	}
 
 	items := make([]PlanItem, len(rawItems))
 	for i, ri := range rawItems {
-		item, err := convertAndValidateItem(name, planProto, i, ri, hit)
+		item, err := convertAndValidateItem(name, planProto, "step", i, ri, hit)
 		if err != nil {
 			return nil, err
 		}
 		items[i] = item
+	}
+
+	var teardown []PlanItem
+	if len(rp.Teardown) > 0 {
+		teardown = make([]PlanItem, len(rp.Teardown))
+		for i, ri := range rp.Teardown {
+			item, err := convertAndValidateItem(name, planProto, "teardown", i, ri, hit)
+			if err != nil {
+				return nil, err
+			}
+			teardown[i] = item
+		}
 	}
 
 	return &Plan{
@@ -1348,19 +1628,155 @@ func buildPlan(rp rawPlan, fallbackName, hit string, maxItems int) (*Plan, error
 		StopOnFail: rp.StopOnFail,
 		Loop:       rp.Loop,
 		Protocol:   planProto,
+		Feeders:    feeders,
+		Setup:      setup,
+		Teardown:   teardown,
 		Items:      items,
 	}, nil
 }
 
-func convertAndValidateItem(planName, planProto string, idx int, ri rawPlanItem, hit string) (PlanItem, error) {
+func convertAndValidateItem(planName, planProto, defaultPrefix string, idx int, ri rawPlanItem, hit string) (PlanItem, error) {
 	stepName := strings.TrimSpace(ri.Name)
 	if stepName == "" {
-		stepName = fmt.Sprintf("step-%d", idx+1)
+		stepName = fmt.Sprintf("%s-%d", defaultPrefix, idx+1)
 	}
 
 	itemProto := normalizeProtocol(ri.Protocol)
 	if !allowedProtocols[itemProto] {
 		return PlanItem{}, fmt.Errorf("plan %q step %q: unsupported protocol %q", planName, stepName, ri.Protocol)
+	}
+
+	if ri.If != "" {
+		if err := ValidateExpr(ri.If); err != nil {
+			return PlanItem{}, fmt.Errorf("plan %q step %q: if: %w", planName, stepName, err)
+		}
+	}
+
+	var retryCfg *PlanRetry
+	if ri.Retry != nil {
+		if ri.Retry.Attempts < 1 || ri.Retry.Attempts > maxRetryAttempts {
+			return PlanItem{}, fmt.Errorf("plan %q step %q: retry.attempts must be between 1 and %d (got %d)", planName, stepName, maxRetryAttempts, ri.Retry.Attempts)
+		}
+		var backoff, maxBackoff *time.Duration
+		if ri.Retry.Backoff != nil {
+			d := time.Duration(*ri.Retry.Backoff)
+			if d < 0 || d > maxPollTimeout {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: retry.backoff must be between 0s and %s", planName, stepName, maxPollTimeout)
+			}
+			backoff = &d
+		}
+		if ri.Retry.MaxBackoff != nil {
+			d := time.Duration(*ri.Retry.MaxBackoff)
+			if d < 0 || d > maxPollTimeout {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: retry.max-backoff must be between 0s and %s", planName, stepName, maxPollTimeout)
+			}
+			maxBackoff = &d
+		}
+		if backoff != nil && maxBackoff != nil && *maxBackoff < *backoff {
+			return PlanItem{}, fmt.Errorf("plan %q step %q: retry.max-backoff (%s) must be >= retry.backoff (%s)", planName, stepName, *maxBackoff, *backoff)
+		}
+		for _, r := range ri.Retry.OnStatus {
+			if r.Min < 100 || r.Max > 599 || r.Min > r.Max {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: invalid retry.on-status range %d-%d", planName, stepName, r.Min, r.Max)
+			}
+		}
+		retryCfg = &PlanRetry{
+			Attempts:   ri.Retry.Attempts,
+			Backoff:    backoff,
+			MaxBackoff: maxBackoff,
+			OnStatus:   ri.Retry.OnStatus,
+		}
+	}
+
+	var pollCfg *PlanPoll
+	if ri.PollUntil != nil {
+		if ri.PollUntil.Timeout == nil {
+			return PlanItem{}, fmt.Errorf("plan %q step %q: poll-until.timeout is required", planName, stepName)
+		}
+		timeout := time.Duration(*ri.PollUntil.Timeout)
+		if timeout <= 0 || timeout > maxPollTimeout {
+			return PlanItem{}, fmt.Errorf("plan %q step %q: poll-until.timeout must be > 0 and <= %s (got %s)", planName, stepName, maxPollTimeout, timeout)
+		}
+		interval := DefaultPollInterval
+		if ri.PollUntil.Interval != nil {
+			interval = time.Duration(*ri.PollUntil.Interval)
+			if interval < minPollInterval || interval > maxPollTimeout {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: poll-until.interval must be between %s and %s (got %s)", planName, stepName, minPollInterval, maxPollTimeout, interval)
+			}
+		}
+		for _, r := range ri.PollUntil.WantStatus {
+			if r.Min < 100 || r.Max > 599 || r.Min > r.Max {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: invalid poll-until.want-status range %d-%d", planName, stepName, r.Min, r.Max)
+			}
+		}
+		for j, wb := range ri.PollUntil.WantBody {
+			if wb.Contains == "" && wb.NotContains == "" {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: poll-until.want-body[%d] must specify contains or not-contains", planName, stepName, j)
+			}
+		}
+		for j, ej := range ri.PollUntil.WantJSON {
+			if strings.TrimSpace(ej.Path) == "" {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: poll-until.want-json[%d] path must not be empty", planName, stepName, j)
+			}
+			if ej.Exists != nil && !*ej.Exists && ej.hasPositiveMatcher() {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: poll-until.want-json[%d] %q cannot combine \"exists: false\" with positive value matchers", planName, stepName, j, ej.Path)
+			}
+		}
+		pollCfg = &PlanPoll{
+			Timeout:    timeout,
+			Interval:   &interval,
+			WantStatus: ri.PollUntil.WantStatus,
+			WantJSON:   ri.PollUntil.WantJSON,
+			WantBody:   ri.PollUntil.WantBody,
+		}
+	}
+
+	grpcMethod := ""
+	if ri.GRPCMethod != "" {
+		validated, err := validateGRPCMethod(ri.GRPCMethod)
+		if err != nil {
+			return PlanItem{}, fmt.Errorf("plan %q step %q: grpc-method: %w", planName, stepName, err)
+		}
+		grpcMethod = validated
+	}
+
+	wantGRPCCode := ""
+	if strings.TrimSpace(ri.WantGRPCCode) != "" {
+		canon, ok := canonicalGRPCCode(ri.WantGRPCCode)
+		if !ok {
+			return PlanItem{}, fmt.Errorf("plan %q step %q: invalid want-grpc-code %q", planName, stepName, ri.WantGRPCCode)
+		}
+		wantGRPCCode = canon
+	}
+
+	var grpcBody any
+	if ri.GRPCBody != nil {
+		expanded, err := expandEnvAny(ri.GRPCBody, 0)
+		if err != nil {
+			return PlanItem{}, fmt.Errorf("plan %q step %q: grpc-body: %w", planName, stepName, err)
+		}
+		grpcBody = expanded
+	}
+
+	var grpcMetadata []PlanHeader
+	if len(ri.GRPCMetadata) > 0 {
+		grpcMetadata = make([]PlanHeader, len(ri.GRPCMetadata))
+		for j, md := range ri.GRPCMetadata {
+			if strings.TrimSpace(md.Key) == "" {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: grpc-metadata[%d] key must not be empty", planName, stepName, j)
+			}
+			if hasControlChars(md.Key) {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: grpc-metadata[%d] key must not contain CR, LF, or NUL", planName, stepName, j)
+			}
+			val, err := expandEnvStrict(md.Value)
+			if err != nil {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: grpc-metadata[%d] %q: %w", planName, stepName, j, md.Key, err)
+			}
+			if hasControlChars(val) {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: grpc-metadata[%d] %q value must not contain CR, LF, or NUL", planName, stepName, j, md.Key)
+			}
+			grpcMetadata[j] = PlanHeader{Key: md.Key, Value: val}
+		}
 	}
 
 	var wsWait *time.Duration
@@ -1423,6 +1839,7 @@ func convertAndValidateItem(planName, planProto string, idx int, ri rawPlanItem,
 		SSEEvents:   ri.SSEEvents,
 		SSEDuration: sseDuration,
 		WantEvent:   ri.WantEvent,
+		GRPCMethod:  grpcMethod,
 	}
 	stepProto := probeItem.EffectiveProtocol(planProto, "http")
 
@@ -1455,6 +1872,76 @@ func convertAndValidateItem(planName, planProto string, idx int, ri rawPlanItem,
 
 	if ri.WithBody != nil && ri.Body != nil {
 		return PlanItem{}, fmt.Errorf("plan %q step %q: with-body and body are mutually exclusive", planName, stepName)
+	}
+	if ri.Multipart != nil && (ri.WithBody != nil || ri.Body != nil) {
+		return PlanItem{}, fmt.Errorf("plan %q step %q: multipart, body, and with-body are mutually exclusive", planName, stepName)
+	}
+
+	var multipart []MultipartField
+	if ri.Multipart != nil {
+		if len(*ri.Multipart) == 0 {
+			return PlanItem{}, fmt.Errorf("plan %q step %q: multipart must contain at least 1 field", planName, stepName)
+		}
+		multipart = make([]MultipartField, len(*ri.Multipart))
+		for j, rm := range *ri.Multipart {
+			if strings.TrimSpace(rm.Name) == "" {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: multipart[%d] name must not be empty", planName, stepName, j)
+			}
+			if hasControlChars(rm.Name) {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: multipart[%d] name must not contain CR, LF, or NUL", planName, stepName, j)
+			}
+			if hasControlChars(rm.Filename) {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: multipart[%d] %q filename must not contain CR, LF, or NUL", planName, stepName, j, rm.Name)
+			}
+			if hasControlChars(rm.ContentType) {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: multipart[%d] %q content-type must not contain CR, LF, or NUL", planName, stepName, j, rm.Name)
+			}
+			if rm.Bytes < 0 {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: multipart[%d] %q bytes must be >= 0", planName, stepName, j, rm.Name)
+			}
+			if rm.Bytes > MaxMultipartFileBytes {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: multipart[%d] %q bytes exceeds maximum of %d", planName, stepName, j, rm.Name, MaxMultipartFileBytes)
+			}
+			sources := 0
+			if rm.Value != nil {
+				sources++
+			}
+			if rm.File != "" {
+				sources++
+			}
+			if rm.Bytes > 0 {
+				sources++
+			}
+			if sources != 1 {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: multipart[%d] %q must specify exactly one of value, file, or bytes", planName, stepName, j, rm.Name)
+			}
+			var val string
+			if rm.Value != nil {
+				expanded, err := expandEnvStrict(*rm.Value)
+				if err != nil {
+					return PlanItem{}, fmt.Errorf("plan %q step %q: multipart[%d] %q: %w", planName, stepName, j, rm.Name, err)
+				}
+				val = expanded
+			}
+			if rm.File != "" {
+				if hasControlChars(rm.File) {
+					return PlanItem{}, fmt.Errorf("plan %q step %q: multipart[%d] %q file must not contain CR, LF, or NUL", planName, stepName, j, rm.Name)
+				}
+				if !filepath.IsAbs(rm.File) {
+					if _, err := validateRelativePathLexical(rm.File); err != nil {
+						return PlanItem{}, fmt.Errorf("plan %q step %q: multipart[%d] %q: %w", planName, stepName, j, rm.Name, err)
+					}
+				}
+			}
+			multipart[j] = MultipartField{
+				Name:        rm.Name,
+				Value:       val,
+				File:        rm.File,
+				Filename:    rm.Filename,
+				ContentType: rm.ContentType,
+				Bytes:       rm.Bytes,
+			}
+		}
 	}
 
 	// Validate and env-expand with-cookies.
@@ -1644,13 +2131,17 @@ func convertAndValidateItem(planName, planProto string, idx int, ri rawPlanItem,
 		Path:            ri.Path,
 		Method:          method,
 		Protocol:        itemProto,
+		If:              ri.If,
 		Chill:           chill,
 		FollowRedirects: ri.FollowRedirects,
 		StopOnFail:      ri.StopOnFail,
+		Retry:           retryCfg,
+		PollUntil:       pollCfg,
 		WithCookies:     withCookies,
 		WithHeaders:     withHeaders,
 		WithBody:        withBody,
 		Body:            rawBody,
+		Multipart:       multipart,
 		WantStatus:      ri.WantStatus,
 		WantHeaders:     ri.WantHeaders,
 		WantCookies:     ri.WantCookies,
@@ -1672,6 +2163,10 @@ func convertAndValidateItem(planName, planProto string, idx int, ri rawPlanItem,
 		SSEEvents:       ri.SSEEvents,
 		SSEDuration:     sseDuration,
 		WantEvent:       ri.WantEvent,
+		GRPCMethod:      grpcMethod,
+		GRPCBody:        grpcBody,
+		GRPCMetadata:    grpcMetadata,
+		WantGRPCCode:    wantGRPCCode,
 	}, nil
 }
 
@@ -1883,11 +2378,11 @@ func substituteRuntimeVars(s string) string {
 			continue
 		}
 		if s[i] == '{' && i+1 < n && s[i+1] == '{' {
-			if closeRel := strings.Index(s[i+2:], "}}"); closeRel > 0 {
-				name := s[i+2 : i+2+closeRel]
-				if isEnvVarName(name) {
+			if closeIdx, ok := findTemplateClose(s, i+2); ok {
+				inner := strings.TrimSpace(s[i+2 : closeIdx])
+				if inner != "" && !strings.Contains(inner, "{{") && !hasControlChars(inner) {
 					b.WriteString("var")
-					i += 2 + closeRel + 2
+					i = closeIdx + 2
 					continue
 				}
 			}
@@ -1896,6 +2391,34 @@ func substituteRuntimeVars(s string) string {
 		i++
 	}
 	return b.String()
+}
+
+func validateGRPCMethod(raw string) (string, error) {
+	m := strings.TrimSpace(raw)
+	if m == "" {
+		return "", errors.New("must not be empty")
+	}
+	if hasControlChars(m) || strings.ContainsAny(m, " \t") {
+		return "", errors.New("must not contain whitespace or control characters")
+	}
+	trimmed := strings.TrimPrefix(m, "/")
+	svc, meth, ok := strings.Cut(trimmed, "/")
+	if !ok || svc == "" || meth == "" || strings.Contains(meth, "/") {
+		return "", fmt.Errorf("invalid gRPC method %q (expected Service/Method)", m)
+	}
+	if strings.HasPrefix(svc, ".") || strings.HasSuffix(svc, ".") || strings.Contains(svc, "..") {
+		return "", fmt.Errorf("invalid gRPC service name in %q", m)
+	}
+	return m, nil
+}
+
+func canonicalGRPCCode(raw string) (string, bool) {
+	key := strings.ToUpper(strings.TrimSpace(raw))
+	if key == "" {
+		return "", false
+	}
+	canon, ok := canonicalGRPCCodes[key]
+	return canon, ok
 }
 
 func hasEmptyPathSegment(p string) bool {

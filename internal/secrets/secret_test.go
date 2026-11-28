@@ -2,7 +2,12 @@ package secrets
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -393,6 +398,137 @@ func TestLoadHeadersFile_ErrorsAndSafety(t *testing.T) {
 			t.Fatal("parseHeaderLine with LF in key succeeded, want error")
 		} else if strings.Contains(err.Error(), sentinel) {
 			t.Errorf("parseHeaderLine error leaked sentinel: %v", err)
+		}
+	})
+}
+
+func TestReadPrivateKeyFile(t *testing.T) {
+	dir := t.TempDir()
+
+	// Generate an ephemeral ECDSA key at runtime (never hardcode key PEMs).
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	der, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("x509.MarshalECPrivateKey: %v", err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})
+	// Extract an interior slice of the encoded key as a leak canary.
+	keyCanary := string(bytes.TrimSpace(bytes.Split(keyPEM, []byte("\n"))[1]))
+
+	t.Run("valid_0600", func(t *testing.T) {
+		p := filepath.Join(dir, "client.key")
+		if err := os.WriteFile(p, keyPEM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ReadPrivateKeyFile(p)
+		if err != nil {
+			t.Fatalf("ReadPrivateKeyFile(0600) error = %v, want nil", err)
+		}
+		if !bytes.Equal(got, keyPEM) {
+			t.Errorf("ReadPrivateKeyFile(0600) returned %d bytes, want %d exact bytes", len(got), len(keyPEM))
+		}
+	})
+
+	t.Run("valid_0400", func(t *testing.T) {
+		p := filepath.Join(dir, "readonly.key")
+		if err := os.WriteFile(p, keyPEM, 0o400); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ReadPrivateKeyFile(p)
+		if err != nil {
+			t.Fatalf("ReadPrivateKeyFile(0400) error = %v, want nil", err)
+		}
+		if !bytes.Equal(got, keyPEM) {
+			t.Errorf("ReadPrivateKeyFile(0400) byte mismatch")
+		}
+	})
+
+	t.Run("valid_exact_max_size", func(t *testing.T) {
+		p := filepath.Join(dir, "exact-max.key")
+		buf := bytes.Repeat([]byte("A"), maxPrivateKeyBytes)
+		if err := os.WriteFile(p, buf, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ReadPrivateKeyFile(p)
+		if err != nil {
+			t.Fatalf("ReadPrivateKeyFile(exact max) error = %v, want nil", err)
+		}
+		if len(got) != maxPrivateKeyBytes {
+			t.Errorf("len(got) = %d, want %d", len(got), maxPrivateKeyBytes)
+		}
+	})
+
+	t.Run("permissions_rejected", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX file permissions are not enforced on Windows")
+		}
+		for _, mode := range []os.FileMode{0o644, 0o640, 0o604} {
+			p := filepath.Join(dir, fmt.Sprintf("open-%04o.key", mode))
+			if err := os.WriteFile(p, keyPEM, mode); err != nil {
+				t.Fatal(err)
+			}
+			// Explicitly chmod so process umask cannot mask the test mode.
+			if err := os.Chmod(p, mode); err != nil {
+				t.Fatal(err)
+			}
+			_, err := ReadPrivateKeyFile(p)
+			if !errors.Is(err, ErrPermissions) {
+				t.Errorf("ReadPrivateKeyFile(mode %04o) err = %v, want ErrPermissions", mode, err)
+			}
+			if err != nil && strings.Contains(err.Error(), keyCanary) {
+				t.Errorf("ReadPrivateKeyFile(mode %04o) error leaked key bytes", mode)
+			}
+		}
+	})
+
+	t.Run("empty_rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			content []byte
+		}{
+			{"zero_bytes", nil},
+			{"whitespace_only", []byte("   \t\r\n  ")},
+		} {
+			p := filepath.Join(dir, tc.name+".key")
+			if err := os.WriteFile(p, tc.content, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ReadPrivateKeyFile(p); !errors.Is(err, ErrEmpty) {
+				t.Errorf("ReadPrivateKeyFile(%s) err = %v, want ErrEmpty", tc.name, err)
+			}
+		}
+	})
+
+	t.Run("too_large_rejected", func(t *testing.T) {
+		p := filepath.Join(dir, "oversized.key")
+		oversized := append(append([]byte(nil), keyPEM...), bytes.Repeat([]byte("X"), maxPrivateKeyBytes+1)...)
+		if err := os.WriteFile(p, oversized, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := ReadPrivateKeyFile(p)
+		if !errors.Is(err, ErrTooLarge) {
+			t.Errorf("ReadPrivateKeyFile(>256KiB) err = %v, want ErrTooLarge", err)
+		}
+		if err != nil && strings.Contains(err.Error(), keyCanary) {
+			t.Errorf("ReadPrivateKeyFile(>256KiB) error leaked key bytes")
+		}
+	})
+
+	t.Run("directory_not_regular", func(t *testing.T) {
+		if _, err := ReadPrivateKeyFile(dir); !errors.Is(err, ErrNotRegular) {
+			t.Errorf("ReadPrivateKeyFile(dir) err = %v, want ErrNotRegular", err)
+		}
+	})
+
+	t.Run("empty_path_and_missing", func(t *testing.T) {
+		if _, err := ReadPrivateKeyFile(""); !errors.Is(err, ErrNotSet) {
+			t.Errorf("ReadPrivateKeyFile(\"\") err = %v, want ErrNotSet", err)
+		}
+		if _, err := ReadPrivateKeyFile(filepath.Join(dir, "does-not-exist.key")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("ReadPrivateKeyFile(missing) err = %v, want os.ErrNotExist", err)
 		}
 	})
 }

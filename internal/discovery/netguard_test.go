@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -209,6 +210,11 @@ func TestIsLoopbackURL(t *testing.T) {
 		{"http://127.0.1.2:9222/json", true},
 		{"ws://[::1]:9222/devtools/browser/abc", true},
 		{"http://[::ffff:127.0.0.1]:9222/", true},
+		{"grpc://localhost:50051", true},
+		{"grpcs://localhost:50051/pkg.Service/Method", true},
+		{"GRPC://127.0.0.1:50051", true},
+		{"grpcs://[::1]:50051", true},
+		{"grpc://[::ffff:127.0.0.1]:50051", true},
 		// Blocked / fail-closed cases.
 		{"", false},
 		{"://not-a-url", false},
@@ -224,6 +230,14 @@ func TestIsLoopbackURL(t *testing.T) {
 		{"http://sub.localhost:9222", false},
 		{"http://localhost.:9222", false},
 		{"http://127.0.0.1@evil.test:9222", false},
+		{"http://user@localhost:9222", false},
+		{"grpc://user@localhost:50051", false},
+		{"grpcs://" + "alice:" + "demo@" + "127.0.0.1:50051", false},
+		{"grpc://", false},
+		{"grpcs://:50051", false},
+		{"grpc:localhost:50051", false},
+		{"grpc://example.com:50051", false},
+		{"grpcs://169.254.169.254:443", false},
 		{"http://2130706433:9222", false},
 		{"http://0177.0.0.1:9222", false},
 		{"ftp://127.0.0.1:9222", false},
@@ -250,6 +264,12 @@ func TestMinTLSConfigAndIndexClientHardening(t *testing.T) {
 	if cfg1 == cfg2 {
 		t.Error("MinTLSConfig should return a distinct *tls.Config instance per call")
 	}
+	if cfg1.InsecureSkipVerify {
+		t.Error("MinTLSConfig must never set InsecureSkipVerify")
+	}
+	if !slices.Equal(cfg1.CipherSuites, modernTLS12CipherSuites()) {
+		t.Errorf("MinTLSConfig().CipherSuites = %v, want modern PFS/AEAD suites", cfg1.CipherSuites)
+	}
 	if indexConcurrency != 8 {
 		t.Errorf("indexConcurrency = %d, want 8", indexConcurrency)
 	}
@@ -259,7 +279,7 @@ func TestMinTLSConfigAndIndexClientHardening(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := newIndexClient(srv.URL)
+	client := newIndexClient(srv.URL, nil)
 	tr, ok := client.Transport.(*http.Transport)
 	if !ok {
 		t.Fatalf("expected *http.Transport, got %T", client.Transport)
@@ -267,8 +287,22 @@ func TestMinTLSConfigAndIndexClientHardening(t *testing.T) {
 	if tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion != tls.VersionTLS12 {
 		t.Errorf("newIndexClient transport missing TLS 1.2+ config: %+v", tr.TLSClientConfig)
 	}
+	if !slices.Equal(tr.TLSClientConfig.CipherSuites, modernTLS12CipherSuites()) {
+		t.Errorf("newIndexClient transport missing modern TLS 1.2 ciphers: %v", tr.TLSClientConfig.CipherSuites)
+	}
 	if tr.DialContext == nil {
 		t.Fatal("newIndexClient transport missing SafeDialContext")
+	}
+
+	// Custom TLSConfig must be cloned so transport owns an independent copy.
+	customTLS := &tls.Config{MinVersion: tls.VersionTLS13, ServerName: "custom.example"}
+	customClient := newIndexClient(srv.URL, customTLS)
+	customTr := customClient.Transport.(*http.Transport)
+	if customTr.TLSClientConfig == customTLS {
+		t.Error("newIndexClient must clone caller-supplied TLSConfig")
+	}
+	if customTr.TLSClientConfig.MinVersion != tls.VersionTLS13 || customTr.TLSClientConfig.ServerName != "custom.example" {
+		t.Errorf("cloned TLSClientConfig mismatch: %+v", customTr.TLSClientConfig)
 	}
 
 	// Verify index client blocks metadata IP at dial time.

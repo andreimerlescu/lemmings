@@ -3,6 +3,7 @@ package discovery
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
@@ -46,6 +47,10 @@ type URLPool struct {
 type BuildOptions struct {
 	Crawl      bool
 	CrawlDepth int
+	// TLSConfig overrides the default MinTLSConfig used for HTTPS discovery
+	// requests. When non-nil, it is cloned before use; when nil, MinTLSConfig()
+	// is used.
+	TLSConfig *tls.Config
 	// OnProgress receives optional status messages (replaces direct stdout writes).
 	OnProgress func(msg string)
 }
@@ -56,11 +61,18 @@ func (o BuildOptions) progress(format string, args ...any) {
 	}
 }
 
-func newIndexClient(hit string) *http.Client {
+func newIndexClient(hit string, tlsCfg *tls.Config) *http.Client {
+	clientTLS := MinTLSConfig()
+	if tlsCfg != nil {
+		clientTLS = tlsCfg.Clone()
+		if clientTLS.MinVersion == 0 {
+			clientTLS.MinVersion = tls.VersionTLS12
+		}
+	}
 	tr := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           SafeDialContext(&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}),
-		TLSClientConfig:       MinTLSConfig(),
+		TLSClientConfig:       clientTLS,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          indexConcurrency * 2,
 		MaxIdleConnsPerHost:   indexConcurrency,
@@ -98,7 +110,7 @@ func BuildURLPool(ctx context.Context, hit string, opts BuildOptions) (*URLPool,
 	ctx, cancel := context.WithTimeout(ctx, indexBudget)
 	defer cancel()
 
-	client := newIndexClient(hit)
+	client := newIndexClient(hit, opts.TLSConfig)
 	defer client.CloseIdleConnections()
 
 	pool := &URLPool{
