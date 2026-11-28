@@ -125,46 +125,110 @@ func TestArcadeAuthEndpoints(t *testing.T) {
 }
 
 func TestExamplePlansParseAndRunAgainstArcade(t *testing.T) {
-	a := &arcade{chaos: 0, capacity: 0}
+	a := &arcade{chaos: 0, capacity: 0, eventInterval: 5 * time.Millisecond}
 	srv := httptest.NewServer(a.routes())
 	defer srv.Close()
+	defer a.closeAllWS()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("url.Parse(%q): %v", srv.URL, err)
+	}
+	wsBaseURL := "ws://" + u.Host
 
 	planFiles, err := filepath.Glob(filepath.Join("..", "plans", "*.yaml"))
-	if err != nil || len(planFiles) != 5 {
-		t.Fatalf("expected 5 example YAML plans, got %v (err=%v)", planFiles, err)
+	if err != nil || len(planFiles) != 9 {
+		t.Fatalf("expected 9 example YAML plans, got %v (err=%v)", planFiles, err)
 	}
 	for _, f := range planFiles {
-		if _, err := plan.LoadSuite(f, srv.URL+"/", plan.DefaultMaxPlanItems); err != nil {
-			t.Errorf("plan %s failed LoadSuite: %v", f, err)
+		hit := srv.URL + "/"
+		switch filepath.Base(f) {
+		case "graphicle-mcp.yaml":
+			hit = srv.URL + "/mcp"
+		case "rpc-loadbalancer.yaml":
+			hit = srv.URL + "/rpc"
+		case "websocket-arcade.yaml":
+			hit = wsBaseURL + "/ws"
+		case "sse-telemetry.yaml":
+			hit = srv.URL + "/events"
+		}
+		suite, err := plan.LoadSuite(f, hit, plan.DefaultMaxPlanItems)
+		if err != nil {
+			t.Errorf("plan %s failed LoadSuite(%q): %v", f, hit, err)
+		} else if suite == nil || len(suite.Plans) == 0 {
+			t.Errorf("plan %s returned empty suite", f)
 		}
 	}
 
-	// Verify neon-arcade-auth.yaml and neon-arcade-personas.yaml pass 100% against Neon Arcade (chaos=0).
-	for _, name := range []string{"neon-arcade-auth.yaml", "neon-arcade-personas.yaml"} {
-		t.Run(name, func(t *testing.T) {
+	// Verify all Neon Arcade example plans pass 100% against Neon Arcade (chaos=0),
+	// covering HTTP auth/personas plus v2.1 JSON-RPC, WebSocket, and SSE workflows.
+	livePlans := []struct {
+		name      string
+		hit       string
+		pack      int64
+		maxPages  int
+		connMode  string
+		lbHeaders []string
+	}{
+		{name: "neon-arcade-auth.yaml", hit: srv.URL + "/", pack: 10},
+		{name: "neon-arcade-personas.yaml", hit: srv.URL + "/", pack: 10},
+		{
+			name:      "rpc-loadbalancer.yaml",
+			hit:       srv.URL + "/rpc",
+			pack:      6,
+			maxPages:  6, // 2 full loops of the 3-step looping plan
+			connMode:  swarm.ConnModeFresh,
+			lbHeaders: []string{"X-Served-By"},
+		},
+		{
+			name:      "websocket-arcade.yaml",
+			hit:       wsBaseURL + "/ws",
+			pack:      6,
+			maxPages:  6, // 2 full loops of the 3-step looping plan (including ws-close)
+			lbHeaders: []string{"X-Served-By"},
+		},
+		{
+			name:      "sse-telemetry.yaml",
+			hit:       srv.URL + "/events",
+			pack:      4,
+			maxPages:  4, // 2 full loops of the 2-step looping plan
+			lbHeaders: []string{"X-Served-By"},
+		},
+	}
+	for _, tc := range livePlans {
+		t.Run(tc.name, func(t *testing.T) {
 			cfg := swarm.DefaultConfig()
-			cfg.Hit = srv.URL + "/"
+			cfg.Hit = tc.hit
 			cfg.Terrain = 1
-			cfg.Pack = 10
-			cfg.Limit = 10
+			cfg.Pack = tc.pack
+			cfg.Limit = int(tc.pack)
 			cfg.Until = 5 * time.Second
 			cfg.Ramp = 20 * time.Millisecond
 			cfg.ThinkMin = 1 * time.Millisecond
 			cfg.ThinkMax = 5 * time.Millisecond
-			cfg.PlanFile = filepath.Join("..", "plans", name)
+			cfg.MaxPages = tc.maxPages
+			cfg.PlanFile = filepath.Join("..", "plans", tc.name)
 			cfg.RogueRate = 0
+			if tc.connMode != "" {
+				cfg.ConnMode = tc.connMode
+			}
+			if len(tc.lbHeaders) > 0 {
+				cfg.LBHeaders = tc.lbHeaders
+			}
 			if err := cfg.Validate(); err != nil {
-				t.Fatalf("Validate %s: %v", name, err)
+				t.Fatalf("Validate %s: %v", tc.name, err)
 			}
-			sw, err := swarm.New(context.Background(), cfg, swarm.Options{})
+			sw, err := swarm.New(t.Context(), cfg, swarm.Options{})
 			if err != nil {
-				t.Fatalf("swarm.New %s: %v", name, err)
+				t.Fatalf("swarm.New %s: %v", tc.name, err)
 			}
-			if err := sw.Run(context.Background()); err != nil {
-				t.Fatalf("swarm.Run %s: %v", name, err)
+			if err := sw.Run(t.Context()); err != nil {
+				t.Fatalf("swarm.Run %s: %v", tc.name, err)
 			}
-			if passed, failed := sw.Metrics().PlanLemmingsPassed.Load(), sw.Metrics().PlanLemmingsFailed.Load(); passed != 10 || failed != 0 {
-				t.Fatalf("%s: passed=%d failed=%d, want 10/0", name, passed, failed)
+			passed := sw.Metrics().PlanLemmingsPassed.Load()
+			failed := sw.Metrics().PlanLemmingsFailed.Load()
+			if passed != tc.pack || failed != 0 {
+				t.Fatalf("%s: passed=%d failed=%d, want %d/0", tc.name, passed, failed, tc.pack)
 			}
 		})
 	}
