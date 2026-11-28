@@ -993,6 +993,7 @@ func FuzzParsePlan(f *testing.F) {
 	f.Add([]byte("---\nplan:\n  - path: /\n---\nplan:\n  - path: /2\n"))
 	f.Add([]byte("protocol: mcp\nplan:\n  - mcp-tool: list\n    extract:\n      - name: id\n        json: result.id\n    want-json:\n      - path: error\n        exists: false\n"))
 	f.Add([]byte("plan:\n  - path: /items/{{id}}\n    ws-send: ping\n    ws-wait: 1s\n    sse-events: 2\n    sse-duration: 500ms\n"))
+	f.Add([]byte("feeders:\n  - name: u\n    file: users.csv\nsetup:\n  - path: /init\nplan:\n  - path: /jobs/{{feed.u.id}}\n    if: 'exists {{token}}'\n    retry:\n      attempts: 3\n      backoff: 50ms\n    poll-until:\n      timeout: 5s\n      want-status: 200\n  - grpc-method: pkg.Svc/Call\n    want-grpc-code: OK\nteardown:\n  - path: /cleanup\n    method: DELETE\n"))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		plans, err := ParsePlanYAML(bytes.NewReader(data), "fuzz", testOrigin, 64)
@@ -1399,7 +1400,7 @@ func TestParsePlanYAML_V21ValidationErrors(t *testing.T) {
 	}{
 		{
 			name:    "unsupported plan protocol",
-			yaml:    "protocol: grpc\nplan:\n  - path: /\n",
+			yaml:    "protocol: telnet\nplan:\n  - path: /\n",
 			wantSub: "unsupported protocol",
 		},
 		{
@@ -1701,5 +1702,269 @@ func TestInspectResponse_V21ProtocolsWantJSONEventWSAndRedaction(t *testing.T) {
 	})
 	if nonJSONEv.FailedChecks() != 1 {
 		t.Fatalf("invalid JSON body must fail WantJSON exists:false, got: %+v", nonJSONEv.Checks)
+	}
+}
+
+func TestParsePlanYAML_V21ExpansionSchemaAndLoadSuite(t *testing.T) {
+	t.Setenv("TEST_GRPC_AUTH", "SENTINEL-grpc-token-123")
+	t.Setenv("TEST_MP_SECRET", "SENTINEL-multipart-secret-456")
+
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(dataDir, "users.csv"), "id,role\n1,admin\n2,member\n")
+	writeTestFile(t, filepath.Join(dataDir, "avatar.bin"), "fake-png-bytes")
+
+	planYAML := `
+name: v21-expansion
+feeders:
+  - name: users
+    file: data/users.csv
+    mode: per-lemming
+setup:
+  - name: auth-init
+    path: /auth/login
+    method: POST
+    body: '{"user":"setup"}'
+    extract:
+      - name: token
+        json: token
+plan:
+  - name: upload-doc
+    path: /users/{{feed.users.id}}/upload?q={{rand_int 1 10}}
+    method: POST
+    if: 'exists {{token}} && {{feed.users.role}} == "admin"'
+    retry:
+      attempts: 3
+      backoff: 100ms
+      max-backoff: 2s
+      on-status: "429, 502-504"
+    multipart:
+      - name: meta
+        value: "${TEST_MP_SECRET}"
+      - name: file
+        file: data/avatar.bin
+        filename: pic.bin
+        content-type: application/octet-stream
+      - name: pad
+        bytes: 1024
+        filename: pad.bin
+    want-status: 202
+  - name: poll-job
+    path: /jobs/{{feed.users.id}}
+    poll-until:
+      timeout: 30s
+      want-status: 200
+      want-json:
+        - path: state
+          is: done
+      want-body:
+        - contains: done
+  - name: grpc-call
+    grpc-method: arcade.v1.ScoreService/Submit
+    grpc-body:
+      auth: "${TEST_GRPC_AUTH}"
+      user_id: "{{feed.users.id}}"
+    grpc-metadata:
+      - key: authorization
+        value: "Bearer ${TEST_GRPC_AUTH}"
+    want-grpc-code: NotFound
+teardown:
+  - name: logout
+    path: /auth/logout
+    method: DELETE
+`
+	planPath := filepath.Join(dir, "expansion.yaml")
+	writeTestFile(t, planPath, planYAML)
+
+	suite, err := LoadSuite(planPath, testOrigin, DefaultMaxPlanItems)
+	if err != nil {
+		t.Fatalf("LoadSuite v2.1 expansion failed: %v", err)
+	}
+	p := suite.Plans[0]
+	if len(p.LoadedFeeders) != 1 || p.LoadedFeeders["users"] == nil || p.LoadedFeeders["users"].Len() != 2 {
+		t.Fatalf("LoadedFeeders mismatch: %+v", p.LoadedFeeders)
+	}
+	if len(p.Setup) != 1 || p.Setup[0].Name != "auth-init" || len(p.Teardown) != 1 || p.Teardown[0].Name != "logout" {
+		t.Fatalf("Setup/Teardown mismatch: setup=%+v teardown=%+v", p.Setup, p.Teardown)
+	}
+	if !p.HasNonHTTP() || !p.HasNonGET() {
+		t.Errorf("expected HasNonHTTP=true and HasNonGET=true")
+	}
+
+	// Step 0: multipart, retry, if
+	s0 := p.Items[0]
+	if !s0.HasRequestBody() || len(s0.Multipart) != 3 {
+		t.Fatalf("step 0 multipart mismatch: hasBody=%v len=%d", s0.HasRequestBody(), len(s0.Multipart))
+	}
+	if s0.Multipart[0].Value != "SENTINEL-multipart-secret-456" {
+		t.Errorf("multipart env expansion failed")
+	}
+	if !filepath.IsAbs(s0.Multipart[1].File) || !strings.HasSuffix(s0.Multipart[1].File, filepath.Join("data", "avatar.bin")) {
+		t.Errorf("multipart file path not resolved against planDir: %q", s0.Multipart[1].File)
+	}
+	if s0.Retry == nil || s0.Retry.Attempts != 3 || *s0.Retry.Backoff != 100*time.Millisecond || *s0.Retry.MaxBackoff != 2*time.Second {
+		t.Fatalf("step 0 retry mismatch: %+v", s0.Retry)
+	}
+
+	// Step 1: poll-until default interval = 500ms
+	s1 := p.Items[1]
+	if s1.PollUntil == nil || s1.PollUntil.Timeout != 30*time.Second || s1.PollUntil.EffectiveInterval() != 500*time.Millisecond {
+		t.Fatalf("step 1 poll-until mismatch: %+v", s1.PollUntil)
+	}
+
+	// Step 2: gRPC protocol inference & normalization
+	s2 := p.Items[2]
+	if s2.EffectiveProtocol(p.Protocol, "http") != "grpc" {
+		t.Errorf("step 2 EffectiveProtocol = %q, want grpc", s2.EffectiveProtocol(p.Protocol, "http"))
+	}
+	if s2.WantGRPCCode != "NOT_FOUND" {
+		t.Errorf("step 2 WantGRPCCode = %q, want NOT_FOUND", s2.WantGRPCCode)
+	}
+
+	// SEC-10: JSON marshaling PlanItem must never emit multipart, grpc-body, or grpc-metadata secrets.
+	for _, item := range []PlanItem{s0, s2} {
+		raw, err := json.Marshal(item)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		for _, secret := range []string{"SENTINEL-grpc-token-123", "SENTINEL-multipart-secret-456"} {
+			if strings.Contains(string(raw), secret) {
+				t.Errorf("SEC-10 violation: json.Marshal(PlanItem) leaked %q: %s", secret, raw)
+			}
+		}
+	}
+
+	// HasNonHTTP / HasNonGET inspect Setup & Teardown even when main Items are GET HTTP.
+	setupOnlyNonGET, err := ParsePlanYAML(strings.NewReader("setup:\n  - path: /seed\n    method: POST\nplan:\n  - path: /\n"), "s", testOrigin, DefaultMaxPlanItems)
+	if err != nil {
+		t.Fatalf("setup POST parse: %v", err)
+	}
+	if !setupOnlyNonGET[0].HasNonGET() || setupOnlyNonGET[0].HasNonHTTP() {
+		t.Errorf("setup POST: HasNonGET=%v HasNonHTTP=%v, want true, false", setupOnlyNonGET[0].HasNonGET(), setupOnlyNonGET[0].HasNonHTTP())
+	}
+	teardownGRPC, err := ParsePlanYAML(strings.NewReader("plan:\n  - path: /\nteardown:\n  - grpc-method: svc/Cleanup\n"), "td", testOrigin, DefaultMaxPlanItems)
+	if err != nil {
+		t.Fatalf("teardown grpc parse: %v", err)
+	}
+	if !teardownGRPC[0].HasNonHTTP() || !teardownGRPC[0].HasNonGET() {
+		t.Errorf("teardown gRPC: HasNonHTTP=%v HasNonGET=%v, want true, true", teardownGRPC[0].HasNonHTTP(), teardownGRPC[0].HasNonGET())
+	}
+}
+
+func TestParsePlanYAML_V21ExpansionValidationErrors(t *testing.T) {
+	cases := []struct {
+		name    string
+		yaml    string
+		wantSub string
+	}{
+		{"invalid if expression", "plan:\n  - path: /\n    if: '{{a}} === 1'\n", "if:"},
+		{"retry attempts 0", "plan:\n  - path: /\n    retry:\n      attempts: 0\n", "retry.attempts"},
+		{"retry attempts > 20", "plan:\n  - path: /\n    retry:\n      attempts: 21\n", "retry.attempts"},
+		{"retry max-backoff < backoff", "plan:\n  - path: /\n    retry:\n      attempts: 2\n      backoff: 2s\n      max-backoff: 1s\n", "retry.max-backoff"},
+		{"retry unknown field", "plan:\n  - path: /\n    retry:\n      attempts: 2\n      bogus: 1\n", "bogus"},
+		{"poll missing timeout", "plan:\n  - path: /\n    poll-until:\n      want-status: 200\n", "poll-until.timeout"},
+		{"poll timeout zero", "plan:\n  - path: /\n    poll-until:\n      timeout: 0s\n", "poll-until.timeout"},
+		{"poll timeout > 5m", "plan:\n  - path: /\n    poll-until:\n      timeout: 6m\n", "poll-until.timeout"},
+		{"poll interval < 10ms", "plan:\n  - path: /\n    poll-until:\n      timeout: 5s\n      interval: 5ms\n", "poll-until.interval"},
+		{"poll unknown field", "plan:\n  - path: /\n    poll-until:\n      timeout: 5s\n      bogus: true\n", "bogus"},
+		{"multipart combined with body", "plan:\n  - path: /\n    method: POST\n    body: hi\n    multipart:\n      - name: a\n        value: b\n", "mutually exclusive"},
+		{"multipart combined with with-body", "plan:\n  - path: /\n    method: POST\n    with-body:\n      - key: a\n        value: b\n    multipart:\n      - name: a\n        value: b\n", "mutually exclusive"},
+		{"multipart empty list", "plan:\n  - path: /\n    multipart: []\n", "at least 1 field"},
+		{"multipart zero sources", "plan:\n  - path: /\n    multipart:\n      - name: a\n", "exactly one of value, file, or bytes"},
+		{"multipart two sources", "plan:\n  - path: /\n    multipart:\n      - name: a\n        value: x\n        bytes: 10\n", "exactly one of value, file, or bytes"},
+		{"multipart bytes > 8MiB", "plan:\n  - path: /\n    multipart:\n      - name: a\n        bytes: 8388609\n", "exceeds maximum"},
+		{"multipart file traversal", "plan:\n  - path: /\n    multipart:\n      - name: a\n        file: ../secret.txt\n", "escapes plan directory"},
+		{"multipart CRLF filename", "plan:\n  - path: /\n    multipart:\n      - name: a\n        value: ok\n        filename: \"x\\r\\ny\"\n", "CR, LF, or NUL"},
+		{"grpc-method missing slash", "plan:\n  - grpc-method: NoSlash\n", "Service/Method"},
+		{"grpc-method empty service", "plan:\n  - grpc-method: /OnlyMethod\n", "Service/Method"},
+		{"grpc-method empty method", "plan:\n  - grpc-method: OnlyService/\n", "Service/Method"},
+		{"grpc-method extra slash", "plan:\n  - grpc-method: Svc/A/B\n", "Service/Method"},
+		{"grpc-metadata CRLF", "plan:\n  - grpc-method: Svc/Call\n    grpc-metadata:\n      - key: x-tok\n        value: \"a\\r\\nb\"\n", "CR, LF, or NUL"},
+		{"invalid want-grpc-code", "plan:\n  - grpc-method: Svc/Call\n    want-grpc-code: NOT_A_REAL_CODE\n", "want-grpc-code"},
+		{"duplicate feeder name", "feeders:\n  - name: u\n    file: a.csv\n  - name: u\n    file: b.csv\nplan:\n  - path: /\n", "duplicate feeder name"},
+		{"feeder traversal rejected", "feeders:\n  - name: u\n    file: ../outside.csv\nplan:\n  - path: /\n", "escapes plan directory"},
+		{"top-level feeders with plans bundle", "feeders:\n  - name: u\n    file: a.csv\nplans:\n  - name: a\n    plan:\n      - path: /\n", "cannot be set alongside"},
+		{"setup off-origin path rejected", "setup:\n  - path: https://evil.test/init\nplan:\n  - path: /\n", "must stay on"},
+		{"teardown off-origin path rejected", "plan:\n  - path: /\nteardown:\n  - path: https://evil.test/end\n", "must stay on"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParsePlanYAML(strings.NewReader(tc.yaml), "test-exp", testOrigin, DefaultMaxPlanItems)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantSub)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Errorf("error %q does not contain %q", err.Error(), tc.wantSub)
+			}
+		})
+	}
+
+	// Too many feeders (> MaxFeedersPerPlan) rejected.
+	var sb strings.Builder
+	sb.WriteString("feeders:\n")
+	for i := range MaxFeedersPerPlan + 1 {
+		fmt.Fprintf(&sb, "  - name: f_%d\n    file: f_%d.csv\n", i, i)
+	}
+	sb.WriteString("plan:\n  - path: /\n")
+	if _, err := ParsePlanYAML(strings.NewReader(sb.String()), "many-feeders", testOrigin, DefaultMaxPlanItems); err == nil {
+		t.Error("expected > MaxFeedersPerPlan to fail")
+	}
+
+	// LoadSuite rejects multipart file exceeding 8 MiB or missing.
+	dir := t.TempDir()
+	missingPlan := filepath.Join(dir, "missing-mp.yaml")
+	writeTestFile(t, missingPlan, "plan:\n  - path: /up\n    method: POST\n    multipart:\n      - name: f\n        file: nonexistent.bin\n")
+	if _, err := LoadSuite(missingPlan, testOrigin, DefaultMaxPlanItems); err == nil {
+		t.Error("LoadSuite should fail when multipart file does not exist")
+	}
+}
+
+func TestInspectPollAndInspectGRPCCode(t *testing.T) {
+	poll := &PlanPoll{
+		Timeout:    10 * time.Second,
+		WantStatus: StatusSpec{{Min: 200, Max: 200}},
+		WantBody:   []ExpectBody{{Contains: "ready", NotContains: "error"}},
+		WantJSON:   []ExpectJSON{{Path: "status", Is: "ready"}},
+	}
+	if !InspectPoll(poll, 200, nil, []byte(`{"status":"ready"}`)) {
+		t.Error("InspectPoll expected true for matching response")
+	}
+	if InspectPoll(poll, 202, nil, []byte(`{"status":"ready"}`)) {
+		t.Error("InspectPoll expected false for status 202")
+	}
+	if InspectPoll(poll, 200, nil, []byte(`{"status":"pending"}`)) {
+		t.Error("InspectPoll expected false for non-matching JSON")
+	}
+	if InspectPoll(poll, 200, nil, []byte(`{"status":"ready","note":"error"}`)) {
+		t.Error("InspectPoll expected false for WantBody NotContains violation")
+	}
+	if !InspectPoll(nil, 500, nil, nil) {
+		t.Error("InspectPoll(nil) should return true")
+	}
+	// Empty WantStatus defaults to 2xx for HTTP status codes.
+	poll2xx := &PlanPoll{Timeout: time.Second}
+	if !InspectPoll(poll2xx, 204, nil, nil) || InspectPoll(poll2xx, 503, nil, nil) {
+		t.Error("InspectPoll default 2xx status mismatch")
+	}
+
+	// InspectGRPCCode tests.
+	if res := InspectGRPCCode("", "OK"); !res.Passed || res.Name != "grpc-code" {
+		t.Errorf("InspectGRPCCode('', 'OK') = %+v, want pass", res)
+	}
+	if res := InspectGRPCCode("NOT_FOUND", "NotFound"); !res.Passed {
+		t.Errorf("InspectGRPCCode('NOT_FOUND', 'NotFound') = %+v, want pass", res)
+	}
+	if res := InspectGRPCCode("CANCELLED", "Canceled"); !res.Passed {
+		t.Errorf("InspectGRPCCode('CANCELLED', 'Canceled') = %+v, want pass", res)
+	}
+	if res := InspectGRPCCode("OK", "UNAVAILABLE"); res.Passed {
+		t.Errorf("InspectGRPCCode('OK', 'UNAVAILABLE') = %+v, want fail", res)
+	}
+	if res := InspectGRPCCode("OK", ""); res.Passed {
+		t.Errorf("InspectGRPCCode('OK', '') = %+v, want fail", res)
 	}
 }
