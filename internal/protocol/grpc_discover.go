@@ -23,8 +23,10 @@ import (
 )
 
 const (
-	maxReflectionFiles = 128
-	maxReflectionBytes = 4 << 20
+	maxReflectionFiles    = 128
+	maxReflectionBytes    = 4 << 20
+	maxReflectionRequests = maxReflectionFiles * 2
+	maxReflectionServices = maxReflectionFiles * 4
 )
 
 var grpcReadOnlyPrefixes = []string{
@@ -188,17 +190,33 @@ func reflectWithV1Alpha(ctx context.Context, conn *grpc.ClientConn) (*protoregis
 }
 
 func reflectDescriptors(sess reflectionSession) (*protoregistry.Files, []string, error) {
+	requests := 0
+	consumeRequest := func() error {
+		if requests >= maxReflectionRequests {
+			return fmt.Errorf("grpc reflection exceeded max requests (%d)", maxReflectionRequests)
+		}
+		requests++
+		return nil
+	}
+
+	if err := consumeRequest(); err != nil {
+		return nil, nil, err
+	}
 	rawServices, err := sess.listServices()
 	if err != nil {
 		return nil, nil, err
 	}
 
-	seenSvc := make(map[string]bool, len(rawServices))
-	services := make([]string, 0, len(rawServices))
+	capHint := min(len(rawServices), maxReflectionServices)
+	seenSvc := make(map[string]bool, capHint)
+	services := make([]string, 0, capHint)
 	for _, svc := range rawServices {
 		svc = strings.TrimSpace(svc)
 		if svc == "" || isReflectionService(svc) || seenSvc[svc] {
 			continue
+		}
+		if len(services) >= maxReflectionServices {
+			return nil, nil, fmt.Errorf("grpc reflection exceeded max services (%d)", maxReflectionServices)
 		}
 		seenSvc[svc] = true
 		services = append(services, svc)
@@ -207,7 +225,7 @@ func reflectDescriptors(sess reflectionSession) (*protoregistry.Files, []string,
 
 	filesByName := make(map[string]*descriptorpb.FileDescriptorProto)
 	queued := make(map[string]bool)
-	queue := make([]string, 0, len(services))
+	queue := make([]string, 0, min(len(services), maxReflectionFiles))
 	var totalBytes int64
 
 	addRawDescriptors := func(rawList [][]byte) error {
@@ -230,11 +248,19 @@ func reflectDescriptors(sess reflectionSession) (*protoregistry.Files, []string,
 			if len(filesByName) >= maxReflectionFiles {
 				return fmt.Errorf("grpc reflection exceeded max descriptor files (%d)", maxReflectionFiles)
 			}
+			if !queued[name] {
+				if len(queued) >= maxReflectionFiles {
+					return fmt.Errorf("grpc reflection exceeded max queued descriptor files (%d)", maxReflectionFiles)
+				}
+				queued[name] = true
+			}
 			filesByName[name] = fdp
-			queued[name] = true
 			for _, dep := range fdp.GetDependency() {
 				if dep == "" || queued[dep] || filesByName[dep] != nil {
 					continue
+				}
+				if len(queued) >= maxReflectionFiles {
+					return fmt.Errorf("grpc reflection exceeded max queued descriptor files (%d)", maxReflectionFiles)
 				}
 				queued[dep] = true
 				queue = append(queue, dep)
@@ -244,6 +270,9 @@ func reflectDescriptors(sess reflectionSession) (*protoregistry.Files, []string,
 	}
 
 	for _, svc := range services {
+		if err := consumeRequest(); err != nil {
+			return nil, nil, err
+		}
 		rawFiles, err := sess.fileContainingSymbol(svc)
 		if err != nil {
 			return nil, nil, fmt.Errorf("grpc reflection file for service %q: %w", svc, err)
@@ -258,6 +287,9 @@ func reflectDescriptors(sess reflectionSession) (*protoregistry.Files, []string,
 		queue = queue[1:]
 		if filesByName[dep] != nil {
 			continue
+		}
+		if err := consumeRequest(); err != nil {
+			return nil, nil, err
 		}
 		rawFiles, err := sess.fileByFilename(dep)
 		if err != nil {
@@ -325,11 +357,16 @@ func formatReflectionError(code int32, msg string) error {
 }
 
 type v1ReflectionSession struct {
-	stream grpc_reflection_v1.ServerReflection_ServerReflectionInfoClient
-	cancel context.CancelFunc
+	stream   grpc_reflection_v1.ServerReflection_ServerReflectionInfoClient
+	cancel   context.CancelFunc
+	requests int
 }
 
 func (s *v1ReflectionSession) roundTrip(req *grpc_reflection_v1.ServerReflectionRequest) (*grpc_reflection_v1.ServerReflectionResponse, error) {
+	if s.requests >= maxReflectionRequests {
+		return nil, fmt.Errorf("grpc reflection exceeded max requests (%d)", maxReflectionRequests)
+	}
+	s.requests++
 	if err := s.stream.Send(req); err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
@@ -356,8 +393,14 @@ func (s *v1ReflectionSession) listServices() ([]string, error) {
 	if list == nil {
 		return nil, errors.New("grpc reflection v1 returned empty list_services_response")
 	}
-	out := make([]string, 0, len(list.GetService()))
-	for _, svc := range list.GetService() {
+	svcs := list.GetService()
+	// Allow a small margin for reflection meta-services; reflectDescriptors
+	// enforces the strict maxReflectionServices limit on non-reflection services.
+	if len(svcs) > maxReflectionServices+4 {
+		return nil, fmt.Errorf("grpc reflection exceeded max services (%d)", maxReflectionServices)
+	}
+	out := make([]string, 0, len(svcs))
+	for _, svc := range svcs {
 		out = append(out, svc.GetName())
 	}
 	return out, nil
@@ -405,11 +448,16 @@ func (s *v1ReflectionSession) close() {
 }
 
 type v1AlphaReflectionSession struct {
-	stream grpc_reflection_v1alpha.ServerReflection_ServerReflectionInfoClient
-	cancel context.CancelFunc
+	stream   grpc_reflection_v1alpha.ServerReflection_ServerReflectionInfoClient
+	cancel   context.CancelFunc
+	requests int
 }
 
 func (s *v1AlphaReflectionSession) roundTrip(req *grpc_reflection_v1alpha.ServerReflectionRequest) (*grpc_reflection_v1alpha.ServerReflectionResponse, error) {
+	if s.requests >= maxReflectionRequests {
+		return nil, fmt.Errorf("grpc reflection exceeded max requests (%d)", maxReflectionRequests)
+	}
+	s.requests++
 	if err := s.stream.Send(req); err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
@@ -436,8 +484,12 @@ func (s *v1AlphaReflectionSession) listServices() ([]string, error) {
 	if list == nil {
 		return nil, errors.New("grpc reflection v1alpha returned empty list_services_response")
 	}
-	out := make([]string, 0, len(list.GetService()))
-	for _, svc := range list.GetService() {
+	svcs := list.GetService()
+	if len(svcs) > maxReflectionServices+4 {
+		return nil, fmt.Errorf("grpc reflection exceeded max services (%d)", maxReflectionServices)
+	}
+	out := make([]string, 0, len(svcs))
+	for _, svc := range svcs {
 		out = append(out, svc.GetName())
 	}
 	return out, nil

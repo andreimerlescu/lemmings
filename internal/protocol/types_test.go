@@ -18,7 +18,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -639,6 +641,175 @@ func TestTLSInfoAndMTLS_HTTPAndWSS(t *testing.T) {
 		if err == nil {
 			t.Cleanup(func() { _ = untrustedWS.Close() })
 			t.Fatal("DialWS(wss) with untrusted CA unexpectedly succeeded")
+		}
+	})
+}
+
+func TestTLSConfigForAuth_TLS12CipherSuitesAndHardening(t *testing.T) {
+	t.Parallel()
+
+	pki := newProtocolTestPKI(t, "tls12-cipher-server")
+	rpcHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID any `json:"id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      req.ID,
+			"result":  "ok",
+		})
+	})
+
+	filterTLS12Suites := func(offered []uint16) []uint16 {
+		out := make([]uint16, 0, len(offered))
+		for _, id := range offered {
+			// Skip TLS 1.3 cipher suites (0x1301..0x1305) and SCSV markers.
+			if (id >= 0x1301 && id <= 0x1305) || id == 0x00ff || id == 0x5600 {
+				continue
+			}
+			out = append(out, id)
+		}
+		return out
+	}
+
+	var offeredMu sync.Mutex
+	var lastOffered []uint16
+	aeadSrv := httptest.NewUnstartedServer(rpcHandler)
+	aeadSrv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		MinVersion:   tls.VersionTLS12,
+		MaxVersion:   tls.VersionTLS12,
+		CipherSuites: []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			offeredMu.Lock()
+			lastOffered = slices.Clone(hello.CipherSuites)
+			offeredMu.Unlock()
+			return nil, nil
+		},
+	}
+	aeadSrv.StartTLS()
+	t.Cleanup(aeadSrv.Close)
+
+	cbcSrv := httptest.NewUnstartedServer(rpcHandler)
+	cbcSrv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		MinVersion:   tls.VersionTLS12,
+		MaxVersion:   tls.VersionTLS12,
+		CipherSuites: []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA},
+	}
+	cbcSrv.StartTLS()
+	t.Cleanup(cbcSrv.Close)
+
+	wantSuites := discovery.MinTLSConfig().CipherSuites
+
+	t.Run("defaults modern TLS 1.2 cipher suites when caller TLSConfig omits CipherSuites", func(t *testing.T) {
+		for _, minVer := range []uint16{0, tls.VersionTLS10, tls.VersionTLS12} {
+			callerCfg := &tls.Config{
+				RootCAs:            pki.caPool,
+				MinVersion:         minVer,
+				InsecureSkipVerify: true, // must be forced false
+			}
+			c, err := protocol.NewJSONRPCClient(aeadSrv.URL, nil, nil, protocol.AuthConfig{
+				TLSConfig: callerCfg,
+				Timeout:   3 * time.Second,
+			})
+			if err != nil {
+				t.Fatalf("NewJSONRPCClient(minVer=%#x): %v", minVer, err)
+			}
+			t.Cleanup(func() { _ = c.Close() })
+
+			out := c.Call(t.Context(), "ping", nil)
+			if out.Err != nil {
+				t.Fatalf("Call(minVer=%#x) against AEAD TLS 1.2 server failed: %v", minVer, out.Err)
+			}
+			if out.TLS == nil || out.TLS.Version != "TLS 1.2" {
+				t.Fatalf("Call(minVer=%#x) TLS = %+v, want TLS 1.2", minVer, out.TLS)
+			}
+
+			offeredMu.Lock()
+			gotTLS12 := filterTLS12Suites(lastOffered)
+			offeredMu.Unlock()
+			if !slices.Equal(gotTLS12, wantSuites) {
+				t.Errorf("minVer=%#x offered TLS 1.2 CipherSuites = %v, want %v", minVer, gotTLS12, wantSuites)
+			}
+
+			// Legacy CBC-only TLS 1.2 server must fail closed.
+			cbcClient, err := protocol.NewJSONRPCClient(cbcSrv.URL, nil, nil, protocol.AuthConfig{
+				TLSConfig: callerCfg,
+				Timeout:   3 * time.Second,
+			})
+			if err != nil {
+				t.Fatalf("NewJSONRPCClient(cbc, minVer=%#x): %v", minVer, err)
+			}
+			t.Cleanup(func() { _ = cbcClient.Close() })
+			cbcOut := cbcClient.Call(t.Context(), "ping", nil)
+			if cbcOut.Err == nil || !strings.Contains(cbcOut.Err.Error(), "tls:") {
+				t.Errorf("minVer=%#x against CBC-only server = (err=%v, kind=%q), want TLS handshake failure", minVer, cbcOut.Err, cbcOut.ErrorKind)
+			}
+		}
+	})
+
+	t.Run("forces InsecureSkipVerify false on untrusted server", func(t *testing.T) {
+		c, err := protocol.NewJSONRPCClient(aeadSrv.URL, nil, nil, protocol.AuthConfig{
+			TLSConfig: &tls.Config{InsecureSkipVerify: true},
+			Timeout:   3 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewJSONRPCClient: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+
+		out := c.Call(t.Context(), "ping", nil)
+		if out.Err == nil || out.ErrorKind != "tls" {
+			t.Fatalf("untrusted server with InsecureSkipVerify=true = (err=%v, kind=%q), want tls error", out.Err, out.ErrorKind)
+		}
+	})
+
+	t.Run("preserves explicit non-empty TLS 1.2 CipherSuites and TLS 1.3 MinVersion", func(t *testing.T) {
+		customSuites := []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384}
+		cCustom, err := protocol.NewJSONRPCClient(aeadSrv.URL, nil, nil, protocol.AuthConfig{
+			TLSConfig: &tls.Config{
+				RootCAs:      pki.caPool,
+				MinVersion:   tls.VersionTLS12,
+				CipherSuites: customSuites,
+			},
+			Timeout: 3 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewJSONRPCClient(custom suites): %v", err)
+		}
+		t.Cleanup(func() { _ = cCustom.Close() })
+
+		// aeadSrv only accepts AES_128_GCM_SHA256, so custom AES_256_GCM_SHA384 fails
+		// handshake while offering strictly the caller's explicit suite.
+		outCustom := cCustom.Call(t.Context(), "ping", nil)
+		if outCustom.Err == nil || !strings.Contains(outCustom.Err.Error(), "tls:") {
+			t.Fatalf("custom non-matching cipher suite = (err=%v, kind=%q), want TLS handshake failure", outCustom.Err, outCustom.ErrorKind)
+		}
+		offeredMu.Lock()
+		gotCustom := filterTLS12Suites(lastOffered)
+		offeredMu.Unlock()
+		if !slices.Equal(gotCustom, customSuites) {
+			t.Errorf("explicit TLS 1.2 CipherSuites offered = %v, want %v", gotCustom, customSuites)
+		}
+
+		// MinVersion TLS 1.3 must not be downgraded to TLS 1.2.
+		c13, err := protocol.NewJSONRPCClient(aeadSrv.URL, nil, nil, protocol.AuthConfig{
+			TLSConfig: &tls.Config{
+				RootCAs:    pki.caPool,
+				MinVersion: tls.VersionTLS13,
+			},
+			Timeout: 3 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewJSONRPCClient(TLS 1.3): %v", err)
+		}
+		t.Cleanup(func() { _ = c13.Close() })
+		out13 := c13.Call(t.Context(), "ping", nil)
+		if out13.Err == nil || !strings.Contains(out13.Err.Error(), "tls:") {
+			t.Fatalf("TLS 1.3 client against TLS 1.2-max server = (err=%v, kind=%q), want TLS handshake failure", out13.Err, out13.ErrorKind)
 		}
 	})
 }

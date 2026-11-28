@@ -129,6 +129,9 @@ func tlsConfigForAuth(auth AuthConfig) *tls.Config {
 		if cfg.MinVersion < tls.VersionTLS12 {
 			cfg.MinVersion = tls.VersionTLS12
 		}
+		if cfg.MinVersion == tls.VersionTLS12 && len(cfg.CipherSuites) == 0 {
+			cfg.CipherSuites = discovery.MinTLSConfig().CipherSuites
+		}
 		return cfg
 	}
 	return discovery.MinTLSConfig()

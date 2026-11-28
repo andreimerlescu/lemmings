@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -402,6 +403,9 @@ func firstMD(md metadata.MD, key string) string {
 }
 
 func statusForName(name string) error {
+	if msg, ok := strings.CutPrefix(name, "UnauthenticatedDetail:"); ok {
+		return status.Error(codes.Unauthenticated, msg)
+	}
 	switch name {
 	case "InvalidArgument":
 		return status.Error(codes.InvalidArgument, "bad arg")
@@ -1026,7 +1030,8 @@ func TestGRPC_ConcurrencyAndIdempotentClose(t *testing.T) {
 
 type boundedReflectionServer struct {
 	grpc_reflection_v1.UnimplementedServerReflectionServer
-	mode string // "cycle" or "too-many-files"
+	mode     string // "cycle", "too-many-files", "too-many-services", "too-many-queued-deps", "too-many-requests"
+	rpcCount atomic.Int64
 }
 
 func (s *boundedReflectionServer) ServerReflectionInfo(stream grpc_reflection_v1.ServerReflection_ServerReflectionInfoServer) error {
@@ -1038,23 +1043,79 @@ func (s *boundedReflectionServer) ServerReflectionInfo(stream grpc_reflection_v1
 		if err != nil {
 			return err
 		}
+		s.rpcCount.Add(1)
 		switch r := req.MessageRequest.(type) {
 		case *grpc_reflection_v1.ServerReflectionRequest_ListServices:
+			var svcs []*grpc_reflection_v1.ServiceResponse
+			switch s.mode {
+			case "too-many-services":
+				svcs = make([]*grpc_reflection_v1.ServiceResponse, 600)
+				for i := range svcs {
+					svcs[i] = &grpc_reflection_v1.ServiceResponse{Name: fmt.Sprintf("evil.Svc%04d", i)}
+				}
+			case "too-many-requests":
+				svcs = make([]*grpc_reflection_v1.ServiceResponse, 300)
+				for i := range svcs {
+					svcs[i] = &grpc_reflection_v1.ServiceResponse{Name: fmt.Sprintf("evil.ReqSvc%04d", i)}
+				}
+			default:
+				svcs = []*grpc_reflection_v1.ServiceResponse{{Name: "evil.Svc"}}
+			}
 			if err := stream.Send(&grpc_reflection_v1.ServerReflectionResponse{
 				MessageResponse: &grpc_reflection_v1.ServerReflectionResponse_ListServicesResponse{
 					ListServicesResponse: &grpc_reflection_v1.ListServiceResponse{
-						Service: []*grpc_reflection_v1.ServiceResponse{{Name: "evil.Svc"}},
+						Service: svcs,
 					},
 				},
 			}); err != nil {
 				return err
 			}
 		case *grpc_reflection_v1.ServerReflectionRequest_FileContainingSymbol:
+			if s.mode == "too-many-requests" {
+				// Return an empty descriptor list so file and queue counts stay 0 while
+				// driving sequential reflection RPCs toward maxReflectionRequests.
+				if err := stream.Send(&grpc_reflection_v1.ServerReflectionResponse{
+					MessageResponse: &grpc_reflection_v1.ServerReflectionResponse_FileDescriptorResponse{
+						FileDescriptorResponse: &grpc_reflection_v1.FileDescriptorResponse{},
+					},
+				}); err != nil {
+					return err
+				}
+				continue
+			}
+			if s.mode == "too-many-files-direct" {
+				rawList := make([][]byte, 129)
+				for i := range rawList {
+					fdp := &descriptorpb.FileDescriptorProto{
+						Name:    proto.String(fmt.Sprintf("direct-%03d.proto", i)),
+						Package: proto.String("evil"),
+						Syntax:  proto.String("proto3"),
+					}
+					rawList[i], _ = proto.Marshal(fdp)
+				}
+				if err := stream.Send(&grpc_reflection_v1.ServerReflectionResponse{
+					MessageResponse: &grpc_reflection_v1.ServerReflectionResponse_FileDescriptorResponse{
+						FileDescriptorResponse: &grpc_reflection_v1.FileDescriptorResponse{
+							FileDescriptorProto: rawList,
+						},
+					},
+				}); err != nil {
+					return err
+				}
+				continue
+			}
+			deps := []string{"f1.proto"}
+			if s.mode == "too-many-queued-deps" {
+				deps = make([]string, 200)
+				for i := range deps {
+					deps[i] = fmt.Sprintf("fake-missing-dep-%03d.proto", i)
+				}
+			}
 			fdp := &descriptorpb.FileDescriptorProto{
 				Name:       proto.String("f0.proto"),
 				Package:    proto.String("evil"),
 				Syntax:     proto.String("proto3"),
-				Dependency: []string{"f1.proto"},
+				Dependency: deps,
 			}
 			raw, _ := proto.Marshal(fdp)
 			if err := stream.Send(&grpc_reflection_v1.ServerReflectionResponse{
@@ -1103,10 +1164,24 @@ func (s *boundedReflectionServer) ServerReflectionInfo(stream grpc_reflection_v1
 func TestGRPC_ReflectionCycleAndBounds(t *testing.T) {
 	t.Parallel()
 
-	for _, mode := range []string{"cycle", "too-many-files"} {
-		t.Run(mode, func(t *testing.T) {
+	cases := []struct {
+		mode    string
+		wantSub string
+		maxRPCs int64
+	}{
+		{mode: "cycle", wantSub: "", maxRPCs: 16},
+		{mode: "too-many-files", wantSub: "max queued descriptor files", maxRPCs: 129},
+		{mode: "too-many-files-direct", wantSub: "max descriptor files", maxRPCs: 2},
+		{mode: "too-many-services", wantSub: "max services", maxRPCs: 1},
+		{mode: "too-many-queued-deps", wantSub: "max queued descriptor files", maxRPCs: 2},
+		{mode: "too-many-requests", wantSub: "max requests", maxRPCs: 256},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.mode, func(t *testing.T) {
+			reflSrv := &boundedReflectionServer{mode: tc.mode}
 			srv := grpc.NewServer()
-			grpc_reflection_v1.RegisterServerReflectionServer(srv, &boundedReflectionServer{mode: mode})
+			grpc_reflection_v1.RegisterServerReflectionServer(srv, reflSrv)
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatalf("net.Listen: %v", err)
@@ -1130,8 +1205,90 @@ func TestGRPC_ReflectionCycleAndBounds(t *testing.T) {
 
 			_, err = protocol.DiscoverGRPCWorkload(t.Context(), c, false)
 			if err == nil {
-				t.Fatalf("DiscoverGRPCWorkload(%s) unexpectedly succeeded", mode)
+				t.Fatalf("DiscoverGRPCWorkload(%s) unexpectedly succeeded", tc.mode)
+			}
+			if tc.wantSub != "" && !strings.Contains(err.Error(), tc.wantSub) {
+				t.Errorf("DiscoverGRPCWorkload(%s) error = %q, want substring %q", tc.mode, err.Error(), tc.wantSub)
+			}
+			if gotRPCs := reflSrv.rpcCount.Load(); gotRPCs > tc.maxRPCs {
+				t.Errorf("DiscoverGRPCWorkload(%s) made %d reflection RPCs, want <= %d", tc.mode, gotRPCs, tc.maxRPCs)
 			}
 		})
 	}
+}
+
+func TestGRPC_ErrorScrubbingAndClipping(t *testing.T) {
+	t.Parallel()
+
+	addr, reg := startTestGRPCServer(t, testGRPCServerOpts{reflMode: reflectionBoth})
+	client, err := protocol.NewGRPCClient(protocol.GRPCClientConfig{
+		Target:    "grpc://" + addr,
+		Plaintext: true,
+		Registry:  reg,
+		Auth:      protocol.AuthConfig{Timeout: 3 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("NewGRPCClient: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	t.Run("protojson.Unmarshal errors scrub bearer-like tokens and clip length", func(t *testing.T) {
+		syntheticTok := "dummy-req-tok-" + "0123456789abcdef"
+		// Passing a string to int32 field "count" forces protojson.Unmarshal to
+		// include the invalid token value in its error text.
+		badJSON := fmt.Sprintf(`{"count":"Bearer %s %s"}`, syntheticTok, strings.Repeat("x", 1024))
+		out := client.Call(t.Context(), "demo.Catalog/GetItem", []byte(badJSON), nil)
+		if out.Err == nil {
+			t.Fatal("Call with malformed JSON unexpectedly succeeded")
+		}
+		if out.ErrorKind != "grpc-encode" {
+			t.Errorf("ErrorKind = %q, want grpc-encode", out.ErrorKind)
+		}
+		errMsg := out.Err.Error()
+		if strings.Contains(errMsg, syntheticTok) {
+			t.Errorf("unmarshal error leaked bearer-like token: %q", errMsg)
+		}
+		if !strings.Contains(errMsg, secrets.Placeholder) {
+			t.Errorf("unmarshal error = %q, expected %q placeholder", errMsg, secrets.Placeholder)
+		}
+		if len(errMsg) > 640 {
+			t.Errorf("unmarshal error length = %d, want bounded snippet (<= 640)", len(errMsg))
+		}
+	})
+
+	t.Run("server gRPC status errors scrub tokens, clip length, and preserve status.Code", func(t *testing.T) {
+		syntheticTok := "dummy-srv-tok-" + "fedcba9876543210"
+		detail := fmt.Sprintf("UnauthenticatedDetail:upstream rejected Bearer %s detail=%s", syntheticTok, strings.Repeat("z", 1024))
+		payload, err := json.Marshal(map[string]string{"failCode": detail})
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+
+		out := client.Call(t.Context(), "demo.Catalog/GetItem", payload, nil)
+		if out.Err == nil {
+			t.Fatal("Call with server Unauthenticated error unexpectedly succeeded")
+		}
+		if out.GRPCCode != "Unauthenticated" {
+			t.Errorf("GRPCCode = %q, want Unauthenticated", out.GRPCCode)
+		}
+		if out.StatusCode != http.StatusUnauthorized {
+			t.Errorf("StatusCode = %d, want %d", out.StatusCode, http.StatusUnauthorized)
+		}
+		if out.ErrorKind != "grpc-unauthenticated" {
+			t.Errorf("ErrorKind = %q, want grpc-unauthenticated", out.ErrorKind)
+		}
+		if gotCode := status.Code(out.Err); gotCode != codes.Unauthenticated {
+			t.Errorf("status.Code(out.Err) = %v, want %v", gotCode, codes.Unauthenticated)
+		}
+		errMsg := out.Err.Error()
+		if strings.Contains(errMsg, syntheticTok) {
+			t.Errorf("gRPC status error leaked bearer-like token: %q", errMsg)
+		}
+		if !strings.Contains(errMsg, secrets.Placeholder) {
+			t.Errorf("gRPC status error = %q, expected %q placeholder", errMsg, secrets.Placeholder)
+		}
+		if len(errMsg) > 640 {
+			t.Errorf("gRPC status error length = %d, want bounded snippet (<= 640)", len(errMsg))
+		}
+	})
 }

@@ -351,7 +351,7 @@ func (c *GRPCClient) Call(ctx context.Context, fullMethod string, jsonBody []byt
 		out.BytesOut = int64(len(rawJSON))
 		out.Duration = time.Since(start)
 		out.ErrorKind = "grpc-encode"
-		out.Err = fmt.Errorf("grpc call %s: unmarshal JSON request: %w", out.Operation, err)
+		out.Err = fmt.Errorf("grpc call %s: unmarshal JSON request: %s", out.Operation, scrubErrorText(err))
 		return out
 	}
 	out.BytesOut = int64(proto.Size(reqMsg))
@@ -405,7 +405,7 @@ func (c *GRPCClient) callUnary(
 	body, merr := marshalOpts.Marshal(respMsg)
 	if merr != nil {
 		out.ErrorKind = "grpc-decode"
-		out.Err = fmt.Errorf("grpc call %s: marshal JSON response: %w", out.Operation, merr)
+		out.Err = fmt.Errorf("grpc call %s: marshal JSON response: %s", out.Operation, scrubErrorText(merr))
 		return out
 	}
 	if int64(len(body)) > c.maxBody {
@@ -510,7 +510,7 @@ func (c *GRPCClient) callServerStream(
 
 		encoded, merr := marshalOpts.Marshal(respMsg)
 		if merr != nil {
-			streamErr = fmt.Errorf("grpc stream %s: marshal JSON message: %w", out.Operation, merr)
+			streamErr = fmt.Errorf("grpc stream %s: marshal JSON message: %s", out.Operation, scrubErrorText(merr))
 			break
 		}
 		added := int64(len(encoded))
@@ -736,6 +736,21 @@ func grpcCodeToHTTPStatus(code codes.Code) int {
 	}
 }
 
+func scrubErrorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return scrubStatusMessage(err.Error())
+}
+
+func scrubStatusMessage(msg string) string {
+	clean := strings.NewReplacer("\r", " ", "\n", " ").Replace(strings.TrimSpace(msg))
+	if clean == "" {
+		return ""
+	}
+	return discovery.Clip(secrets.ScrubText(clean), maxErrorSnippet)
+}
+
 func (c *GRPCClient) applyGRPCError(out *CallOutcome, err error) {
 	if err == nil {
 		return
@@ -745,29 +760,43 @@ func (c *GRPCClient) applyGRPCError(out *CallOutcome, err error) {
 		code := st.Code()
 		out.GRPCCode = code.String()
 		out.StatusCode = grpcCodeToHTTPStatus(code)
-		if !errors.Is(err, discovery.ErrBlockedAddress) &&
-			code == codes.Unavailable &&
+		sanitized := status.Error(code, scrubStatusMessage(st.Message()))
+
+		var blockedErr error
+		if errors.Is(err, discovery.ErrBlockedAddress) {
+			blockedErr = discovery.ErrBlockedAddress
+		} else if code == codes.Unavailable &&
 			strings.Contains(st.Message(), discovery.ErrBlockedAddress.Error()) {
 			if blockedPtr := c.lastBlockedErr.Load(); blockedPtr != nil && *blockedPtr != nil {
-				err = errors.Join(err, *blockedPtr)
+				blockedErr = *blockedPtr
 			}
 		}
+
 		switch {
-		case errors.Is(err, discovery.ErrBlockedAddress):
+		case blockedErr != nil:
 			out.ErrorKind = "blocked-address"
+			sanitized = errors.Join(sanitized, blockedErr)
 		case errors.Is(err, ErrBodyTooLarge):
 			out.ErrorKind = "body-too-large"
+			sanitized = errors.Join(sanitized, ErrBodyTooLarge)
 		case errors.Is(err, ErrClientClosed):
 			out.ErrorKind = "closed"
+			sanitized = errors.Join(sanitized, ErrClientClosed)
 		default:
 			out.ErrorKind = "grpc-" + strings.ToLower(code.String())
 		}
-		out.Err = err
+		out.Err = sanitized
 		return
 	}
 
 	out.GRPCCode = codes.Unknown.String()
 	out.StatusCode = grpcCodeToHTTPStatus(codes.Unknown)
 	out.ErrorKind = classifyError(err)
-	out.Err = err
+	if errors.Is(err, ErrClientClosed) || errors.Is(err, ErrBodyTooLarge) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, discovery.ErrBlockedAddress) {
+		out.Err = err
+	} else {
+		out.Err = errors.New(scrubErrorText(err))
+	}
 }

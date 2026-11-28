@@ -886,6 +886,112 @@ paths:
 	}
 }
 
+func TestImportOpenAPI_DAGAndYAMLAliasBudgetBounds(t *testing.T) {
+	t.Parallel()
+
+	const maxBodyBytes = 64 << 10
+
+	assertBoundedValidJSON := func(t *testing.T, label, spec string) {
+		t.Helper()
+		start := time.Now()
+		res, err := importer.ImportOpenAPI(strings.NewReader(spec), importer.Options{IncludeMutations: true})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("%s: ImportOpenAPI failed: %v", label, err)
+		}
+		if elapsed > 2*time.Second {
+			t.Errorf("%s: ImportOpenAPI took %v, expected O(1)-bounded fast completion (<2s)", label, elapsed)
+		}
+		if res.StepCount != 1 {
+			t.Fatalf("%s: StepCount = %d, want 1", label, res.StepCount)
+		}
+		p := parseSinglePlan(t, res, 0)
+		body := p.Items[0].Body
+		if body == "" {
+			t.Fatalf("%s: generated JSON body is empty", label)
+		}
+		if len(body) > maxBodyBytes {
+			t.Errorf("%s: generated body length = %d bytes, want <= %d", label, len(body), maxBodyBytes)
+		}
+		vs := plan.NewVarStore()
+		evalCtx := &plan.EvalContext{
+			RNG: rand.New(rand.NewSource(17)),
+			Now: func() time.Time { return time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC) },
+		}
+		rendered, err := vs.Render(body, evalCtx)
+		if err != nil {
+			t.Fatalf("%s: VarStore.Render failed: %v\ntemplate:\n%s", label, err, body)
+		}
+		if !json.Valid([]byte(rendered)) {
+			t.Fatalf("%s: rendered body is not valid JSON:\n%s", label, rendered)
+		}
+	}
+
+	t.Run("depth-14 branching $ref DAG stays bounded and valid JSON", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("{\"openapi\":\"3.0.3\",\"servers\":[{\"url\":\"https://dag.example.test\"}],\"components\":{\"schemas\":{")
+		sb.WriteString("\"L0\":{\"type\":\"object\",\"properties\":{\"leaf\":{\"type\":\"string\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}")
+		for level := 1; level <= 14; level++ {
+			prev := fmt.Sprintf("#/components/schemas/L%d", level-1)
+			fmt.Fprintf(&sb, ",\"L%d\":{\"type\":\"object\",\"properties\":{\"a\":{\"$ref\":%q},\"b\":{\"$ref\":%q},\"c\":{\"$ref\":%q},\"d\":{\"$ref\":%q}}}",
+				level, prev, prev, prev, prev)
+		}
+		sb.WriteString("}},\"paths\":{\"/boom\":{\"post\":{\"operationId\":\"postDag\",\"requestBody\":{\"content\":{\"application/json\":{\"schema\":{\"$ref\":\"#/components/schemas/L14\"}}}},\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}")
+		assertBoundedValidJSON(t, "$ref-dag-depth-14", sb.String())
+	})
+
+	t.Run("depth-14 branching YAML alias DAG stays bounded and valid JSON", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("openapi: \"3.0.3\"\n")
+		sb.WriteString("servers:\n  - url: https://alias-dag.example.test\n")
+		sb.WriteString("x-dag:\n")
+		sb.WriteString("  l0: &l0\n")
+		sb.WriteString("    type: object\n")
+		sb.WriteString("    properties:\n")
+		sb.WriteString("      leaf:\n        type: string\n")
+		sb.WriteString("      arr:\n        type: array\n        items:\n          type: string\n")
+		for level := 1; level <= 14; level++ {
+			fmt.Fprintf(&sb, "  l%d: &l%d\n", level, level)
+			sb.WriteString("    type: object\n")
+			sb.WriteString("    properties:\n")
+			for _, prop := range []string{"a", "b", "c", "d"} {
+				fmt.Fprintf(&sb, "      %s: *l%d\n", prop, level-1)
+			}
+		}
+		sb.WriteString("paths:\n  /alias-boom:\n    post:\n      operationId: postAliasDag\n")
+		sb.WriteString("      requestBody:\n        content:\n          application/json:\n            schema: *l14\n")
+		sb.WriteString("      responses:\n        '200':\n          description: ok\n")
+		assertBoundedValidJSON(t, "yaml-alias-dag-depth-14", sb.String())
+	})
+
+	t.Run("allOf alias fan-out and oversized keys respect 64 KiB byte cap", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("openapi: \"3.0.3\"\n")
+		sb.WriteString("servers:\n  - url: https://bytecap.example.test\n")
+		sb.WriteString("x-big:\n")
+		sb.WriteString("  chunk: &chunk\n")
+		sb.WriteString("    type: object\n")
+		sb.WriteString("    properties:\n")
+		longKey := strings.Repeat("k", 512)
+		for i := range 40 {
+			fmt.Fprintf(&sb, "      %s_%02d:\n        type: string\n", longKey, i)
+		}
+		sb.WriteString("  outer: &outer\n")
+		sb.WriteString("    type: object\n")
+		sb.WriteString("    properties:\n")
+		for i := range 8 {
+			fmt.Fprintf(&sb, "      block_%d: *chunk\n", i)
+		}
+		sb.WriteString("paths:\n  /big:\n    post:\n      operationId: postBig\n")
+		sb.WriteString("      requestBody:\n        content:\n          application/json:\n            schema:\n              allOf:\n")
+		for range 10 {
+			sb.WriteString("                - *outer\n")
+		}
+		sb.WriteString("      responses:\n        '200':\n          description: ok\n")
+		assertBoundedValidJSON(t, "byte-cap-allof", sb.String())
+	})
+}
+
 func ExampleImportCurl() {
 	cmd := `curl -X POST https://api.example.test/v1/items -H "Content-Type: application/json" -d '{"name":"widget"}'`
 	res, err := importer.ImportCurl(strings.NewReader(cmd), importer.Options{Name: "create-item"})

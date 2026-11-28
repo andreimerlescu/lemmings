@@ -22,7 +22,72 @@ const (
 	defaultOpenAPIBaseURL = "https://api.example.test"
 	maxSchemaProperties   = 64
 	maxEnumChoices        = 32
+	maxJSONBodyNodes      = 512
+	maxJSONBodyBytes      = 64 << 10
 )
+
+// jsonBodyBudget bounds total schema node visits and emitted output bytes for a
+// single synthesized JSON body so acyclic $ref DAGs and YAML alias DAGs
+// ("billion laughs") terminate in O(1) time and memory (R3).
+type jsonBodyBudget struct {
+	nodes      int
+	maxNodes   int
+	maxBytes   int
+	extraBytes int
+}
+
+func newJSONBodyBudget() *jsonBodyBudget {
+	return &jsonBodyBudget{
+		maxNodes: maxJSONBodyNodes,
+		maxBytes: maxJSONBodyBytes,
+	}
+}
+
+func (b *jsonBodyBudget) usedBytes(buf *strings.Builder) int {
+	n := b.extraBytes
+	if buf != nil {
+		n += buf.Len()
+	}
+	return n
+}
+
+func (b *jsonBodyBudget) exhausted(buf *strings.Builder) bool {
+	if b == nil {
+		return false
+	}
+	return b.nodes >= b.maxNodes || b.usedBytes(buf) >= b.maxBytes
+}
+
+func (b *jsonBodyBudget) canFit(buf *strings.Builder, extra, depth int) bool {
+	if b == nil || buf == nil {
+		return true
+	}
+	// Reserve room for closing brackets and indentation of open frames up to depth.
+	openFrames := depth + 1
+	closingReserve := openFrames * (openFrames + 1)
+	return b.usedBytes(buf)+extra+closingReserve <= b.maxBytes
+}
+
+func (b *jsonBodyBudget) consume(buf *strings.Builder) bool {
+	if b == nil {
+		return true
+	}
+	if b.exhausted(buf) {
+		return false
+	}
+	b.nodes++
+	return true
+}
+
+func (b *jsonBodyBudget) addEnvEscapeOverhead(raw string) {
+	if b == nil || !strings.ContainsRune(raw, '$') {
+		return
+	}
+	escapedLen := len(escapeEnvRefs(raw))
+	if escapedLen > len(raw) {
+		b.extraBytes += escapedLen - len(raw)
+	}
+}
 
 // openAPIMethodOrder defines deterministic method traversal per path. Immutable
 // after package initialization (R1).
@@ -639,17 +704,45 @@ func (r *openAPIResolver) synthScalarTemplate(schema *yaml.Node, urlSafe bool, d
 // synthJSONBody synthesizes a formatted JSON request body from schema using
 // Lemmings template expressions that render via plan.VarStore.Render into
 // syntactically valid JSON (numbers and booleans unquoted, strings quoted).
+// Per-body node and byte budgets prevent exponential $ref or YAML alias DAG
+// blowup (R3).
 func (r *openAPIResolver) synthJSONBody(schema *yaml.Node) string {
 	var buf strings.Builder
-	r.writeJSONValue(&buf, schema, 0, 0, nil)
+	budget := newJSONBodyBudget()
+	r.writeJSONValue(&buf, schema, 0, 0, nil, budget)
 	return escapeEnvRefs(buf.String())
 }
 
+// writeCompactJSONFallback writes a minimal valid JSON placeholder ({}, [], or
+// "{{word}}") without resolving $ref links when depth or budget is exhausted.
+func writeCompactJSONFallback(buf *strings.Builder, schema *yaml.Node) {
+	s := unwrapAlias(schema)
+	if s != nil && s.Kind == yaml.MappingNode {
+		switch primarySchemaType(s) {
+		case "array":
+			buf.WriteString("[]")
+			return
+		case "string":
+			buf.WriteString(`"{{word}}"`)
+			return
+		case "object":
+			buf.WriteString("{}")
+			return
+		default:
+			if mappingValue(s, "items") != nil {
+				buf.WriteString("[]")
+				return
+			}
+		}
+	}
+	buf.WriteString("{}")
+}
+
 // writeJSONValue recursively writes a JSON representation of schema to buf,
-// respecting maxRefDepth and active-ref cycle sets (R3).
-func (r *openAPIResolver) writeJSONValue(buf *strings.Builder, schema *yaml.Node, indent, depth int, active map[string]bool) {
-	if depth >= maxRefDepth {
-		buf.WriteString("{}")
+// respecting maxRefDepth, active-ref cycle sets, and per-body node/byte budgets (R3).
+func (r *openAPIResolver) writeJSONValue(buf *strings.Builder, schema *yaml.Node, indent, depth int, active map[string]bool, budget *jsonBodyBudget) {
+	if depth >= maxRefDepth || !budget.consume(buf) {
+		writeCompactJSONFallback(buf, schema)
 		return
 	}
 
@@ -661,16 +754,20 @@ func (r *openAPIResolver) writeJSONValue(buf *strings.Builder, schema *yaml.Node
 
 	// Handle enum values before falling back to generic type synthesis.
 	if enumNode := mappingValue(s, "enum"); enumNode != nil && enumNode.Kind == yaml.SequenceNode && len(enumNode.Content) > 0 {
-		if r.writeJSONEnum(buf, s, enumNode) {
+		if r.writeJSONEnum(buf, s, enumNode, depth, budget) {
 			return
 		}
 	}
 
 	// Merge allOf sub-schemas into a single object representation.
 	if allOf := mappingValue(s, "allOf"); allOf != nil && allOf.Kind == yaml.SequenceNode && len(allOf.Content) > 0 {
-		props, mergedActive := r.collectMergedObjectProps(allOf, depth+1, nextActive)
+		props, mergedActive := r.collectMergedObjectProps(allOf, depth+1, nextActive, buf, budget)
 		if len(props) > 0 {
-			r.writeJSONObjectProps(buf, props, indent, depth, mergedActive)
+			r.writeJSONObjectProps(buf, props, indent, depth, mergedActive, budget)
+			return
+		}
+		if budget.exhausted(buf) {
+			buf.WriteString("{}")
 			return
 		}
 	}
@@ -679,9 +776,13 @@ func (r *openAPIResolver) writeJSONValue(buf *strings.Builder, schema *yaml.Node
 	for _, comb := range []string{"oneOf", "anyOf"} {
 		if seq := mappingValue(s, comb); seq != nil && seq.Kind == yaml.SequenceNode && len(seq.Content) > 0 {
 			for _, branch := range seq.Content {
+				if !budget.consume(buf) {
+					writeCompactJSONFallback(buf, s)
+					return
+				}
 				resolved, branchActive := r.resolveSchemaWithCycle(branch, depth+1, nextActive)
 				if resolved != nil && primarySchemaType(resolved) != "null" {
-					r.writeJSONValue(buf, resolved, indent, depth+1, branchActive)
+					r.writeJSONValue(buf, resolved, indent, depth+1, branchActive, budget)
 					return
 				}
 			}
@@ -712,7 +813,7 @@ func (r *openAPIResolver) writeJSONValue(buf *strings.Builder, schema *yaml.Node
 			buf.WriteString("{}")
 			return
 		}
-		r.writeJSONObjectProps(buf, props, indent, depth, nextActive)
+		r.writeJSONObjectProps(buf, props, indent, depth, nextActive, budget)
 
 	case "array":
 		items := mappingValue(s, "items")
@@ -720,8 +821,9 @@ func (r *openAPIResolver) writeJSONValue(buf *strings.Builder, schema *yaml.Node
 			buf.WriteString("[]")
 			return
 		}
-		// Prevent unbounded recursion when a cyclic schema lives inside array items.
-		if depth+1 >= maxRefDepth {
+		// Prevent unbounded recursion when a cyclic schema lives inside array items
+		// or the per-body synthesis budget is exhausted (R3).
+		if depth+1 >= maxRefDepth || budget.exhausted(buf) || !budget.canFit(buf, indent+16, depth+1) {
 			buf.WriteString("[]")
 			return
 		}
@@ -731,7 +833,7 @@ func (r *openAPIResolver) writeJSONValue(buf *strings.Builder, schema *yaml.Node
 		}
 		buf.WriteString("[\n")
 		writeIndent(buf, indent+2)
-		r.writeJSONValue(buf, items, indent+2, depth+1, nextActive)
+		r.writeJSONValue(buf, items, indent+2, depth+1, nextActive, budget)
 		buf.WriteByte('\n')
 		writeIndent(buf, indent)
 		buf.WriteByte(']')
@@ -757,8 +859,9 @@ func (r *openAPIResolver) writeJSONValue(buf *strings.Builder, schema *yaml.Node
 }
 
 // writeJSONEnum writes an enum-backed JSON value using {{pick ...}} so strings
-// stay quoted and numeric/boolean enums remain unquoted JSON literals.
-func (r *openAPIResolver) writeJSONEnum(buf *strings.Builder, schema, enumNode *yaml.Node) bool {
+// stay quoted and numeric/boolean enums remain unquoted JSON literals, falling
+// back cleanly when the rendered expression would exceed the body byte budget.
+func (r *openAPIResolver) writeJSONEnum(buf *strings.Builder, schema, enumNode *yaml.Node, depth int, budget *jsonBodyBudget) bool {
 	primary := primarySchemaType(schema)
 	var (
 		rawVals   []string
@@ -800,15 +903,20 @@ func (r *openAPIResolver) writeJSONEnum(buf *strings.Builder, schema, enumNode *
 	}
 
 	if unquoted {
-		if len(rawVals) == 1 {
-			buf.WriteString(rawVals[0])
-			return true
+		candidate := rawVals[0]
+		if len(rawVals) > 1 {
+			if expr, ok := buildPickExpr(rawVals); ok {
+				candidate = expr
+			}
 		}
-		if expr, ok := buildPickExpr(rawVals); ok {
-			buf.WriteString(expr)
-			return true
+		if !budget.canFit(buf, len(candidate), depth) {
+			if len(rawVals[0]) <= 32 && budget.canFit(buf, len(rawVals[0]), depth) {
+				buf.WriteString(rawVals[0])
+				return true
+			}
+			return false
 		}
-		buf.WriteString(rawVals[0])
+		buf.WriteString(candidate)
 		return true
 	}
 
@@ -818,20 +926,21 @@ func (r *openAPIResolver) writeJSONEnum(buf *strings.Builder, schema, enumNode *
 	for _, v := range rawVals {
 		jsonEscaped = append(jsonEscaped, escapeJSONStringInner(v))
 	}
+	var inner string
 	if len(jsonEscaped) == 1 && strings.Contains(jsonEscaped[0], ",") {
-		buf.WriteByte('"')
-		buf.WriteString(escapeTemplateBraces(jsonEscaped[0]))
-		buf.WriteByte('"')
+		inner = escapeTemplateBraces(jsonEscaped[0])
+	} else if expr, ok := buildPickExpr(jsonEscaped); ok {
+		inner = expr
+	} else {
+		inner = escapeTemplateBraces(jsonEscaped[0])
+	}
+	if !budget.canFit(buf, len(escapeEnvRefs(inner))+2, depth) {
+		buf.WriteString(`"{{word}}"`)
 		return true
 	}
-	if expr, ok := buildPickExpr(jsonEscaped); ok {
-		buf.WriteByte('"')
-		buf.WriteString(expr)
-		buf.WriteByte('"')
-		return true
-	}
+	budget.addEnvEscapeOverhead(inner)
 	buf.WriteByte('"')
-	buf.WriteString(escapeTemplateBraces(jsonEscaped[0]))
+	buf.WriteString(inner)
 	buf.WriteByte('"')
 	return true
 }
@@ -873,12 +982,18 @@ func collectObjectProps(schema *yaml.Node) []namedSchemaProp {
 }
 
 // collectMergedObjectProps merges object properties across an `allOf` sequence
-// and returns the combined active-ref map for downstream cycle detection.
-func (r *openAPIResolver) collectMergedObjectProps(allOf *yaml.Node, depth int, active map[string]bool) ([]namedSchemaProp, map[string]bool) {
+// within budget and returns the combined active-ref map for downstream cycle detection.
+func (r *openAPIResolver) collectMergedObjectProps(allOf *yaml.Node, depth int, active map[string]bool, buf *strings.Builder, budget *jsonBodyBudget) ([]namedSchemaProp, map[string]bool) {
+	if allOf == nil || budget.exhausted(buf) {
+		return nil, active
+	}
 	byName := make(map[string]*yaml.Node)
 	var names []string
 	mergedActive := cloneVisited(active)
 	for _, sub := range allOf.Content {
+		if !budget.consume(buf) {
+			break
+		}
 		resolved, subActive := r.resolveSchemaWithCycle(sub, depth, active)
 		if resolved == nil {
 			continue
@@ -906,20 +1021,44 @@ func (r *openAPIResolver) collectMergedObjectProps(allOf *yaml.Node, depth int, 
 	return out, mergedActive
 }
 
-// writeJSONObjectProps renders sorted object properties to buf with 2-space indentation.
-func (r *openAPIResolver) writeJSONObjectProps(buf *strings.Builder, props []namedSchemaProp, indent, depth int, active map[string]bool) {
-	buf.WriteString("{\n")
-	for i, prop := range props {
+// writeJSONObjectProps renders sorted object properties to buf with 2-space
+// indentation, falling back cleanly to {} or stopping before the next property
+// when the per-body node or byte budget is exhausted (R3).
+func (r *openAPIResolver) writeJSONObjectProps(buf *strings.Builder, props []namedSchemaProp, indent, depth int, active map[string]bool, budget *jsonBodyBudget) {
+	if len(props) == 0 || budget.exhausted(buf) {
+		buf.WriteString("{}")
+		return
+	}
+	written := 0
+	for _, prop := range props {
+		if budget.exhausted(buf) {
+			break
+		}
+		escapedName := escapeTemplateBraces(escapeJSONStringInner(prop.Name))
+		// Account for env-ref escaping ("$" -> "$$"), key punctuation, indentation,
+		// and at least a compact fallback value so the final body stays bounded (R3).
+		need := len(escapeEnvRefs(escapedName)) + indent + 24
+		if !budget.canFit(buf, need, depth+1) {
+			break
+		}
+		if written == 0 {
+			buf.WriteString("{\n")
+		} else {
+			buf.WriteString(",\n")
+		}
 		writeIndent(buf, indent+2)
 		buf.WriteByte('"')
-		buf.WriteString(escapeTemplateBraces(escapeJSONStringInner(prop.Name)))
+		buf.WriteString(escapedName)
 		buf.WriteString(`": `)
-		r.writeJSONValue(buf, prop.Schema, indent+2, depth+1, active)
-		if i+1 < len(props) {
-			buf.WriteByte(',')
-		}
-		buf.WriteByte('\n')
+		budget.addEnvEscapeOverhead(escapedName)
+		r.writeJSONValue(buf, prop.Schema, indent+2, depth+1, active, budget)
+		written++
 	}
+	if written == 0 {
+		buf.WriteString("{}")
+		return
+	}
+	buf.WriteByte('\n')
 	writeIndent(buf, indent)
 	buf.WriteByte('}')
 }
