@@ -11,6 +11,7 @@ import (
 	htmltemplate "html/template"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,20 +19,27 @@ import (
 	"text/template"
 	"time"
 
+	"github.com/andreimerlescu/lemmings/v2/internal/capacity"
 	"github.com/andreimerlescu/lemmings/v2/internal/discovery"
 	"github.com/andreimerlescu/lemmings/v2/internal/events"
 	"github.com/andreimerlescu/lemmings/v2/internal/forensics"
 	"github.com/andreimerlescu/lemmings/v2/internal/plan"
+	"github.com/andreimerlescu/lemmings/v2/internal/protocol"
 	"github.com/andreimerlescu/lemmings/v2/internal/swarm"
 )
 
 const (
 	// SchemaVersion identifies the JSON report schema emitted by this release.
-	SchemaVersion            = "2.0"
+	SchemaVersion            = "2.1"
 	reportDateFormat         = "2006.01.02"
 	reportTimestampFormat    = "2006.01.02.150405Z"
 	maxReportPaths           = 1000
 	otherPath                = "[other paths]"
+	maxReportOperations      = 256
+	otherOperation           = "[other operations]"
+	maxReportBackends        = 128
+	otherBackend             = "[other backends]"
+	maxLiveRows              = 64
 	exactGlobalSamples       = 8192
 	exactPathSamples         = 1024
 	reportTailSteps          = 40
@@ -144,6 +152,10 @@ type Data struct {
 	TraceError   string       `json:"trace_error,omitempty"`
 
 	Paths []PathReport `json:"paths"`
+
+	Capacity     *capacity.Summary `json:"capacity,omitempty"`
+	Protocol     *ProtocolReport   `json:"protocol,omitempty"`
+	LoadBalancer *LBReport         `json:"load_balancer,omitempty"`
 }
 
 // GatesFailed reports whether any CI gate failed.
@@ -268,6 +280,83 @@ type PlanStepReport struct {
 	TopFailure string        `json:"top_failure,omitempty"`
 }
 
+// ProtocolReport summarizes non-HTTP protocol metadata, streaming counters, and
+// per-operation telemetry.
+type ProtocolReport struct {
+	Name            string                    `json:"name"`
+	Transport       string                    `json:"transport,omitempty"`
+	ServerName      string                    `json:"server_name,omitempty"`
+	ServerVersion   string                    `json:"server_version,omitempty"`
+	ProtocolVersion string                    `json:"protocol_version,omitempty"`
+	DiscoveredTools []string                  `json:"discovered_tools,omitempty"`
+	SkippedTools    []protocol.MCPSkippedTool `json:"skipped_tools,omitempty"`
+	Operations      []OperationReport         `json:"operations,omitempty"`
+	WSFramesSent    int64                     `json:"ws_frames_sent,omitempty"`
+	WSFramesRecv    int64                     `json:"ws_frames_recv,omitempty"`
+	SSEEvents       int64                     `json:"sse_events,omitempty"`
+	TTFEP50         time.Duration             `json:"ttfe_p50_ns,omitempty"`
+	TTFEP95         time.Duration             `json:"ttfe_p95_ns,omitempty"`
+}
+
+// OperationReport summarizes volume, failures (FailRate in [0,1]), and latency
+// percentiles for one protocol operation.
+type OperationReport struct {
+	Operation string        `json:"operation"`
+	Hits      int64         `json:"hits"`
+	Failed    int64         `json:"failed"`
+	FailRate  float64       `json:"fail_rate"`
+	Bytes     int64         `json:"bytes"`
+	P50       time.Duration `json:"p50_ns"`
+	P95       time.Duration `json:"p95_ns"`
+	P99       time.Duration `json:"p99_ns"`
+}
+
+// LBReport summarizes load-balancer traffic distribution, fairness, and skew
+// across observed backend identifiers.
+type LBReport struct {
+	Strategy       string          `json:"strategy,omitempty"`
+	ConnMode       string          `json:"conn_mode,omitempty"`
+	Headers        []string        `json:"headers,omitempty"`
+	BackendsCount  int             `json:"backends_count"`
+	JainFairness   float64         `json:"jain_fairness"`
+	MaxSkewPercent float64         `json:"max_skew_percent"`
+	BalanceVerdict string          `json:"balance_verdict"`
+	Backends       []BackendReport `json:"backends,omitempty"`
+}
+
+// BackendReport summarizes traffic share (SharePercent in [0,100]), failures
+// (FailRate in [0,1]), connection reuse (ReusedPercent in [0,100]), and latency
+// percentiles for one backend identifier.
+type BackendReport struct {
+	Backend       string        `json:"backend"`
+	Hits          int64         `json:"hits"`
+	SharePercent  float64       `json:"share_percent"`
+	Failed        int64         `json:"failed"`
+	FailRate      float64       `json:"fail_rate"`
+	ReusedPercent float64       `json:"reused_percent"`
+	P50           time.Duration `json:"p50_ns"`
+	P95           time.Duration `json:"p95_ns"`
+	P99           time.Duration `json:"p99_ns"`
+}
+
+// BackendLiveRow is one live per-backend distribution row for the portal.
+// Share is expressed as a fraction in [0, 1].
+type BackendLiveRow struct {
+	Backend string  `json:"backend"`
+	Hits    int64   `json:"hits"`
+	Share   float64 `json:"share"`
+	Failed  int64   `json:"failed"`
+	P95MS   float64 `json:"p95_ms"`
+}
+
+// OperationLiveRow is one live per-operation row for the portal.
+type OperationLiveRow struct {
+	Operation string  `json:"operation"`
+	Hits      int64   `json:"hits"`
+	Failed    int64   `json:"failed"`
+	P95MS     float64 `json:"p95_ms"`
+}
+
 // CountRow is one labelled count row.
 type CountRow struct {
 	Label string  `json:"label"`
@@ -285,26 +374,30 @@ type GateResult struct {
 
 // LiveStats is the dashboard's once-a-second aggregate snapshot.
 type LiveStats struct {
-	Visits         int64           `json:"visits"`
-	Failed         int64           `json:"failed"`
-	Cancelled      int64           `json:"cancelled"`
-	FailureRate    float64         `json:"failure_rate"`
-	P50            time.Duration   `json:"p50_ns"`
-	P95            time.Duration   `json:"p95_ns"`
-	P99            time.Duration   `json:"p99_ns"`
-	TTFBP95        time.Duration   `json:"ttfb_p95_ns"`
-	Sessions       int64           `json:"sessions"`
-	Rescued        int64           `json:"rescued"`
-	RescuedPercent float64         `json:"rescued_percent"`
-	Assets         AssetReport     `json:"assets"`
-	Room           RoomReport      `json:"room"`
-	Concert        ConcertReport   `json:"concert"`
-	Scouts         ScoutReport     `json:"scouts"`
-	Plan           *PlanReport     `json:"plan,omitempty"`
-	Timeline       []TimelinePoint `json:"timeline,omitempty"`
-	Paths          []PathReport    `json:"paths,omitempty"`
-	StatusCodes    []CountRow      `json:"status_codes,omitempty"`
-	Causes         []CountRow      `json:"causes,omitempty"`
+	Visits         int64              `json:"visits"`
+	Failed         int64              `json:"failed"`
+	Cancelled      int64              `json:"cancelled"`
+	FailureRate    float64            `json:"failure_rate"`
+	P50            time.Duration      `json:"p50_ns"`
+	P95            time.Duration      `json:"p95_ns"`
+	P99            time.Duration      `json:"p99_ns"`
+	TTFBP95        time.Duration      `json:"ttfb_p95_ns"`
+	Sessions       int64              `json:"sessions"`
+	Rescued        int64              `json:"rescued"`
+	RescuedPercent float64            `json:"rescued_percent"`
+	Assets         AssetReport        `json:"assets"`
+	Room           RoomReport         `json:"room"`
+	Concert        ConcertReport      `json:"concert"`
+	Scouts         ScoutReport        `json:"scouts"`
+	Plan           *PlanReport        `json:"plan,omitempty"`
+	Timeline       []TimelinePoint    `json:"timeline,omitempty"`
+	Paths          []PathReport       `json:"paths,omitempty"`
+	StatusCodes    []CountRow         `json:"status_codes,omitempty"`
+	Causes         []CountRow         `json:"causes,omitempty"`
+	Backends       []BackendLiveRow   `json:"backends,omitempty"`
+	Operations     []OperationLiveRow `json:"operations,omitempty"`
+	BackendSkew    float64            `json:"backend_skew,omitempty"`
+	JainFairness   float64            `json:"jain_fairness,omitempty"`
 }
 
 // NotableLife is one lemming highlighted in the final report.
@@ -396,6 +489,24 @@ type assetClassStats struct {
 	Failed    int64
 	Denied403 int64
 	Bytes     int64
+	LatencySeries
+}
+
+type opStats struct {
+	Operation string
+	Hits      int64
+	Completed int64
+	Failed    int64
+	Bytes     int64
+	LatencySeries
+}
+
+type backendStats struct {
+	Backend   string
+	Hits      int64
+	Completed int64
+	Failed    int64
+	Reused    int64
 	LatencySeries
 }
 
@@ -551,17 +662,43 @@ type Reporter struct {
 	exitReasons        map[string]int64
 	notable            notableSet
 
+	byOp             map[string]*opStats
+	byBackend        map[string]*backendStats
+	wsFramesSent     int64
+	wsFramesRecv     int64
+	sseEvents        int64
+	ttfe             LatencySeries
+	observedProtocol string
+	capacity         *capacity.Summary
+	mcpWorkload      *protocol.MCPWorkload
+
 	started, completed, dropped int64
 }
 
 // New constructs a Reporter for cfg.
 func New(cfg swarm.Config) *Reporter {
+	cfgCopy := cfg
+	if len(cfg.Targets) > 0 {
+		cfgCopy.Targets = slices.Clone(cfg.Targets)
+	}
+	if len(cfg.LBHeaders) > 0 {
+		cfgCopy.LBHeaders = slices.Clone(cfg.LBHeaders)
+	}
+	if len(cfg.MCPTools) > 0 {
+		cfgCopy.MCPTools = slices.Clone(cfg.MCPTools)
+	}
+	mcpWorkload := cloneMCPWorkload(cfg.MCPWorkload)
+	cfgCopy.MCPWorkload = nil
+
 	r := &Reporter{
-		cfg:            cfg,
+		cfg:            cfgCopy,
 		byPath:         make(map[string]*pathStats),
+		byOp:           make(map[string]*opStats),
+		byBackend:      make(map[string]*backendStats),
 		startedAt:      time.Now(),
-		latency:        LatencySeries{exactCap: exactGlobalSamples},
-		assetLatency:   LatencySeries{exactCap: exactGlobalSamples},
+		latency:        newSeries(exactGlobalSamples),
+		assetLatency:   newSeries(exactGlobalSamples),
+		ttfe:           newSeries(exactGlobalSamples),
 		assetsByClass:  make(map[string]*assetClassStats),
 		personas:       make(map[string]*personaStats),
 		timeline:       NewTimeline(),
@@ -570,9 +707,10 @@ func New(cfg swarm.Config) *Reporter {
 		errorKinds:     make(map[string]int64),
 		failedChecks:   make(map[string]int64),
 		exitReasons:    make(map[string]int64),
+		mcpWorkload:    mcpWorkload,
 	}
-	if cfg.Plan != nil {
-		for _, p := range cfg.Plan.Plans {
+	if cfgCopy.Plan != nil {
+		for _, p := range cfgCopy.Plan.Plans {
 			if p == nil || p.Name == "" {
 				continue
 			}
@@ -595,7 +733,7 @@ func New(cfg swarm.Config) *Reporter {
 					Method:         item.EffectiveMethod(),
 					Path:           discovery.SafeURL(item.Path),
 					FailureReasons: make(map[string]int64),
-					LatencySeries:  LatencySeries{exactCap: exactPathSamples},
+					LatencySeries:  newSeries(exactPathSamples),
 				}
 			}
 			r.planOrder = append(r.planOrder, p.Name)
@@ -608,6 +746,50 @@ func New(cfg swarm.Config) *Reporter {
 		}
 	}
 	return r
+}
+
+// SetCapacity attaches a capacity search summary to the report. The summary and
+// its Levels slice are deep-copied so subsequent caller mutations cannot race.
+// Passing nil clears any previously attached summary. Safe for concurrent use.
+func (r *Reporter) SetCapacity(summary *capacity.Summary) {
+	cp := cloneCapacitySummary(summary)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.capacity = cp
+}
+
+// SetMCPWorkload attaches MCP server metadata and tool discovery results to the
+// report. Slices are copied and runtime tool Args are omitted so caller
+// mutations cannot race. Passing nil clears any previously attached workload.
+// Safe for concurrent use.
+func (r *Reporter) SetMCPWorkload(w *protocol.MCPWorkload) {
+	cp := cloneMCPWorkload(w)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.mcpWorkload = cp
+}
+
+func cloneCapacitySummary(s *capacity.Summary) *capacity.Summary {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	if s.Levels != nil {
+		cp.Levels = slices.Clone(s.Levels)
+	}
+	return &cp
+}
+
+func cloneMCPWorkload(w *protocol.MCPWorkload) *protocol.MCPWorkload {
+	if w == nil {
+		return nil
+	}
+	return &protocol.MCPWorkload{
+		Server:     w.Server,
+		Transport:  w.Transport,
+		Discovered: slices.Clone(w.Discovered),
+		Skipped:    slices.Clone(w.Skipped),
+	}
 }
 
 // SetForensics attaches the forensics Store so captured screenshots and admin
@@ -799,6 +981,9 @@ func (r *Reporter) recordScoutVisit(e events.Event) {
 
 // RecordVisit folds one completed visit into all aggregates and the trace stream.
 func (r *Reporter) RecordVisit(v *swarm.Visit) {
+	if v == nil {
+		return
+	}
 	finished := v.FinishedAt
 	if finished.IsZero() {
 		finished = time.Now()
@@ -828,7 +1013,7 @@ func (r *Reporter) recordVisitLocked(v *swarm.Visit, finished time.Time) {
 			ps = r.byPath[key]
 		}
 		if ps == nil {
-			ps = &pathStats{URL: key, LatencySeries: LatencySeries{exactCap: exactPathSamples}}
+			ps = &pathStats{URL: key, LatencySeries: newSeries(exactPathSamples)}
 			r.byPath[key] = ps
 		}
 	}
@@ -843,10 +1028,77 @@ func (r *Reporter) recordVisitLocked(v *swarm.Visit, finished time.Time) {
 	bucket.Visits++
 	bucket.Bytes += v.BytesIn
 
+	if v.FramesSent > 0 {
+		r.wsFramesSent += v.FramesSent
+	}
+	if v.FramesRecv > 0 {
+		r.wsFramesRecv += v.FramesRecv
+	}
+	if v.SSEEvents > 0 {
+		r.sseEvents += v.SSEEvents
+	}
+	proto := strings.ToLower(strings.TrimSpace(v.Protocol))
+	if proto != "" && proto != protocol.Auto && proto != protocol.HTTP && r.observedProtocol == "" {
+		r.observedProtocol = proto
+	}
+	if op := strings.TrimSpace(v.Operation); op != "" && (proto != protocol.HTTP || r.cfg.IsNonHTTP() || (r.cfg.Plan != nil && r.cfg.Plan.HasNonHTTP())) {
+		os := r.byOp[op]
+		if os == nil {
+			if len(r.byOp) >= maxReportOperations {
+				op = otherOperation
+				os = r.byOp[op]
+			}
+			if os == nil {
+				os = &opStats{Operation: op, LatencySeries: newSeries(exactPathSamples)}
+				r.byOp[op] = os
+			}
+		}
+		os.Hits++
+		os.Bytes += v.BytesIn
+		if !v.Cancelled {
+			os.Completed++
+			if failed {
+				os.Failed++
+			}
+			os.Add(v.EffectiveLatency())
+		}
+	}
+	backend := strings.TrimSpace(v.Backend)
+	if backend == "" {
+		backend = strings.TrimSpace(v.PeerAddr)
+	}
+	if backend != "" {
+		bs := r.byBackend[backend]
+		if bs == nil {
+			if len(r.byBackend) >= maxReportBackends {
+				backend = otherBackend
+				bs = r.byBackend[backend]
+			}
+			if bs == nil {
+				bs = &backendStats{Backend: backend, LatencySeries: newSeries(exactPathSamples)}
+				r.byBackend[backend] = bs
+			}
+		}
+		bs.Hits++
+		if v.Timing.Reused {
+			bs.Reused++
+		}
+		if !v.Cancelled {
+			bs.Completed++
+			if failed {
+				bs.Failed++
+			}
+			bs.Add(v.EffectiveLatency())
+		}
+	}
+
 	if v.Cancelled {
 		r.cancelled++
 		bucket.Cancelled++
 	} else {
+		if v.TTFE > 0 {
+			r.ttfe.Add(v.TTFE)
+		}
 		if v.Error != nil {
 			ps.errors++
 		}
@@ -1315,6 +1567,48 @@ func (r *Reporter) Live(points, paths int) LiveStats {
 		}
 		s.Causes = countRows(causes, func(k string) string { return k })
 	}
+	if len(r.byBackend) > 0 {
+		allB := sortedBackends(r.byBackend)
+		totalHits, jain, maxSkew := computeBackendFairness(allB)
+		s.JainFairness = jain
+		s.BackendSkew = maxSkew
+		limit := min(maxLiveRows, len(allB))
+		s.Backends = make([]BackendLiveRow, 0, limit)
+		for _, bs := range allB[:limit] {
+			var share float64
+			if totalHits > 0 {
+				share = float64(bs.Hits) / float64(totalHits)
+			}
+			var p95ms float64
+			if bs.hist.count > 0 {
+				p95ms = Millis(bs.hist.Quantile(95))
+			}
+			s.Backends = append(s.Backends, BackendLiveRow{
+				Backend: bs.Backend,
+				Hits:    bs.Hits,
+				Share:   share,
+				Failed:  bs.Failed,
+				P95MS:   p95ms,
+			})
+		}
+	}
+	if len(r.byOp) > 0 {
+		allO := sortedOps(r.byOp)
+		limit := min(maxLiveRows, len(allO))
+		s.Operations = make([]OperationLiveRow, 0, limit)
+		for _, os := range allO[:limit] {
+			var p95ms float64
+			if os.hist.count > 0 {
+				p95ms = Millis(os.hist.Quantile(95))
+			}
+			s.Operations = append(s.Operations, OperationLiveRow{
+				Operation: os.Operation,
+				Hits:      os.Hits,
+				Failed:    os.Failed,
+				P95MS:     p95ms,
+			})
+		}
+	}
 	return s
 }
 
@@ -1324,7 +1618,20 @@ func (r *Reporter) buildReportDataLocked() Data {
 		end = time.Now()
 	}
 	cfg := r.cfg
-	cfg.Hit = discovery.SafeURL(cfg.Hit)
+	cfg.Hit = safeHit(cfg.Hit)
+	if len(cfg.Targets) > 0 {
+		targets := make([]string, len(cfg.Targets))
+		for i, t := range cfg.Targets {
+			targets[i] = discovery.SafeURL(t)
+		}
+		cfg.Targets = targets
+	}
+	if len(cfg.LBHeaders) > 0 {
+		cfg.LBHeaders = slices.Clone(cfg.LBHeaders)
+	}
+	if len(cfg.MCPTools) > 0 {
+		cfg.MCPTools = slices.Clone(cfg.MCPTools)
+	}
 
 	totalLemmings := r.cfg.Terrain * r.cfg.Pack
 	data := Data{
@@ -1448,8 +1755,224 @@ func (r *Reporter) buildReportDataLocked() Data {
 		}
 	}
 
+	data.Capacity = cloneCapacitySummary(r.capacity)
+	data.Protocol = r.buildProtocolReportLocked()
+	data.LoadBalancer = r.buildLBReportLocked()
+
 	data.Gates, data.Verdict = r.evaluateGates(data)
 	return data
+}
+
+func safeHit(raw string) string {
+	if !strings.Contains(raw, ",") {
+		return discovery.SafeURL(raw)
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, discovery.SafeURL(p))
+		}
+	}
+	return strings.Join(out, ",")
+}
+
+func sortedOps(m map[string]*opStats) []*opStats {
+	all := make([]*opStats, 0, len(m))
+	for _, os := range m {
+		all = append(all, os)
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].Hits != all[j].Hits {
+			return all[i].Hits > all[j].Hits
+		}
+		return all[i].Operation < all[j].Operation
+	})
+	return all
+}
+
+func sortedBackends(m map[string]*backendStats) []*backendStats {
+	all := make([]*backendStats, 0, len(m))
+	for _, bs := range m {
+		all = append(all, bs)
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].Hits != all[j].Hits {
+			return all[i].Hits > all[j].Hits
+		}
+		return all[i].Backend < all[j].Backend
+	})
+	return all
+}
+
+func computeBackendFairness(backends []*backendStats) (totalHits int64, jain float64, maxSkew float64) {
+	n := len(backends)
+	if n == 0 {
+		return 0, 0, 0
+	}
+	var sum, sumSq float64
+	for _, bs := range backends {
+		totalHits += bs.Hits
+		x := float64(bs.Hits)
+		sum += x
+		sumSq += x * x
+	}
+	if sumSq > 0 {
+		jain = (sum * sum) / (float64(n) * sumSq)
+	}
+	if totalHits > 0 {
+		ideal := 100.0 / float64(n)
+		for _, bs := range backends {
+			share := 100.0 * float64(bs.Hits) / float64(totalHits)
+			if skew := math.Abs(share - ideal); skew > maxSkew {
+				maxSkew = skew
+			}
+		}
+	}
+	return totalHits, jain, maxSkew
+}
+
+func (r *Reporter) buildProtocolReportLocked() *ProtocolReport {
+	if !r.cfg.IsNonHTTP() && len(r.byOp) == 0 && r.wsFramesSent == 0 && r.wsFramesRecv == 0 && r.sseEvents == 0 && r.mcpWorkload == nil {
+		return nil
+	}
+	name := strings.ToLower(strings.TrimSpace(r.cfg.Protocol))
+	if name == "" || name == protocol.Auto || name == protocol.HTTP {
+		switch {
+		case r.observedProtocol != "":
+			name = r.observedProtocol
+		case r.mcpWorkload != nil:
+			name = protocol.MCP
+		case r.wsFramesSent > 0 || r.wsFramesRecv > 0:
+			name = protocol.WS
+		case r.sseEvents > 0 || r.ttfe.hist.count > 0:
+			name = protocol.SSE
+		case name == "":
+			name = "custom"
+		}
+	}
+
+	var transport string
+	if r.mcpWorkload != nil && r.mcpWorkload.Transport != "" {
+		transport = r.mcpWorkload.Transport
+	} else if name == protocol.MCP && r.cfg.MCPTransport != "" && r.cfg.MCPTransport != protocol.MCPAuto {
+		transport = r.cfg.MCPTransport
+	} else if name == protocol.JSONRPC {
+		target := r.cfg.Hit
+		if len(r.cfg.Targets) > 0 {
+			target = r.cfg.Targets[0]
+		}
+		lower := strings.ToLower(strings.TrimSpace(target))
+		switch {
+		case strings.HasPrefix(lower, "ws://"), strings.HasPrefix(lower, "wss://"):
+			transport = protocol.WS
+		case strings.HasPrefix(lower, "http://"), strings.HasPrefix(lower, "https://"):
+			transport = protocol.HTTP
+		}
+	}
+
+	pr := &ProtocolReport{
+		Name:         name,
+		Transport:    transport,
+		WSFramesSent: r.wsFramesSent,
+		WSFramesRecv: r.wsFramesRecv,
+		SSEEvents:    r.sseEvents,
+	}
+	if r.mcpWorkload != nil {
+		pr.ServerName = r.mcpWorkload.Server.Name
+		pr.ServerVersion = r.mcpWorkload.Server.Version
+		pr.ProtocolVersion = r.mcpWorkload.Server.ProtocolVersion
+		pr.DiscoveredTools = slices.Clone(r.mcpWorkload.Discovered)
+		pr.SkippedTools = slices.Clone(r.mcpWorkload.Skipped)
+	}
+	if r.ttfe.hist.count > 0 {
+		pr.TTFEP50 = r.ttfe.Quantile(50)
+		pr.TTFEP95 = r.ttfe.Quantile(95)
+	}
+	if len(r.byOp) > 0 {
+		all := sortedOps(r.byOp)
+		pr.Operations = make([]OperationReport, 0, len(all))
+		for _, os := range all {
+			var failRate float64
+			if os.Completed > 0 {
+				failRate = float64(os.Failed) / float64(os.Completed)
+			}
+			row := OperationReport{
+				Operation: os.Operation,
+				Hits:      os.Hits,
+				Failed:    os.Failed,
+				FailRate:  failRate,
+				Bytes:     os.Bytes,
+			}
+			if os.hist.count > 0 {
+				row.P50 = os.Quantile(50)
+				row.P95 = os.Quantile(95)
+				row.P99 = os.Quantile(99)
+			}
+			pr.Operations = append(pr.Operations, row)
+		}
+	}
+	return pr
+}
+
+func (r *Reporter) buildLBReportLocked() *LBReport {
+	if len(r.cfg.LBHeaders) == 0 && len(r.cfg.Targets) <= 1 && r.cfg.ConnMode != swarm.ConnModeFresh && len(r.byBackend) <= 1 {
+		return nil
+	}
+	all := sortedBackends(r.byBackend)
+	totalHits, jain, maxSkew := computeBackendFairness(all)
+	n := len(all)
+
+	verdict := "skewed"
+	switch {
+	case n == 1 && (len(r.cfg.Targets) > 1 || len(r.cfg.LBHeaders) > 0):
+		verdict = "pinned"
+	case n <= 1:
+		verdict = "single"
+	case maxSkew <= 15.0 && jain >= 0.90:
+		verdict = "balanced"
+	}
+
+	lb := &LBReport{
+		Strategy:       r.cfg.TargetStrategy,
+		ConnMode:       r.cfg.ConnMode,
+		Headers:        slices.Clone(r.cfg.LBHeaders),
+		BackendsCount:  n,
+		JainFairness:   jain,
+		MaxSkewPercent: maxSkew,
+		BalanceVerdict: verdict,
+	}
+	if n > 0 {
+		lb.Backends = make([]BackendReport, 0, n)
+		for _, bs := range all {
+			var sharePct, failRate, reusedPct float64
+			if totalHits > 0 {
+				sharePct = 100.0 * float64(bs.Hits) / float64(totalHits)
+			}
+			if bs.Completed > 0 {
+				failRate = float64(bs.Failed) / float64(bs.Completed)
+			}
+			if bs.Hits > 0 {
+				reusedPct = 100.0 * float64(bs.Reused) / float64(bs.Hits)
+			}
+			row := BackendReport{
+				Backend:       bs.Backend,
+				Hits:          bs.Hits,
+				SharePercent:  sharePct,
+				Failed:        bs.Failed,
+				FailRate:      failRate,
+				ReusedPercent: reusedPct,
+			}
+			if bs.hist.count > 0 {
+				row.P50 = bs.Quantile(50)
+				row.P95 = bs.Quantile(95)
+				row.P99 = bs.Quantile(99)
+			}
+			lb.Backends = append(lb.Backends, row)
+		}
+	}
+	return lb
 }
 
 func (r *Reporter) buildAssetReportLocked(live bool) AssetReport {
@@ -1664,6 +2187,14 @@ func (r *Reporter) evaluateGates(data Data) ([]GateResult, string) {
 			Passed:   data.Room.P95Wait <= r.cfg.MaxQueueWait,
 		})
 	}
+	if data.Capacity != nil && data.Capacity.Best.Concurrency == 0 && !data.Capacity.Interrupted {
+		gates = append(gates, GateResult{
+			Name:     "capacity benchmark",
+			Limit:    ">= 1 concurrent lemming",
+			Observed: "0 concurrent lemmings",
+			Passed:   false,
+		})
+	}
 	switch {
 	case len(gates) == 0:
 		return gates, "NO GATES"
@@ -1851,26 +2382,31 @@ var templateFuncs = map[string]any{
 			return "0 B"
 		}
 	},
-	"ms":          FormatMillis,
-	"pct":         func(f float64) string { return fmt.Sprintf("%.1f%%", f*100) },
-	"pct100":      func(f float64) string { return fmt.Sprintf("%.1f%%", f) },
-	"width":       func(f float64) string { return fmt.Sprintf("%.1f%%", math.Max(f*100, 0.5)) },
-	"float1":      func(f float64) string { return fmt.Sprintf("%.1f", f) },
-	"statusClass": StatusClass,
-	"atoi":        func(s string) int { n, _ := strconv.Atoi(s); return n },
-	"sparkline":   Sparkline,
-	"add":         func(a, b int) int { return a + b },
-	"round":       RoundDuration,
-	"lang":        func(s string) string { tag, _, _ := strings.Cut(s, ","); return tag },
-	"shortID":     func(id string) string { return discovery.Clip(id, 8) },
-	"rescueLine":  RescueLine,
-	"join":        strings.Join,
-	"upper":       strings.ToUpper,
-	"mdCell":      mdCell,
-	"mdFence":     mdFence,
-	"planNames":   planNames,
-	"planSummary": planSummary,
-	"methodClass": methodClass,
+	"ms":           FormatMillis,
+	"pct":          func(f float64) string { return fmt.Sprintf("%.1f%%", f*100) },
+	"pct100":       func(f float64) string { return fmt.Sprintf("%.1f%%", f) },
+	"width":        func(f float64) string { return fmt.Sprintf("%.1f%%", math.Max(f*100, 0.5)) },
+	"width100":     func(f float64) string { return fmt.Sprintf("%.1f%%", math.Min(math.Max(f, 0.5), 100)) },
+	"float1":       func(f float64) string { return fmt.Sprintf("%.1f", f) },
+	"float2":       func(f float64) string { return fmt.Sprintf("%.2f", f) },
+	"float3":       func(f float64) string { return fmt.Sprintf("%.3f", f) },
+	"statusClass":  StatusClass,
+	"verdictClass": verdictClass,
+	"isHTTPURL":    isHTTPURL,
+	"atoi":         func(s string) int { n, _ := strconv.Atoi(s); return n },
+	"sparkline":    Sparkline,
+	"add":          func(a, b int) int { return a + b },
+	"round":        RoundDuration,
+	"lang":         func(s string) string { tag, _, _ := strings.Cut(s, ","); return tag },
+	"shortID":      func(id string) string { return discovery.Clip(id, 8) },
+	"rescueLine":   RescueLine,
+	"join":         strings.Join,
+	"upper":        strings.ToUpper,
+	"mdCell":       mdCell,
+	"mdFence":      mdFence,
+	"planNames":    planNames,
+	"planSummary":  planSummary,
+	"methodClass":  methodClass,
 }
 
 const maxHeroPlanNames = 3
@@ -2017,13 +2553,37 @@ func mdFence(s string) string {
 	return strings.Repeat("`", n)
 }
 
+func verdictClass(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "balanced":
+		return "c2xx"
+	case "skewed":
+		return "c4xx"
+	case "pinned":
+		return "c5xx"
+	default:
+		return "c3xx"
+	}
+}
+
+func isHTTPURL(s string) bool {
+	if strings.Contains(s, ",") {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(s))
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+}
+
 var (
 	markdownTemplate = template.Must(template.New("report.md.tmpl").Funcs(templateFuncs).
 				ParseFS(reportTemplates, "templates/report.md.tmpl"))
 	htmlTemplate = htmltemplate.Must(htmltemplate.New("report.html.tmpl").
 			Funcs(templateFuncs).
-			Funcs(htmltemplate.FuncMap{"timelineSVG": TimelineSVG}).
-			ParseFS(reportTemplates, "templates/report.html.tmpl"))
+			Funcs(htmltemplate.FuncMap{
+			"timelineSVG": TimelineSVG,
+			"capacitySVG": CapacitySVG,
+		}).
+		ParseFS(reportTemplates, "templates/report.html.tmpl"))
 )
 
 func renderMarkdown(model mdTemplateModel) (string, error) {

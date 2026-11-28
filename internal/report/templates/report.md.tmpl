@@ -38,6 +38,74 @@
 | waiting room      | {{formatInt .TotalWaitingRoom}} lemmings held |
 | checksum changes  | {{formatInt .ChecksumChanges}} |
 | error artifacts   | {{formatInt .Forensics.Stats.Captured}} ({{formatInt .Forensics.Stats.WithScreenshots}} screenshots) |
+{{if .Capacity}}
+## capacity benchmark
+
+> **Verdict:** {{mdCell .Capacity.Verdict}}
+
+| metric | value |
+|--------|-------|
+| recommended max | {{.Capacity.RecommendedMax}} concurrent lemmings |
+| best throughput | {{float1 .Capacity.Best.RPS}} req/s (p95 {{ms .Capacity.Best.P95}}, {{pct .Capacity.Best.FailureRate}} fail) |
+| peak throughput | {{float1 .Capacity.Peak.RPS}} req/s at {{.Capacity.Peak.Concurrency}} concurrent lemmings |
+| levels probed   | {{len .Capacity.Levels}} |{{if .Capacity.Options.TargetP95}}
+| slo p95 target  | {{ms .Capacity.Options.TargetP95}} |{{end}}{{if .Capacity.AtMax}}
+| ceiling reached | yes (max {{.Capacity.Options.Max}}) |{{end}}{{if .Capacity.FellBack}}
+| fallback        | fell back from unconfirmed {{.Capacity.Unconfirmed}} |{{end}}{{if .Capacity.Interrupted}}
+| interrupted     | yes |{{end}}
+{{if .Capacity.Levels}}
+| phase | lemmings | visits | errors | fail% | p50 | p95 | p99 | rps | result |
+|-------|----------|--------|--------|-------|-----|-----|-----|-----|--------|
+{{range .Capacity.Levels -}}
+| {{mdCell .Phase}} | {{.Concurrency}} | {{formatInt .Visits}} | {{formatInt .Errors}} | {{pct .FailureRate}} | {{ms .P50}} | {{ms .P95}} | {{ms .P99}} | {{float1 .RPS}} | {{if .Passed}}PASS{{else}}**FAIL**{{if .Reason}} ({{mdCell .Reason}}){{end}}{{end}} |
+{{end}}{{end}}{{end}}{{if .Protocol}}
+## protocol operations
+
+| attribute | value |
+|-----------|-------|
+| protocol  | {{mdCell .Protocol.Name}} |{{if .Protocol.Transport}}
+| transport | {{mdCell .Protocol.Transport}} |{{end}}{{if .Protocol.ServerName}}
+| server    | {{mdCell .Protocol.ServerName}}{{if .Protocol.ServerVersion}} {{mdCell .Protocol.ServerVersion}}{{end}} |{{end}}{{if .Protocol.ProtocolVersion}}
+| protocol version | {{mdCell .Protocol.ProtocolVersion}} |{{end}}{{if or .Protocol.WSFramesSent .Protocol.WSFramesRecv (eq .Protocol.Name "ws")}}
+| ws frames sent | {{formatInt .Protocol.WSFramesSent}} |
+| ws frames recv | {{formatInt .Protocol.WSFramesRecv}} |{{end}}{{if or .Protocol.SSEEvents .Protocol.TTFEP50 .Protocol.TTFEP95 (eq .Protocol.Name "sse")}}
+| sse events | {{formatInt .Protocol.SSEEvents}} |
+| ttfe p50   | {{ms .Protocol.TTFEP50}} |
+| ttfe p95   | {{ms .Protocol.TTFEP95}} |{{end}}
+{{if .Protocol.DiscoveredTools}}
+**Discovered tools ({{len .Protocol.DiscoveredTools}}):** {{range $i, $t := .Protocol.DiscoveredTools}}{{if $i}}, {{end}}`{{mdCell $t}}`{{end}}
+{{end}}{{if .Protocol.SkippedTools}}
+### skipped tools
+
+| tool | reason |
+|------|--------|
+{{range .Protocol.SkippedTools -}}
+| {{mdCell .Name}} | {{mdCell .Reason}} |
+{{end}}{{end}}{{if .Protocol.Operations}}
+### operations
+
+| operation | hits | failed | fail% | p50 | p95 | p99 | bytes |
+|-----------|------|--------|-------|-----|-----|-----|-------|
+{{range .Protocol.Operations -}}
+| {{mdCell .Operation}} | {{formatInt .Hits}} | {{formatInt .Failed}} | {{pct .FailRate}} | {{ms .P50}} | {{ms .P95}} | {{ms .P99}} | {{.Bytes | formatBytesInt}} |
+{{end}}{{end}}{{end}}{{if .LoadBalancer}}
+## load-balancer distribution
+
+| metric | value |
+|--------|-------|
+| balance verdict | {{mdCell .LoadBalancer.BalanceVerdict}} |
+| unique backends | {{.LoadBalancer.BackendsCount}} |
+| jain fairness   | {{float3 .LoadBalancer.JainFairness}} |
+| max skew        | {{pct100 .LoadBalancer.MaxSkewPercent}} |{{if .LoadBalancer.Strategy}}
+| strategy        | {{mdCell .LoadBalancer.Strategy}} |{{end}}{{if .LoadBalancer.ConnMode}}
+| conn mode       | {{mdCell .LoadBalancer.ConnMode}} |{{end}}{{if .LoadBalancer.Headers}}
+| lb headers      | {{mdCell (join .LoadBalancer.Headers ", ")}} |{{end}}
+{{if .LoadBalancer.Backends}}
+| backend | hits | share | failed | fail% | reused% | p50 | p95 | p99 |
+|---------|------|-------|--------|-------|---------|-----|-----|-----|
+{{range .LoadBalancer.Backends -}}
+| {{mdCell .Backend}} | {{formatInt .Hits}} | {{pct100 .SharePercent}} | {{formatInt .Failed}} | {{pct .FailRate}} | {{pct100 .ReusedPercent}} | {{ms .P50}} | {{ms .P95}} | {{ms .P99}} |
+{{end}}{{end}}{{end}}
 {{if .Plan}}
 ## plan execution
 

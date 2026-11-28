@@ -120,6 +120,23 @@ tr.failed td { background:rgba(254,68,80,.07); }
 .chart .area { stroke:none; opacity:.18; }
 .s-rate { stroke:var(--cyan); fill:var(--cyan); } .s-fail { fill:var(--red); opacity:.85; }
 .s-alive { stroke:var(--yellow); } .s-queued { stroke:var(--orange); } .s-p95 { stroke:var(--pink); } .s-p50 { stroke:var(--cyan); }
+.cap-slo { stroke:var(--yellow); stroke-width:1.6; }
+.cap-slo-label { fill:var(--yellow); font-size:11px; font-family:var(--mono); font-weight:700; }
+.cap-best { stroke:var(--green); stroke-width:1.8; }
+.cap-best-ring { fill:none; stroke:var(--green); stroke-width:2.5; }
+.cap-best-label { fill:var(--green); }
+.cap-peak { stroke:var(--orange); stroke-width:1.6; }
+.cap-peak-ring { fill:none; stroke:var(--orange); stroke-width:2.2; }
+.cap-peak-label { fill:var(--orange); }
+.cap-marker { font-size:11px; font-family:var(--mono); font-weight:700; }
+.cap-dot-pass { fill:var(--green); stroke:var(--surface); stroke-width:1.5; }
+.cap-dot-fail { fill:var(--red); stroke:var(--surface); stroke-width:1.5; }
+.cap-dot-rps { fill:var(--cyan); stroke:var(--surface); stroke-width:1.2; }
+.cap-callout { background:var(--surface); border:1px solid var(--line); border-left:4px solid var(--green); border-radius:var(--radius); padding:16px 20px; margin-bottom:16px; }
+.cap-callout.bad { border-left-color:var(--red); }
+.cap-callout.warn { border-left-color:var(--yellow); }
+.cap-callout h3 { font-size:17px; margin-bottom:4px; }
+.proto-tags { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
 .legend { display:flex; flex-wrap:wrap; gap:16px; font-size:13px; color:var(--muted); }
 .legend i { display:inline-block; width:18px; height:3px; border-radius:2px; vertical-align:middle; margin-right:6px; }
 
@@ -168,7 +185,7 @@ footer { color:var(--muted); font-size:13px; text-align:center; margin-top:40px;
   <div class="floor" aria-hidden="true"></div>
   <h1>LEMMINGS</h1>
   <p class="sub">
-    <a href="{{.Config.Hit}}">{{.Config.Hit}}</a> · {{.GeneratedAt.Format "2006-01-02 15:04 MST"}} · {{round .Duration}}{{if .Plan}} · plan {{with planSummary .Plan}}<strong{{with planNames $.Plan}} title="{{.}}"{{end}}>{{.}}</strong>{{else}}<strong>enabled</strong>{{end}}{{end}}
+    {{if isHTTPURL .Config.Hit}}<a href="{{.Config.Hit}}">{{.Config.Hit}}</a>{{else}}<span>{{.Config.Hit}}</span>{{end}} · {{.GeneratedAt.Format "2006-01-02 15:04 MST"}} · {{round .Duration}}{{if .Plan}} · plan {{with planSummary .Plan}}<strong{{with planNames $.Plan}} title="{{.}}"{{end}}>{{.}}</strong>{{else}}<strong>enabled</strong>{{end}}{{end}}
   </p>
   <div class="hero-pad"></div>
 </header>
@@ -206,6 +223,125 @@ footer { color:var(--muted); font-size:13px; text-align:center; margin-top:40px;
   <div class="kpi"><span>transferred</span><strong>{{.TotalBytes | formatBytesInt}}</strong><em>decoded page bodies</em></div>
   <div class="kpi"><span>error artifacts</span><strong{{if .Forensics.Stats.Captured}} class="warn-text"{{end}}>{{formatInt .Forensics.Stats.Captured}}</strong><em>{{formatInt .Forensics.Stats.WithScreenshots}} screenshots</em></div>
 </section>
+
+{{if .Capacity}}
+<h2 class="section">Capacity benchmark</h2>
+<div class="cap-callout{{if eq .Capacity.Best.Concurrency 0}} bad{{else if or .Capacity.FellBack .Capacity.Interrupted .Capacity.AtMax}} warn{{end}}">
+  <h3>{{.Capacity.Verdict}}</h3>
+  <p class="muted">
+    Recommended max: <strong>{{.Capacity.RecommendedMax}}</strong> concurrent lemmings{{if .Capacity.Options.TargetP95}} · SLO p95 &le; {{ms .Capacity.Options.TargetP95}}{{end}} · max fail {{pct .Capacity.Options.MaxFailureRate}}{{if .Capacity.AtMax}} · <span class="warn-text">reached configured ceiling ({{.Capacity.Options.Max}})</span>{{end}}{{if .Capacity.FellBack}} · <span class="warn-text">fell back from unconfirmed {{.Capacity.Unconfirmed}}</span>{{end}}{{if .Capacity.Interrupted}} · <span class="warn-text">interrupted</span>{{end}}
+  </p>
+</div>
+<section class="kpis">
+  <div class="kpi"><span>confirmed max</span><strong class="{{if eq .Capacity.Best.Concurrency 0}}fail-text{{else}}pass-text{{end}}">{{.Capacity.RecommendedMax}}</strong><em>{{if .Capacity.Best.Concurrency}}p95 {{ms .Capacity.Best.P95}} · {{float1 .Capacity.Best.RPS}} req/s{{else}}no passing level{{end}}</em></div>
+  <div class="kpi"><span>peak throughput</span><strong>{{float1 .Capacity.Peak.RPS}} / s</strong><em>at {{.Capacity.Peak.Concurrency}} lemmings</em></div>
+  <div class="kpi"><span>best fail rate</span><strong{{if .Capacity.Best.Errors}} class="warn-text"{{end}}>{{pct .Capacity.Best.FailureRate}}</strong><em>{{formatInt .Capacity.Best.Errors}} errors / {{formatInt .Capacity.Best.Visits}} visits</em></div>
+  <div class="kpi"><span>levels probed</span><strong>{{len .Capacity.Levels}}</strong><em>start {{.Capacity.Options.Start}} · ceiling {{.Capacity.Options.Max}}</em></div>
+</section>
+<div class="card" style="margin-bottom:16px">
+  <div class="legend">
+    <span><i style="background:var(--pink)"></i>p95 latency (ms)</span>
+    <span><i style="background:var(--cyan)"></i>throughput (req/s)</span>
+    {{if .Capacity.Options.TargetP95}}<span><i style="background:var(--yellow)"></i>SLO budget ({{ms .Capacity.Options.TargetP95}})</span>{{end}}
+    {{if .Capacity.Best.Concurrency}}<span><i style="background:var(--green)"></i>confirmed max ({{.Capacity.Best.Concurrency}})</span>{{end}}
+    {{if .Capacity.Peak.Concurrency}}<span><i style="background:var(--orange)"></i>peak knee ({{.Capacity.Peak.Concurrency}})</span>{{end}}
+  </div>
+  {{capacitySVG .Capacity}}
+</div>
+{{if .Capacity.Levels}}
+<div class="card scroll"><table>
+  <tr><th>phase</th><th class="num">lemmings</th><th class="num">visits</th><th class="num">errors</th><th class="num">fail%</th><th class="num">p50</th><th class="num">p95</th><th class="num">p99</th><th class="num">rps</th><th>result</th></tr>
+  {{range .Capacity.Levels}}<tr{{if not .Passed}} class="failed"{{end}}>
+    <td class="nowrap"><span class="chip c3xx">{{.Phase}}</span></td>
+    <td class="num"><strong>{{.Concurrency}}</strong></td>
+    <td class="num">{{formatInt .Visits}}</td>
+    <td class="num{{if .Errors}} fail-text{{end}}">{{formatInt .Errors}}</td>
+    <td class="num{{if not .Passed}} fail-text{{end}}">{{pct .FailureRate}}</td>
+    <td class="num">{{ms .P50}}</td>
+    <td class="num">{{ms .P95}}</td>
+    <td class="num">{{ms .P99}}</td>
+    <td class="num">{{float1 .RPS}}</td>
+    <td>{{if .Passed}}<span class="chip c2xx">PASS</span>{{else}}<span class="chip c5xx">FAIL</span>{{if .Reason}} <span class="sub-note fail-text">{{.Reason}}</span>{{end}}{{end}}</td>
+  </tr>{{end}}
+</table></div>
+{{end}}
+{{end}}
+
+{{if .Protocol}}
+<h2 class="section">Protocol operations</h2>
+<section class="kpis">
+  <div class="kpi"><span>protocol</span><strong>{{upper .Protocol.Name}}</strong><em>{{if .Protocol.Transport}}transport: {{.Protocol.Transport}}{{else}}wire protocol{{end}}</em></div>
+  {{if .Protocol.ServerName}}<div class="kpi"><span>server</span><strong>{{.Protocol.ServerName}}</strong><em>{{if .Protocol.ServerVersion}}v{{.Protocol.ServerVersion}}{{end}}{{if .Protocol.ProtocolVersion}}{{if .Protocol.ServerVersion}} · {{end}}proto {{.Protocol.ProtocolVersion}}{{end}}</em></div>{{end}}
+  {{if or .Protocol.WSFramesSent .Protocol.WSFramesRecv (eq .Protocol.Name "ws")}}<div class="kpi"><span>ws frames</span><strong>{{formatInt .Protocol.WSFramesSent}} / {{formatInt .Protocol.WSFramesRecv}}</strong><em>sent / received</em></div>{{end}}
+  {{if or .Protocol.SSEEvents .Protocol.TTFEP50 .Protocol.TTFEP95 (eq .Protocol.Name "sse")}}<div class="kpi"><span>sse events</span><strong>{{formatInt .Protocol.SSEEvents}}</strong><em>ttfe p50 {{ms .Protocol.TTFEP50}} · p95 {{ms .Protocol.TTFEP95}}</em></div>{{end}}
+  <div class="kpi"><span>operations</span><strong>{{len .Protocol.Operations}}</strong><em>distinct tracked ops</em></div>
+</section>
+{{if or .Protocol.DiscoveredTools .Protocol.SkippedTools}}
+<div class="grid-2" style="margin-bottom:16px">
+  {{if .Protocol.DiscoveredTools}}
+  <div>
+    <div class="card">
+      <div class="subhead" style="margin-top:0">Discovered MCP tools ({{len .Protocol.DiscoveredTools}})</div>
+      <div class="proto-tags">{{range .Protocol.DiscoveredTools}}<span class="tag-item">{{.}}</span>{{end}}</div>
+    </div>
+  </div>
+  {{end}}
+  {{if .Protocol.SkippedTools}}
+  <div>
+    <div class="card scroll">
+      <div class="subhead" style="margin-top:0">Skipped MCP tools ({{len .Protocol.SkippedTools}})</div>
+      <table>
+        <tr><th>tool</th><th>reason</th></tr>
+        {{range .Protocol.SkippedTools}}<tr><td class="mono">{{.Name}}</td><td class="muted">{{.Reason}}</td></tr>{{end}}
+      </table>
+    </div>
+  </div>
+  {{end}}
+</div>
+{{end}}
+{{if .Protocol.Operations}}
+<div class="card scroll"><table>
+  <tr><th>operation</th><th class="num">hits</th><th class="num">failed</th><th class="num">fail%</th><th class="num">p50</th><th class="num">p95</th><th class="num">p99</th><th class="num">bytes</th></tr>
+  {{range .Protocol.Operations}}<tr{{if .Failed}} class="failed"{{end}}>
+    <td class="url">{{.Operation}}</td>
+    <td class="num">{{formatInt .Hits}}</td>
+    <td class="num{{if .Failed}} fail-text{{end}}">{{formatInt .Failed}}</td>
+    <td class="num{{if .Failed}} fail-text{{end}}">{{pct .FailRate}}</td>
+    <td class="num">{{ms .P50}}</td>
+    <td class="num">{{ms .P95}}</td>
+    <td class="num">{{ms .P99}}</td>
+    <td class="num muted">{{.Bytes | formatBytesInt}}</td>
+  </tr>{{end}}
+</table></div>
+{{end}}
+{{end}}
+
+{{if .LoadBalancer}}
+<h2 class="section">Load-balancer distribution</h2>
+<section class="kpis">
+  <div class="kpi"><span>balance verdict</span><strong><span class="chip {{verdictClass .LoadBalancer.BalanceVerdict}}">{{upper .LoadBalancer.BalanceVerdict}}</span></strong><em>{{.LoadBalancer.BackendsCount}} unique backend{{if ne .LoadBalancer.BackendsCount 1}}s{{end}}</em></div>
+  <div class="kpi"><span>jain fairness</span><strong>{{float3 .LoadBalancer.JainFairness}}</strong><em>1.000 = perfectly balanced</em></div>
+  <div class="kpi"><span>max skew</span><strong{{if gt .LoadBalancer.MaxSkewPercent 15.0}} class="warn-text"{{end}}>{{pct100 .LoadBalancer.MaxSkewPercent}}</strong><em>max |share &minus; ideal|</em></div>
+  <div class="kpi"><span>routing</span><strong>{{if .LoadBalancer.Strategy}}{{.LoadBalancer.Strategy}}{{else}}default{{end}}</strong><em>conn {{if .LoadBalancer.ConnMode}}{{.LoadBalancer.ConnMode}}{{else}}reuse{{end}}{{if .LoadBalancer.Headers}} · {{join .LoadBalancer.Headers ", "}}{{end}}</em></div>
+</section>
+{{if .LoadBalancer.Backends}}
+<div class="card scroll"><table>
+  <tr><th>backend</th><th class="num">hits</th><th class="num">share</th><th class="hit-bar"></th><th class="num">failed</th><th class="num">fail%</th><th class="num">reused%</th><th class="num">p50</th><th class="num">p95</th><th class="num">p99</th></tr>
+  {{range .LoadBalancer.Backends}}<tr{{if .Failed}} class="failed"{{end}}>
+    <td class="url">{{.Backend}}</td>
+    <td class="num">{{formatInt .Hits}}</td>
+    <td class="num">{{pct100 .SharePercent}}</td>
+    <td class="hit-bar"><div class="bar-track"><div class="bar" style="width:{{width100 .SharePercent}}"></div></div></td>
+    <td class="num{{if .Failed}} fail-text{{end}}">{{formatInt .Failed}}</td>
+    <td class="num{{if .Failed}} fail-text{{end}}">{{pct .FailRate}}</td>
+    <td class="num">{{pct100 .ReusedPercent}}</td>
+    <td class="num">{{ms .P50}}</td>
+    <td class="num">{{ms .P95}}</td>
+    <td class="num">{{ms .P99}}</td>
+  </tr>{{end}}
+</table></div>
+{{end}}
+{{end}}
 
 {{if .Plan}}
 <h2 class="section">Plan execution</h2>
