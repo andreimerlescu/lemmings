@@ -48,8 +48,10 @@ type BuildOptions struct {
 	Crawl      bool
 	CrawlDepth int
 	// TLSConfig overrides the default MinTLSConfig used for HTTPS discovery
-	// requests. When non-nil, it is cloned before use; when nil, MinTLSConfig()
-	// is used.
+	// requests. When non-nil, it is cloned and hardened before use
+	// (InsecureSkipVerify forced false, MinVersion clamped to at least TLS 1.2,
+	// and modern AEAD cipher suites defaulted for TLS 1.2 when unset); when nil,
+	// MinTLSConfig() is used.
 	TLSConfig *tls.Config
 	// OnProgress receives optional status messages (replaces direct stdout writes).
 	OnProgress func(msg string)
@@ -65,8 +67,12 @@ func newIndexClient(hit string, tlsCfg *tls.Config) *http.Client {
 	clientTLS := MinTLSConfig()
 	if tlsCfg != nil {
 		clientTLS = tlsCfg.Clone()
-		if clientTLS.MinVersion == 0 {
+		clientTLS.InsecureSkipVerify = false
+		if clientTLS.MinVersion < tls.VersionTLS12 {
 			clientTLS.MinVersion = tls.VersionTLS12
+		}
+		if clientTLS.MinVersion == tls.VersionTLS12 && len(clientTLS.CipherSuites) == 0 {
+			clientTLS.CipherSuites = modernTLS12CipherSuites()
 		}
 	}
 	tr := &http.Transport{

@@ -1968,3 +1968,233 @@ func TestInspectPollAndInspectGRPCCode(t *testing.T) {
 		t.Errorf("InspectGRPCCode('OK', '') = %+v, want fail", res)
 	}
 }
+
+func TestParsePlanYAML_MultipartCaps(t *testing.T) {
+	// Exactly MaxMultipartFields (64) fields succeeds.
+	buildFieldYAML := func(count int) string {
+		var sb strings.Builder
+		sb.WriteString("plan:\n  - name: upload\n    path: /up\n    method: POST\n    multipart:\n")
+		for i := range count {
+			fmt.Fprintf(&sb, "      - name: f_%d\n        value: ok\n", i)
+		}
+		return sb.String()
+	}
+
+	if _, err := ParsePlanYAML(strings.NewReader(buildFieldYAML(MaxMultipartFields)), "mp-exact", testOrigin, DefaultMaxPlanItems); err != nil {
+		t.Fatalf("ParsePlanYAML(%d fields) unexpected error: %v", MaxMultipartFields, err)
+	}
+	if _, err := ParsePlanYAML(strings.NewReader(buildFieldYAML(MaxMultipartFields+1)), "mp-too-many", testOrigin, DefaultMaxPlanItems); err == nil || !strings.Contains(err.Error(), "fields") {
+		t.Fatalf("ParsePlanYAML(%d fields) error = %v, want field count error", MaxMultipartFields+1, err)
+	}
+
+	// Synthetic bytes sum at exact MaxMultipartBodyBytes (4 * 8 MiB = 32 MiB) succeeds.
+	exactBytesYAML := fmt.Sprintf(`plan:
+  - name: exact-32m
+    path: /up
+    method: POST
+    multipart:
+      - name: p1
+        bytes: %d
+      - name: p2
+        bytes: %d
+      - name: p3
+        bytes: %d
+      - name: p4
+        bytes: %d
+`, MaxMultipartFileBytes, MaxMultipartFileBytes, MaxMultipartFileBytes, MaxMultipartFileBytes)
+	if _, err := ParsePlanYAML(strings.NewReader(exactBytesYAML), "mp-exact-bytes", testOrigin, DefaultMaxPlanItems); err != nil {
+		t.Fatalf("ParsePlanYAML(exact 32 MiB) unexpected error: %v", err)
+	}
+
+	// Exceeding MaxMultipartBodyBytes via synthetic bytes fails.
+	overBytesYAML := exactBytesYAML + "      - name: p5\n        bytes: 1\n"
+	if _, err := ParsePlanYAML(strings.NewReader(overBytesYAML), "mp-over-bytes", testOrigin, DefaultMaxPlanItems); err == nil || !strings.Contains(err.Error(), "total payload exceeds") {
+		t.Fatalf("ParsePlanYAML(32 MiB + 1 byte) error = %v, want total payload error", err)
+	}
+
+	// Exceeding MaxMultipartBodyBytes via bytes + value fails.
+	overValuePlusBytesYAML := exactBytesYAML + "      - name: note\n        value: x\n"
+	if _, err := ParsePlanYAML(strings.NewReader(overValuePlusBytesYAML), "mp-over-val-bytes", testOrigin, DefaultMaxPlanItems); err == nil || !strings.Contains(err.Error(), "total payload exceeds") {
+		t.Fatalf("ParsePlanYAML(32 MiB + 1 byte value) error = %v, want total payload error", err)
+	}
+
+	// Separate steps each under MaxMultipartBodyBytes succeed (cap is per step).
+	twoStepYAML := fmt.Sprintf(`plan:
+  - name: step-1
+    path: /up1
+    method: POST
+    multipart:
+      - name: a1
+        bytes: %d
+      - name: a2
+        bytes: %d
+      - name: a3
+        bytes: %d
+  - name: step-2
+    path: /up2
+    method: POST
+    multipart:
+      - name: b1
+        bytes: %d
+      - name: b2
+        bytes: %d
+      - name: b3
+        bytes: %d
+`, MaxMultipartFileBytes, MaxMultipartFileBytes, MaxMultipartFileBytes, MaxMultipartFileBytes, MaxMultipartFileBytes, MaxMultipartFileBytes)
+	if _, err := ParsePlanYAML(strings.NewReader(twoStepYAML), "mp-two-steps", testOrigin, DefaultMaxPlanItems); err != nil {
+		t.Fatalf("ParsePlanYAML(two 24 MiB steps) unexpected error: %v", err)
+	}
+
+	// LoadSuite / resolveMultipartFiles enforces aggregate cap across values + bytes + resolved file sizes.
+	dir := t.TempDir()
+	makeSizedFile := func(rel string, size int64) {
+		t.Helper()
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		f, err := os.Create(full)
+		if err != nil {
+			t.Fatalf("Create %q: %v", full, err)
+		}
+		if err := f.Truncate(size); err != nil {
+			_ = f.Close()
+			t.Fatalf("Truncate %q: %v", full, err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close %q: %v", full, err)
+		}
+	}
+	makeSizedFile("f8m.bin", MaxMultipartFileBytes)
+	makeSizedFile("f1b.bin", 1)
+
+	exactFilesPlan := filepath.Join(dir, "exact-files.yaml")
+	writeTestFile(t, exactFilesPlan, `plan:
+  - name: four-files
+    path: /up
+    method: POST
+    multipart:
+      - name: f1
+        file: f8m.bin
+      - name: f2
+        file: f8m.bin
+      - name: f3
+        file: f8m.bin
+      - name: f4
+        file: f8m.bin
+`)
+	if _, err := LoadSuite(exactFilesPlan, testOrigin, DefaultMaxPlanItems); err != nil {
+		t.Fatalf("LoadSuite(4 x 8 MiB files) unexpected error: %v", err)
+	}
+
+	overFilesPlan := filepath.Join(dir, "over-files.yaml")
+	writeTestFile(t, overFilesPlan, `plan:
+  - name: five-files
+    path: /up
+    method: POST
+    multipart:
+      - name: f1
+        file: f8m.bin
+      - name: f2
+        file: f8m.bin
+      - name: f3
+        file: f8m.bin
+      - name: f4
+        file: f8m.bin
+      - name: f5
+        file: f1b.bin
+`)
+	if _, err := LoadSuite(overFilesPlan, testOrigin, DefaultMaxPlanItems); err == nil || !strings.Contains(err.Error(), "total payload exceeds") {
+		t.Fatalf("LoadSuite(4 x 8 MiB + 1 byte file) error = %v, want total payload error", err)
+	}
+
+	mixedOverPlan := filepath.Join(dir, "mixed-over.yaml")
+	writeTestFile(t, mixedOverPlan, fmt.Sprintf(`plan:
+  - name: mixed-over
+    path: /up
+    method: POST
+    multipart:
+      - name: f1
+        file: f8m.bin
+      - name: f2
+        file: f8m.bin
+      - name: b1
+        bytes: %d
+      - name: b2
+        bytes: %d
+      - name: v1
+        value: x
+`, MaxMultipartFileBytes, MaxMultipartFileBytes))
+	if _, err := LoadSuite(mixedOverPlan, testOrigin, DefaultMaxPlanItems); err == nil || !strings.Contains(err.Error(), "total payload exceeds") {
+		t.Fatalf("LoadSuite(files + bytes + value > 32 MiB) error = %v, want total payload error", err)
+	}
+
+	// Setup step aggregate file cap is also enforced by resolveMultipartFiles.
+	setupOverPlan := filepath.Join(dir, "setup-over.yaml")
+	writeTestFile(t, setupOverPlan, `setup:
+  - name: seed-upload
+    path: /up
+    method: POST
+    multipart:
+      - name: f1
+        file: f8m.bin
+      - name: f2
+        file: f8m.bin
+      - name: f3
+        file: f8m.bin
+      - name: f4
+        file: f8m.bin
+      - name: f5
+        file: f1b.bin
+plan:
+  - path: /
+`)
+	if _, err := LoadSuite(setupOverPlan, testOrigin, DefaultMaxPlanItems); err == nil || !strings.Contains(err.Error(), "total payload exceeds") {
+		t.Fatalf("LoadSuite(setup multipart > 32 MiB) error = %v, want total payload error", err)
+	}
+}
+
+func TestParsePlanYAML_GRPCMetadataKeyHardening(t *testing.T) {
+	badCases := []struct {
+		name    string
+		keyYAML string
+		wantSub string
+	}{
+		{"pseudo-header authority", `":authority"`, "must not start with ':'"},
+		{"pseudo-header path", `":path"`, "must not start with ':'"},
+		{"pseudo-header method", `":method"`, "must not start with ':'"},
+		{"host lowercase", `"host"`, "Host"},
+		{"host mixed case", `"Host"`, "Host"},
+		{"host uppercase", `"HOST"`, "Host"},
+		{"internal space", `"x bad"`, "whitespace"},
+		{"leading space", `" x-key"`, "whitespace"},
+		{"trailing space", `"x-key "`, "whitespace"},
+		{"tab in key", `"x\tkey"`, "whitespace"},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := fmt.Sprintf("plan:\n  - grpc-method: svc.v1.API/Call\n    grpc-metadata:\n      - key: %s\n        value: ok\n", tc.keyYAML)
+			_, err := ParsePlanYAML(strings.NewReader(doc), "grpc-md", testOrigin, DefaultMaxPlanItems)
+			if err == nil {
+				t.Fatalf("ParsePlanYAML(%s) = nil, want error containing %q", tc.keyYAML, tc.wantSub)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Errorf("ParsePlanYAML(%s) error = %q, want substring %q", tc.keyYAML, err.Error(), tc.wantSub)
+			}
+		})
+	}
+
+	// Valid gRPC metadata keys remain accepted.
+	okDoc := `plan:
+  - grpc-method: svc.v1.API/Call
+    grpc-metadata:
+      - key: authorization
+        value: Bearer demo-token
+      - key: x-request-id
+        value: req-1
+`
+	if _, err := ParsePlanYAML(strings.NewReader(okDoc), "grpc-md-ok", testOrigin, DefaultMaxPlanItems); err != nil {
+		t.Fatalf("ParsePlanYAML(valid grpc-metadata) unexpected error: %v", err)
+	}
+}
