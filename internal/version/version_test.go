@@ -7,11 +7,14 @@ func TestStringAndRaw(t *testing.T) {
 	t.Cleanup(func() { Build = orig })
 
 	Build = ""
-	if got := String(); got != "v"+Default {
-		t.Errorf("String() = %q, want %q", got, "v"+Default)
+	if Default != "2.1.0" {
+		t.Errorf("Default = %q, want %q", Default, "2.1.0")
 	}
-	if got := Raw(); got != Default {
-		t.Errorf("Raw() = %q, want %q", got, Default)
+	if got := String(); got != "v2.1.0" {
+		t.Errorf("String() = %q, want %q", got, "v2.1.0")
+	}
+	if got := Raw(); got != "2.1.0" {
+		t.Errorf("Raw() = %q, want %q", got, "2.1.0")
 	}
 
 	Build = "2.1.0-rc1"
