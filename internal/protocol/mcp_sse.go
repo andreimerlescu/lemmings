@@ -44,6 +44,7 @@ type mcpSSESession struct {
 	maxEventLen int64
 	peerAddr    string
 	backend     string
+	tlsInfo     *discovery.TLSInfo
 	headers     http.Header
 
 	ctx    context.Context
@@ -117,7 +118,7 @@ func (c *MCPClient) openLegacySSE(ctx context.Context) (*mcpSSESession, error) {
 	stopHandshake := context.AfterFunc(handshakeCtx, sessCancel)
 
 	start := time.Now()
-	trace := newHTTPTraceCollector(start)
+	trace := newHTTPTraceCollector(start, isMutualTLS(c.auth))
 	req, err := http.NewRequestWithContext(
 		httptrace.WithClientTrace(sessCtx, trace.clientTrace()),
 		http.MethodGet,
@@ -135,7 +136,7 @@ func (c *MCPClient) openLegacySSE(ctx context.Context) (*mcpSSESession, error) {
 
 	client := clientForRequest(c.httpClient, c.targetURL, true)
 	resp, err := client.Do(req)
-	_, peerAddr, _ := trace.snapshot()
+	_, peerAddr, _, tlsInfo := trace.snapshot()
 	if err != nil {
 		stopped := stopHandshake()
 		sessCancel()
@@ -143,6 +144,9 @@ func (c *MCPClient) openLegacySSE(ctx context.Context) (*mcpSSESession, error) {
 			return nil, fmt.Errorf("mcp legacy-sse connect: %w", handshakeCtx.Err())
 		}
 		return nil, fmt.Errorf("mcp legacy-sse connect: %w", sanitizeURLError(err))
+	}
+	if tlsInfo == nil && resp.TLS != nil {
+		tlsInfo = discovery.ExtractTLSInfo(*resp.TLS, isMutualTLS(c.auth))
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -161,6 +165,7 @@ func (c *MCPClient) openLegacySSE(ctx context.Context) (*mcpSSESession, error) {
 		maxEventLen: effectiveMaxBody(c.auth.MaxBodyBytes),
 		peerAddr:    peerAddr,
 		backend:     ResolveLBBackend(resp.Header, c.auth.LBHeaders, peerAddr),
+		tlsInfo:     tlsInfo,
 		headers:     resp.Header.Clone(),
 		ctx:         sessCtx,
 		cancel:      sessCancel,
@@ -375,7 +380,7 @@ func (c *MCPClient) callLegacySSE(ctx context.Context, method string, params any
 	reqCtx, cancel := withRequestTimeout(ctx, c.auth.Timeout)
 	defer cancel()
 
-	trace := newHTTPTraceCollector(start)
+	trace := newHTTPTraceCollector(start, isMutualTLS(c.auth))
 	req, err := http.NewRequestWithContext(
 		httptrace.WithClientTrace(reqCtx, trace.clientTrace()),
 		http.MethodPost,
@@ -404,7 +409,7 @@ func (c *MCPClient) callLegacySSE(ctx context.Context, method string, params any
 
 	client := clientForRequest(c.httpClient, sess.originURL, false)
 	resp, err := client.Do(req)
-	out.Reused, out.PeerAddr, out.TTFB = trace.snapshot()
+	out.Reused, out.PeerAddr, out.TTFB, out.TLS = trace.snapshot()
 	if err != nil {
 		if idKey != "" {
 			sess.deletePending(idKey)
@@ -413,6 +418,12 @@ func (c *MCPClient) callLegacySSE(ctx context.Context, method string, params any
 		out.ErrorKind = classifyError(err)
 		out.Err = fmt.Errorf("mcp legacy-sse post %s: %w", method, sanitizeURLError(err))
 		return out
+	}
+	if out.TLS == nil && resp.TLS != nil {
+		out.TLS = discovery.ExtractTLSInfo(*resp.TLS, isMutualTLS(c.auth))
+	}
+	if out.TLS == nil && sess.tlsInfo != nil {
+		out.TLS = cloneTLSInfo(sess.tlsInfo)
 	}
 	postBody, readErr := readBoundedBody(resp.Body, c.auth.MaxBodyBytes)
 	_ = resp.Body.Close() // read side

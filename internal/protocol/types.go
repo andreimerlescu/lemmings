@@ -1,11 +1,13 @@
 // Package protocol implements bounded, security-hardened protocol clients for
 // Lemmings v2.1.0: MCP (Streamable HTTP, Legacy HTTP+SSE, and stdio),
-// JSON-RPC 2.0 (HTTP and WebSocket), WebSocket, and Server-Sent Events (SSE).
+// JSON-RPC 2.0 (HTTP and WebSocket), WebSocket, Server-Sent Events (SSE), and
+// native gRPC with dynamic server reflection.
 //
 // Every network client validates endpoint origins, enforces same-origin
-// redirects, dials through discovery.SafeDialContext with discovery.MinTLSConfig,
-// bounds response/frame/line sizes, and keeps credentials inside secrets.Secret
-// and secrets.Header until the single header-injection boundary.
+// redirects, dials through discovery.SafeDialContext with discovery.MinTLSConfig
+// (or a cloned caller-supplied AuthConfig.TLSConfig), bounds response/frame/line
+// sizes, and keeps credentials inside secrets.Secret and secrets.Header until
+// the single header-injection boundary.
 package protocol
 
 import (
@@ -38,6 +40,7 @@ const (
 	JSONRPC = "jsonrpc"
 	WS      = "ws"
 	SSE     = "sse"
+	GRPC    = "grpc"
 
 	MCPAuto           = "auto"
 	MCPStreamableHTTP = "streamable-http"
@@ -94,6 +97,7 @@ type AuthConfig struct {
 	Bearer       secrets.Secret   `json:"-"`
 	Headers      []secrets.Header `json:"-"`
 	LBHeaders    []string         `json:"-"`
+	TLSConfig    *tls.Config      `json:"-"`
 	MaxBodyBytes int64
 	Timeout      time.Duration
 	UserAgent    string
@@ -107,7 +111,35 @@ func cloneAuthConfig(auth AuthConfig) AuthConfig {
 	if len(auth.LBHeaders) > 0 {
 		out.LBHeaders = slices.Clone(auth.LBHeaders)
 	}
+	if auth.TLSConfig != nil {
+		out.TLSConfig = auth.TLSConfig.Clone()
+	}
 	return out
+}
+
+func isMutualTLS(auth AuthConfig) bool {
+	return auth.TLSConfig != nil && len(auth.TLSConfig.Certificates) > 0
+}
+
+func tlsConfigForAuth(auth AuthConfig) *tls.Config {
+	if auth.TLSConfig != nil {
+		cfg := auth.TLSConfig.Clone()
+		// Always enforce certificate verification and at least TLS 1.2.
+		cfg.InsecureSkipVerify = false
+		if cfg.MinVersion < tls.VersionTLS12 {
+			cfg.MinVersion = tls.VersionTLS12
+		}
+		return cfg
+	}
+	return discovery.MinTLSConfig()
+}
+
+func cloneTLSInfo(in *discovery.TLSInfo) *discovery.TLSInfo {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	return &cp
 }
 
 func effectiveMaxBody(n int64) int64 {
@@ -134,6 +166,7 @@ type CallOutcome struct {
 	Operation   string
 	URL         string
 	StatusCode  int
+	GRPCCode    string
 	BytesIn     int64
 	BytesOut    int64
 	Duration    time.Duration
@@ -142,6 +175,7 @@ type CallOutcome struct {
 	Reused      bool
 	PeerAddr    string
 	Backend     string
+	TLS         *discovery.TLSInfo
 	Headers     http.Header
 	ContentType string
 	Body        []byte
@@ -244,10 +278,11 @@ func hasHeaderControlChars(s string) bool {
 	return strings.ContainsAny(s, "\r\n\x00")
 }
 
-// newDefaultHTTPClient builds a reusable HTTP client wired through
-// discovery.SafeDialContext and discovery.MinTLSConfig. Callers own its
-// lifetime and reuse it across requests; per-request contexts enforce timeouts.
-func newDefaultHTTPClient() *http.Client {
+// newHTTPClientForAuth builds a reusable HTTP client wired through
+// discovery.SafeDialContext and auth.TLSConfig (cloned when non-nil, else
+// discovery.MinTLSConfig). Callers own its lifetime and reuse it across
+// requests; per-request contexts enforce timeouts.
+func newHTTPClientForAuth(auth AuthConfig) *http.Client {
 	dialer := &net.Dialer{
 		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,
@@ -260,7 +295,7 @@ func newDefaultHTTPClient() *http.Client {
 		MaxIdleConnsPerHost: 32,
 		IdleConnTimeout:     90 * time.Second,
 		TLSHandshakeTimeout: 10 * time.Second,
-		TLSClientConfig:     discovery.MinTLSConfig(),
+		TLSClientConfig:     tlsConfigForAuth(auth),
 	}
 	return &http.Client{
 		Transport: transport,
@@ -305,13 +340,15 @@ func withRequestTimeout(ctx context.Context, timeout time.Duration) (context.Con
 type httpTraceCollector struct {
 	mu       sync.Mutex
 	start    time.Time
+	mutual   bool
 	reused   bool
 	peerAddr string
 	ttfb     time.Duration
+	tlsInfo  *discovery.TLSInfo
 }
 
-func newHTTPTraceCollector(start time.Time) *httpTraceCollector {
-	return &httpTraceCollector{start: start}
+func newHTTPTraceCollector(start time.Time, mutual bool) *httpTraceCollector {
+	return &httpTraceCollector{start: start, mutual: mutual}
 }
 
 func (tc *httpTraceCollector) clientTrace() *httptrace.ClientTrace {
@@ -324,6 +361,18 @@ func (tc *httpTraceCollector) clientTrace() *httptrace.ClientTrace {
 			}
 			tc.mu.Unlock()
 		},
+		TLSHandshakeDone: func(state tls.ConnectionState, err error) {
+			if err != nil {
+				return
+			}
+			info := discovery.ExtractTLSInfo(state, tc.mutual)
+			if info == nil {
+				return
+			}
+			tc.mu.Lock()
+			tc.tlsInfo = info
+			tc.mu.Unlock()
+		},
 		GotFirstResponseByte: func() {
 			tc.mu.Lock()
 			if tc.ttfb == 0 {
@@ -334,10 +383,10 @@ func (tc *httpTraceCollector) clientTrace() *httptrace.ClientTrace {
 	}
 }
 
-func (tc *httpTraceCollector) snapshot() (reused bool, peerAddr string, ttfb time.Duration) {
+func (tc *httpTraceCollector) snapshot() (reused bool, peerAddr string, ttfb time.Duration, tlsInfo *discovery.TLSInfo) {
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
-	return tc.reused, tc.peerAddr, tc.ttfb
+	return tc.reused, tc.peerAddr, tc.ttfb, cloneTLSInfo(tc.tlsInfo)
 }
 
 func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {
@@ -381,6 +430,8 @@ func classifyError(err error) string {
 	}
 	var dnsErr *net.DNSError
 	var certErr *tls.CertificateVerificationError
+	var alertErr tls.AlertError
+	var recordHdrErr tls.RecordHeaderError
 	var unknownAuthority x509.UnknownAuthorityError
 	var hostnameErr x509.HostnameError
 	var netErr net.Error
@@ -405,7 +456,7 @@ func classifyError(err error) string {
 		return "blocked-address"
 	case errors.As(err, &dnsErr):
 		return "dns"
-	case errors.As(err, &certErr), errors.As(err, &unknownAuthority), errors.As(err, &hostnameErr):
+	case errors.As(err, &certErr), errors.As(err, &alertErr), errors.As(err, &recordHdrErr), errors.As(err, &unknownAuthority), errors.As(err, &hostnameErr):
 		return "tls"
 	case errors.Is(err, syscall.ECONNREFUSED):
 		return "refused"

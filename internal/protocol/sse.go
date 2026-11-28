@@ -38,14 +38,16 @@ type SSEClient struct {
 }
 
 // NewSSEClient constructs an SSEClient using httpClient (or a safe default
-// client wired through discovery.SafeDialContext when nil) and auth settings.
+// client wired through discovery.SafeDialContext and auth.TLSConfig when nil)
+// and auth settings.
 func NewSSEClient(httpClient *http.Client, auth AuthConfig) *SSEClient {
+	authCopy := cloneAuthConfig(auth)
 	if httpClient == nil {
-		httpClient = newDefaultHTTPClient()
+		httpClient = newHTTPClientForAuth(authCopy)
 	}
 	return &SSEClient{
 		httpClient: httpClient,
-		auth:       cloneAuthConfig(auth),
+		auth:       authCopy,
 	}
 }
 
@@ -307,7 +309,7 @@ func (c *SSEClient) Stream(
 	}
 	defer cancel()
 
-	trace := newHTTPTraceCollector(start)
+	trace := newHTTPTraceCollector(start, isMutualTLS(c.auth))
 	req, err := http.NewRequestWithContext(
 		httptrace.WithClientTrace(streamCtx, trace.clientTrace()),
 		http.MethodGet,
@@ -329,7 +331,7 @@ func (c *SSEClient) Stream(
 
 	client := clientForRequest(c.httpClient, rawURL, true)
 	resp, err := client.Do(req)
-	out.Reused, out.PeerAddr, out.TTFB = trace.snapshot()
+	out.Reused, out.PeerAddr, out.TTFB, out.TLS = trace.snapshot()
 	if err != nil {
 		out.Duration = time.Since(start)
 		out.Err = fmt.Errorf("sse connect: %w", sanitizeURLError(err))
@@ -337,6 +339,10 @@ func (c *SSEClient) Stream(
 		return out, nil
 	}
 	defer resp.Body.Close() // read side; close error not material
+
+	if out.TLS == nil && resp.TLS != nil {
+		out.TLS = discovery.ExtractTLSInfo(*resp.TLS, isMutualTLS(c.auth))
+	}
 
 	out.StatusCode = resp.StatusCode
 	out.Headers = resp.Header.Clone()

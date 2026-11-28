@@ -76,6 +76,7 @@ type WSClient struct {
 	upgradeHeaders http.Header
 	peerAddr       string
 	backend        string
+	tlsInfo        *discovery.TLSInfo
 
 	writeMu   sync.Mutex
 	readMu    sync.Mutex
@@ -160,15 +161,21 @@ func DialWS(ctx context.Context, rawURL string, cookies []*http.Cookie, auth Aut
 		peerAddr = rawConn.RemoteAddr().String()
 	}
 
-	var netConn net.Conn = rawConn
+	var (
+		netConn net.Conn = rawConn
+		tlsInfo *discovery.TLSInfo
+	)
 	if parsed.Scheme == "wss" {
-		tlsCfg := discovery.MinTLSConfig()
-		tlsCfg.ServerName = host
+		tlsCfg := tlsConfigForAuth(authCopy)
+		if tlsCfg.ServerName == "" {
+			tlsCfg.ServerName = host
+		}
 		tlsConn := tls.Client(rawConn, tlsCfg)
 		if err := tlsConn.HandshakeContext(dialCtx); err != nil {
 			_ = rawConn.Close() // best-effort cleanup on TLS handshake failure
 			return nil, fmt.Errorf("ws tls handshake %s: %w", discovery.SafeURL(rawURL), normalizeWSDialErr(ctx, err, ctxDeadline, deadlineFromCtx))
 		}
+		tlsInfo = discovery.ExtractTLSInfo(tlsConn.ConnectionState(), isMutualTLS(authCopy))
 		cfg.TlsConfig = tlsCfg
 		netConn = tlsConn
 	}
@@ -231,6 +238,7 @@ func DialWS(ctx context.Context, rawURL string, cookies []*http.Cookie, auth Aut
 		upgradeHeaders: upgradeHeaders,
 		peerAddr:       peerAddr,
 		backend:        backend,
+		tlsInfo:        cloneTLSInfo(tlsInfo),
 		handshake: CallOutcome{
 			Protocol:   WS,
 			Operation:  "handshake",
@@ -240,6 +248,7 @@ func DialWS(ctx context.Context, rawURL string, cookies []*http.Cookie, auth Aut
 			TTFB:       elapsed,
 			PeerAddr:   peerAddr,
 			Backend:    backend,
+			TLS:        cloneTLSInfo(tlsInfo),
 			Headers:    upgradeHeaders.Clone(),
 		},
 	}, nil
@@ -274,6 +283,7 @@ func (c *WSClient) HandshakeOutcome() CallOutcome {
 	if c.handshake.Headers != nil {
 		out.Headers = c.handshake.Headers.Clone()
 	}
+	out.TLS = cloneTLSInfo(c.handshake.TLS)
 	return out
 }
 
@@ -417,6 +427,7 @@ func (c *WSClient) Exchange(ctx context.Context, msg string, wait time.Duration,
 		URL:       c.safeURL,
 		PeerAddr:  c.peerAddr,
 		Backend:   c.backend,
+		TLS:       cloneTLSInfo(c.tlsInfo),
 		Headers:   c.upgradeHeaders.Clone(),
 	}
 

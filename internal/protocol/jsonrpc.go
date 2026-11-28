@@ -133,7 +133,7 @@ func NewJSONRPCClient(targetURL string, httpClient *http.Client, wsClient *WSCli
 	switch u.Scheme {
 	case "http", "https":
 		if httpClient == nil {
-			httpClient = newDefaultHTTPClient()
+			httpClient = newHTTPClientForAuth(authCopy)
 		}
 		return &JSONRPCClient{
 			targetURL:  targetURL,
@@ -193,7 +193,7 @@ func (c *JSONRPCClient) callHTTP(ctx context.Context, method string, params any)
 	reqCtx, cancel := withRequestTimeout(ctx, c.auth.Timeout)
 	defer cancel()
 
-	trace := newHTTPTraceCollector(start)
+	trace := newHTTPTraceCollector(start, isMutualTLS(c.auth))
 	req, err := http.NewRequestWithContext(
 		httptrace.WithClientTrace(reqCtx, trace.clientTrace()),
 		http.MethodPost,
@@ -216,7 +216,7 @@ func (c *JSONRPCClient) callHTTP(ctx context.Context, method string, params any)
 
 	client := clientForRequest(c.httpClient, c.targetURL, false)
 	resp, err := client.Do(req)
-	out.Reused, out.PeerAddr, out.TTFB = trace.snapshot()
+	out.Reused, out.PeerAddr, out.TTFB, out.TLS = trace.snapshot()
 	if err != nil {
 		out.Duration = time.Since(start)
 		out.Err = fmt.Errorf("jsonrpc %s: %w", method, sanitizeURLError(err))
@@ -224,6 +224,10 @@ func (c *JSONRPCClient) callHTTP(ctx context.Context, method string, params any)
 		return out
 	}
 	defer resp.Body.Close() // read side; close error not material
+
+	if out.TLS == nil && resp.TLS != nil {
+		out.TLS = discovery.ExtractTLSInfo(*resp.TLS, isMutualTLS(c.auth))
+	}
 
 	out.StatusCode = resp.StatusCode
 	out.Headers = resp.Header.Clone()
@@ -318,6 +322,7 @@ func (c *JSONRPCClient) callWS(ctx context.Context, method string, params any) C
 	out.PeerAddr = hs.PeerAddr
 	out.Backend = hs.Backend
 	out.Headers = hs.Headers
+	out.TLS = hs.TLS
 
 	sent, err := ws.Send(reqCtx, string(payload))
 	if err != nil {

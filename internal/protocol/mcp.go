@@ -123,7 +123,7 @@ func NewMCPClient(cfg MCPClientConfig) (*MCPClient, error) {
 		if cfg.HTTPClient != nil {
 			c.httpClient = cfg.HTTPClient
 		} else {
-			c.httpClient = newDefaultHTTPClient()
+			c.httpClient = newHTTPClientForAuth(authCopy)
 		}
 	case MCPStdio:
 		cmdStr := strings.TrimSpace(cfg.Command)
@@ -439,7 +439,7 @@ func (c *MCPClient) callStreamableHTTP(ctx context.Context, method string, param
 	reqCtx, cancel := withRequestTimeout(ctx, c.auth.Timeout)
 	defer cancel()
 
-	trace := newHTTPTraceCollector(start)
+	trace := newHTTPTraceCollector(start, isMutualTLS(c.auth))
 	req, err := http.NewRequestWithContext(
 		httptrace.WithClientTrace(reqCtx, trace.clientTrace()),
 		http.MethodPost,
@@ -466,7 +466,7 @@ func (c *MCPClient) callStreamableHTTP(ctx context.Context, method string, param
 
 	client := clientForRequest(c.httpClient, c.targetURL, false)
 	resp, err := client.Do(req)
-	out.Reused, out.PeerAddr, out.TTFB = trace.snapshot()
+	out.Reused, out.PeerAddr, out.TTFB, out.TLS = trace.snapshot()
 	if err != nil {
 		out.Duration = time.Since(start)
 		out.ErrorKind = classifyError(err)
@@ -474,6 +474,10 @@ func (c *MCPClient) callStreamableHTTP(ctx context.Context, method string, param
 		return out
 	}
 	defer resp.Body.Close() // read side; close error not material
+
+	if out.TLS == nil && resp.TLS != nil {
+		out.TLS = discovery.ExtractTLSInfo(*resp.TLS, isMutualTLS(c.auth))
+	}
 
 	out.StatusCode = resp.StatusCode
 	out.Headers = resp.Header.Clone()
