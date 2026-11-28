@@ -4,8 +4,11 @@ import (
 	"fmt"
 	htmltemplate "html/template"
 	"math"
+	"sort"
 	"strings"
 	"time"
+
+	"github.com/andreimerlescu/lemmings/v2/internal/capacity"
 )
 
 const (
@@ -75,6 +78,198 @@ func TimelineSVG(points []TimelinePoint) htmltemplate.HTML {
 		chartSeries{values: p50, class: "s-p50", kind: "line"},
 	))
 	return htmltemplate.HTML(b.String())
+}
+
+// CapacitySVG renders an inline SVG chart plotting p95 latency (ms, left Y-axis
+// with optional dashed horizontal SLO budget line) and throughput (req/s, right
+// Y-axis) across sorted unique concurrency levels, keeping the latest/confirmed
+// result per concurrency. Confirmed Max Capacity and Peak Throughput Knee are
+// marked using Synthwave '84 CSS classes.
+func CapacitySVG(summary *capacity.Summary) htmltemplate.HTML {
+	if summary == nil || len(summary.Levels) == 0 {
+		return htmltemplate.HTML(`<p class="muted">No capacity levels were recorded.</p>`)
+	}
+
+	byConc := make(map[int]capacity.LevelResult, len(summary.Levels))
+	for _, lvl := range summary.Levels {
+		if lvl.Concurrency <= 0 {
+			continue
+		}
+		byConc[lvl.Concurrency] = lvl
+	}
+	if len(byConc) == 0 {
+		return htmltemplate.HTML(`<p class="muted">No capacity levels were recorded.</p>`)
+	}
+
+	concs := make([]int, 0, len(byConc))
+	for c := range byConc {
+		concs = append(concs, c)
+	}
+	sort.Ints(concs)
+
+	levels := make([]capacity.LevelResult, len(concs))
+	p95MS := make([]float64, len(concs))
+	rps := make([]float64, len(concs))
+	var leftMax, rightMax float64
+	bestIdx, peakIdx := -1, -1
+
+	for i, c := range concs {
+		lvl := byConc[c]
+		levels[i] = lvl
+		p95MS[i] = sanitizeChartValue(Millis(lvl.P95))
+		rps[i] = sanitizeChartValue(lvl.RPS)
+		leftMax = math.Max(leftMax, p95MS[i])
+		rightMax = math.Max(rightMax, rps[i])
+		if summary.Best.Concurrency > 0 && c == summary.Best.Concurrency {
+			bestIdx = i
+		}
+		if summary.Peak.Concurrency > 0 && c == summary.Peak.Concurrency {
+			peakIdx = i
+		}
+	}
+
+	sloMS := sanitizeChartValue(Millis(summary.Options.TargetP95))
+	if sloMS > 0 {
+		leftMax = math.Max(leftMax, sloMS)
+	}
+
+	const (
+		capH      = 260.0
+		capTop    = 40.0
+		capBottom = 38.0
+	)
+	plotW := chartW - chartLeft - chartRight
+	plotH := capH - capTop - capBottom
+
+	leftTicks, leftTop := niceTicks(leftMax)
+	rightTicks, rightTop := niceTicks(rightMax)
+
+	xAt := func(i int) float64 {
+		if len(levels) == 1 {
+			return chartLeft + plotW/2
+		}
+		return chartLeft + float64(i)/float64(len(levels)-1)*plotW
+	}
+	yAt := func(v, top float64) float64 {
+		return capTop + plotH - v/top*plotH
+	}
+	anchorFor := func(x float64) string {
+		switch {
+		case x < chartLeft+85:
+			return "start"
+		case x > chartW-chartRight-85:
+			return "end"
+		default:
+			return "middle"
+		}
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, `<svg class="chart cap-chart" viewBox="0 0 %.0f %.0f" role="img" aria-label="Capacity benchmark: p95 latency and throughput vs concurrency">`, chartW, capH)
+	b.WriteString(`<title>Capacity benchmark: p95 latency and throughput vs concurrency</title>`)
+
+	for _, t := range leftTicks {
+		yy := yAt(t, leftTop)
+		fmt.Fprintf(&b, `<line class="grid" x1="%.1f" x2="%.1f" y1="%.1f" y2="%.1f"/>`, chartLeft, chartW-chartRight, yy, yy)
+		fmt.Fprintf(&b, `<text class="axis" x="%.1f" y="%.1f" text-anchor="end">%s</text>`, chartLeft-8, yy+4, tickLabel(t))
+	}
+	fmt.Fprintf(&b, `<text class="unit" x="2" y="14">p95 ms</text>`)
+
+	if rightMax > 0 {
+		for _, t := range rightTicks {
+			fmt.Fprintf(&b, `<text class="axis axis-r" x="%.1f" y="%.1f">%s</text>`, chartW-chartRight+8, yAt(t, rightTop)+4, tickLabel(t))
+		}
+		fmt.Fprintf(&b, `<text class="unit axis-r" x="%.1f" y="14" text-anchor="end">req/s</text>`, chartW-2)
+	}
+
+	stride := 1
+	if len(levels) > 16 {
+		stride = (len(levels) + 15) / 16
+	}
+	for i, lvl := range levels {
+		if i%stride != 0 && i != len(levels)-1 && i != bestIdx && i != peakIdx {
+			continue
+		}
+		fmt.Fprintf(&b, `<text class="axis" x="%.1f" y="%.1f" text-anchor="middle">%d</text>`, xAt(i), capH-18, lvl.Concurrency)
+	}
+	fmt.Fprintf(&b, `<text class="unit" x="%.1f" y="%.1f" text-anchor="middle">concurrent lemmings</text>`, chartLeft+plotW/2, capH-4)
+
+	if sloMS > 0 {
+		yy := yAt(sloMS, leftTop)
+		fmt.Fprintf(&b, `<line class="cap-slo dash" x1="%.1f" x2="%.1f" y1="%.1f" y2="%.1f"/>`, chartLeft, chartW-chartRight, yy, yy)
+		labelY := yy - 5
+		if labelY < capTop+10 {
+			labelY = yy + 13
+		}
+		fmt.Fprintf(&b, `<text class="cap-slo-label" x="%.1f" y="%.1f" text-anchor="end">SLO %s</text>`, chartW-chartRight-4, labelY, FormatMillis(summary.Options.TargetP95))
+	}
+
+	if len(levels) >= 2 && rightMax > 0 {
+		var rpsPts strings.Builder
+		for i, v := range rps {
+			fmt.Fprintf(&rpsPts, "%.1f,%.1f ", xAt(i), yAt(v, rightTop))
+		}
+		line := strings.TrimSpace(rpsPts.String())
+		fmt.Fprintf(&b, `<polygon class="s-rate area" points="%.1f,%.1f %s %.1f,%.1f"/>`,
+			xAt(0), capTop+plotH, line, xAt(len(levels)-1), capTop+plotH)
+		fmt.Fprintf(&b, `<polyline class="s-rate line" points="%s"/>`, line)
+	}
+	if rightMax > 0 {
+		for i, v := range rps {
+			fmt.Fprintf(&b, `<circle class="cap-dot-rps" cx="%.1f" cy="%.1f" r="3"/>`, xAt(i), yAt(v, rightTop))
+		}
+	}
+
+	if len(levels) >= 2 {
+		var latPts strings.Builder
+		for i, v := range p95MS {
+			fmt.Fprintf(&latPts, "%.1f,%.1f ", xAt(i), yAt(v, leftTop))
+		}
+		fmt.Fprintf(&b, `<polyline class="s-p95 line" points="%s"/>`, strings.TrimSpace(latPts.String()))
+	}
+	for i, lvl := range levels {
+		cls := "cap-dot-pass"
+		if !lvl.Passed {
+			cls = "cap-dot-fail"
+		}
+		fmt.Fprintf(&b, `<circle class="%s" cx="%.1f" cy="%.1f" r="4"/>`, cls, xAt(i), yAt(p95MS[i], leftTop))
+	}
+
+	bestLabelY := 16.0
+	peakLabelY := 16.0
+	if bestIdx >= 0 && peakIdx >= 0 && math.Abs(xAt(bestIdx)-xAt(peakIdx)) < 160 {
+		peakLabelY = 30.0
+	}
+
+	if peakIdx >= 0 {
+		px := xAt(peakIdx)
+		if peakIdx != bestIdx {
+			fmt.Fprintf(&b, `<line class="cap-peak dash" x1="%.1f" x2="%.1f" y1="%.1f" y2="%.1f"/>`, px, px, capTop, capTop+plotH)
+		}
+		if rightMax > 0 {
+			fmt.Fprintf(&b, `<circle class="cap-peak-ring" cx="%.1f" cy="%.1f" r="7"/>`, px, yAt(rps[peakIdx], rightTop))
+		}
+		fmt.Fprintf(&b, `<text class="cap-marker cap-peak-label" x="%.1f" y="%.1f" text-anchor="%s">Peak Knee: %d (%.1f/s)</text>`,
+			px, peakLabelY, anchorFor(px), levels[peakIdx].Concurrency, rps[peakIdx])
+	}
+
+	if bestIdx >= 0 {
+		bx := xAt(bestIdx)
+		fmt.Fprintf(&b, `<line class="cap-best dash" x1="%.1f" x2="%.1f" y1="%.1f" y2="%.1f"/>`, bx, bx, capTop, capTop+plotH)
+		fmt.Fprintf(&b, `<circle class="cap-best-ring" cx="%.1f" cy="%.1f" r="7"/>`, bx, yAt(p95MS[bestIdx], leftTop))
+		fmt.Fprintf(&b, `<text class="cap-marker cap-best-label" x="%.1f" y="%.1f" text-anchor="%s">Confirmed Max: %d</text>`,
+			bx, bestLabelY, anchorFor(bx), levels[bestIdx].Concurrency)
+	}
+
+	b.WriteString(`</svg>`)
+	return htmltemplate.HTML(b.String())
+}
+
+func sanitizeChartValue(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
+	}
+	return v
 }
 
 func chart(title, leftUnit, rightUnit string, xs []float64, series ...chartSeries) string {

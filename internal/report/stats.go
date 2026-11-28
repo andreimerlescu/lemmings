@@ -127,6 +127,10 @@ type LatencySeries struct {
 	hist      Histogram
 }
 
+func newSeries(exactCap int) LatencySeries {
+	return LatencySeries{exactCap: exactCap}
+}
+
 // Add records one sample.
 func (s *LatencySeries) Add(d time.Duration) {
 	s.hist.Add(d)
