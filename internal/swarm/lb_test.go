@@ -2,16 +2,28 @@ package swarm
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/andreimerlescu/lemmings/v2/internal/discovery"
 	"github.com/andreimerlescu/lemmings/v2/internal/events"
 	"github.com/andreimerlescu/lemmings/v2/internal/plan"
 	"github.com/andreimerlescu/lemmings/v2/internal/protocol"
@@ -441,4 +453,240 @@ func TestJSONRPC_OverWebSocket_Persistent(t *testing.T) {
 		t.Errorf("WSFramesSent=%d WSFramesRecv=%d, want 6 and 6",
 			sw.Metrics().WSFramesSent.Load(), sw.Metrics().WSFramesRecv.Load())
 	}
+}
+
+type swarmTestPKI struct {
+	caPool         *x509.CertPool
+	caCertPath     string
+	serverCert     tls.Certificate
+	clientCertPath string
+	clientKeyPath  string
+}
+
+// newSwarmTestPKI generates an ephemeral runtime ECDSA P-256 CA, server cert
+// (for 127.0.0.1 / localhost), and client mTLS cert in t.TempDir() with 0600
+// key permissions (S1, S8).
+func newSwarmTestPKI(t *testing.T, serverCN string) swarmTestPKI {
+	t.Helper()
+
+	dir := t.TempDir()
+	now := time.Now().Add(-time.Hour)
+	exp := time.Now().Add(48 * time.Hour)
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate CA key: %v", err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Lemmings Swarm Test CA"},
+		NotBefore:             now,
+		NotAfter:              exp,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create CA cert: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("parse CA cert: %v", err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	caCertPath := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(caCertPath, caPEM, 0o600); err != nil {
+		t.Fatalf("write CA cert: %v", err)
+	}
+	caPool := x509.NewCertPool()
+	caPool.AddCert(caCert)
+
+	signLeaf := func(serial int64, cn string, extUsage []x509.ExtKeyUsage, ips []net.IP, dns []string) ([]byte, []byte, tls.Certificate) {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("generate leaf key %s: %v", cn, err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: cn},
+			NotBefore:    now,
+			NotAfter:     exp,
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  extUsage,
+			IPAddresses:  ips,
+			DNSNames:     dns,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
+		if err != nil {
+			t.Fatalf("create leaf cert %s: %v", cn, err)
+		}
+		keyDER, err := x509.MarshalECPrivateKey(key)
+		if err != nil {
+			t.Fatalf("marshal leaf key %s: %v", cn, err)
+		}
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+		pair, err := tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil {
+			t.Fatalf("X509KeyPair %s: %v", cn, err)
+		}
+		return certPEM, keyPEM, pair
+	}
+
+	_, _, srvPair := signLeaf(2, serverCN, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, []net.IP{net.ParseIP("127.0.0.1")}, []string{"localhost", serverCN})
+	cliCertPEM, cliKeyPEM, _ := signLeaf(3, "swarm-mtls-client", []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, nil, nil)
+
+	clientCertPath := filepath.Join(dir, "client-cert.pem")
+	clientKeyPath := filepath.Join(dir, "client-key.pem")
+	if err := os.WriteFile(clientCertPath, cliCertPEM, 0o600); err != nil {
+		t.Fatalf("write client cert: %v", err)
+	}
+	if err := os.WriteFile(clientKeyPath, cliKeyPEM, 0o600); err != nil {
+		t.Fatalf("write client key: %v", err)
+	}
+
+	return swarmTestPKI{
+		caPool:         caPool,
+		caCertPath:     caCertPath,
+		serverCert:     srvPair,
+		clientCertPath: clientCertPath,
+		clientKeyPath:  clientKeyPath,
+	}
+}
+
+func TestNewHTTPTransport_TLSConfigHardeningAndMTLSTelemetry(t *testing.T) {
+	t.Run("NewHTTPTransport clones and clamps TLSConfig", func(t *testing.T) {
+		in := &tls.Config{
+			InsecureSkipVerify: true, // intentional test input verifying fail-closed clamping
+			MinVersion:         tls.VersionTLS10,
+			ServerName:         "edge.example.test",
+		}
+		tr := NewHTTPTransport(ConnModeReuse, in)
+		if tr.TLSClientConfig == in {
+			t.Fatal("expected cloned TLSClientConfig")
+		}
+		if tr.TLSClientConfig.InsecureSkipVerify {
+			t.Error("expected InsecureSkipVerify forced false")
+		}
+		if tr.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+			t.Errorf("MinVersion = %x, want TLS 1.2", tr.TLSClientConfig.MinVersion)
+		}
+		if tr.TLSClientConfig.ServerName != "edge.example.test" {
+			t.Errorf("ServerName = %q, want edge.example.test", tr.TLSClientConfig.ServerName)
+		}
+		trNil := NewHTTPTransport(ConnModeHTTP1, nil)
+		if trNil.TLSClientConfig == nil || trNil.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+			t.Errorf("nil tlsCfg should default to MinTLSConfig, got %+v", trNil.TLSClientConfig)
+		}
+	})
+
+	t.Run("HTTPS TLS 1.3 mTLS telemetry on fresh and reused connections", func(t *testing.T) {
+		pki := newSwarmTestPKI(t, "swarm-mtls-server")
+
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			w.Header().Set("X-Served-By", "https-mtls-1")
+			_, _ = fmt.Fprint(w, "secure-ok")
+		}))
+		srv.EnableHTTP2 = true
+		srv.TLS = &tls.Config{
+			Certificates: []tls.Certificate{pki.serverCert},
+			ClientCAs:    pki.caPool,
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+			MinVersion:   tls.VersionTLS13,
+		}
+		srv.StartTLS()
+		defer srv.Close()
+
+		bus := events.NewBus()
+		evLog := events.NewLog(64)
+		bus.Subscribe(evLog.AsSubscriber())
+		sink := &sliceLifeSink{}
+
+		cfg := DefaultConfig()
+		cfg.Hit = srv.URL + "/"
+		cfg.TLSCertFile = pki.clientCertPath
+		cfg.TLSKeyFile = pki.clientKeyPath
+		cfg.TLSCAFile = pki.caCertPath
+		cfg.TLSMinVersion = "1.3"
+		cfg.ConnMode = ConnModeReuse
+		cfg.Terrain = 1
+		cfg.Pack = 1
+		cfg.Limit = 1
+		cfg.MaxPages = 3
+		cfg.Until = 5 * time.Second
+
+		sw, err := New(t.Context(), cfg, Options{Bus: bus, LifeSink: sink})
+		if err != nil {
+			t.Fatalf("New(mTLS): %v", err)
+		}
+		if err := sw.Run(t.Context()); err != nil {
+			t.Fatalf("Run(mTLS): %v", err)
+		}
+		if sw.Metrics().Total2xx.Load() != 3 || sw.Metrics().FailedVisits.Load() != 0 {
+			t.Fatalf("Total2xx=%d FailedVisits=%d, want 3 and 0",
+				sw.Metrics().Total2xx.Load(), sw.Metrics().FailedVisits.Load())
+		}
+
+		logs := sink.snapshot()
+		if len(logs) != 1 || len(logs[0].Visits) != 3 {
+			t.Fatalf("unexpected logs: %+v", logs)
+		}
+		reusedCount := 0
+		for i, v := range logs[0].Visits {
+			if v.Timing.Reused {
+				reusedCount++
+			}
+			if v.TLS == nil {
+				t.Fatalf("visit %d: TLS info is nil (reused=%v)", i, v.Timing.Reused)
+			}
+			if v.TLS.Version != "TLS 1.3" || !v.TLS.MutualTLS || v.TLS.CertSubject != "swarm-mtls-server" ||
+				v.TLS.CertIssuer != "Lemmings Swarm Test CA" || v.TLS.CipherSuite == "" || v.TLS.CertDaysLeft <= 0 {
+				t.Errorf("visit %d: unexpected TLS info %+v", i, v.TLS)
+			}
+		}
+		if reusedCount < 2 {
+			t.Errorf("expected >= 2 reused TLS visits under ConnModeReuse, got %d", reusedCount)
+		}
+
+		tlsEvents := 0
+		for _, ev := range evLog.Snapshot() {
+			if ev.Kind == events.VisitComplete {
+				if ev.TLSVersion != "TLS 1.3" || ev.TLSCipher == "" {
+					t.Errorf("VisitComplete missing TLS telemetry: version=%q cipher=%q", ev.TLSVersion, ev.TLSCipher)
+				}
+				tlsEvents++
+			}
+		}
+		if tlsEvents != 3 {
+			t.Errorf("TLS VisitComplete events = %d, want 3", tlsEvents)
+		}
+
+		// Missing client certificate must fail closed.
+		caOnly := DefaultConfig()
+		caOnly.Hit = srv.URL + "/"
+		caOnly.TLSCAFile = pki.caCertPath
+		caOnly.TLSMinVersion = "1.3"
+		caOnly.Terrain = 1
+		caOnly.Pack = 1
+		caOnly.Limit = 1
+		caOnly.MaxPages = 1
+		caOnly.Until = 3 * time.Second
+		caOnly.RequestTimeout = 2 * time.Second
+
+		swFail, err := New(t.Context(), caOnly, Options{
+			Pool: &discovery.URLPool{Origin: srv.URL, URLs: []string{srv.URL + "/"}, Checksums: map[string]string{}},
+		})
+		if err != nil {
+			t.Fatalf("New(caOnly): %v", err)
+		}
+		if err := swFail.Run(t.Context()); err != nil {
+			t.Fatalf("Run(caOnly): %v", err)
+		}
+		if swFail.Metrics().Total2xx.Load() != 0 || swFail.Metrics().FailedVisits.Load() == 0 {
+			t.Errorf("mTLS without client cert should fail closed: Total2xx=%d FailedVisits=%d",
+				swFail.Metrics().Total2xx.Load(), swFail.Metrics().FailedVisits.Load())
+		}
+	})
 }

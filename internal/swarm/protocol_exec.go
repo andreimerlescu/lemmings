@@ -15,6 +15,7 @@ import (
 	"github.com/andreimerlescu/lemmings/v2/internal/plan"
 	"github.com/andreimerlescu/lemmings/v2/internal/protocol"
 	"github.com/andreimerlescu/lemmings/v2/internal/secrets"
+	"google.golang.org/protobuf/reflect/protoregistry"
 )
 
 func (l *Lemming) authConfig() protocol.AuthConfig {
@@ -167,6 +168,15 @@ func isStdioURL(raw string) bool {
 func (l *Lemming) closeClients() {
 	l.closeMCP()
 	l.closeWS()
+	l.closeGRPC()
+}
+
+func (l *Lemming) closeGRPC() {
+	if l.grpcClient != nil {
+		_ = l.grpcClient.Close()
+		l.grpcClient = nil
+		l.grpcTarget = ""
+	}
 }
 
 func (l *Lemming) closeMCP() {
@@ -194,19 +204,23 @@ func (l *Lemming) closeWS() {
 	}
 }
 
-// interpolateStep produces a fresh PlanItem copy with all {{var}} references
-// expanded from l.vars. Shared *plan.PlanItem templates are never mutated (R1).
-func (l *Lemming) interpolateStep(step *plan.PlanItem) (*plan.PlanItem, error) {
+// interpolateStep produces a fresh PlanItem copy with all {{...}} expressions
+// (variables, feeders, and built-in generators) rendered via l.vars.Render /
+// RenderAny. Shared *plan.PlanItem templates are never mutated (R1).
+func (l *Lemming) interpolateStep(step *plan.PlanItem, evalCtx *plan.EvalContext) (*plan.PlanItem, error) {
 	if step == nil {
 		return nil, nil
 	}
 	if l.vars == nil {
 		l.vars = plan.NewVarStore()
 	}
+	if evalCtx == nil {
+		evalCtx = l.evalContext(0)
+	}
 	out := *step
 
 	if strings.Contains(step.Path, "{{") {
-		p, err := l.vars.Interpolate(step.Path)
+		p, err := l.vars.Render(step.Path, evalCtx)
 		if err != nil {
 			return nil, fmt.Errorf("interpolate path: %w", err)
 		}
@@ -216,11 +230,11 @@ func (l *Lemming) interpolateStep(step *plan.PlanItem) (*plan.PlanItem, error) {
 	if len(step.WithHeaders) > 0 {
 		hdrs := make([]plan.PlanHeader, len(step.WithHeaders))
 		for i, h := range step.WithHeaders {
-			k, err := l.vars.Interpolate(h.Key)
+			k, err := l.vars.Render(h.Key, evalCtx)
 			if err != nil {
 				return nil, fmt.Errorf("interpolate with-headers[%d] key: %w", i, err)
 			}
-			v, err := l.vars.Interpolate(h.Value)
+			v, err := l.vars.Render(h.Value, evalCtx)
 			if err != nil {
 				return nil, fmt.Errorf("interpolate with-headers[%d] value: %w", i, err)
 			}
@@ -235,11 +249,11 @@ func (l *Lemming) interpolateStep(step *plan.PlanItem) (*plan.PlanItem, error) {
 	if len(step.WithCookies) > 0 {
 		cks := make([]plan.PlanCookie, len(step.WithCookies))
 		for i, c := range step.WithCookies {
-			n, err := l.vars.Interpolate(c.Name)
+			n, err := l.vars.Render(c.Name, evalCtx)
 			if err != nil {
 				return nil, fmt.Errorf("interpolate with-cookies[%d] name: %w", i, err)
 			}
-			v, err := l.vars.Interpolate(c.Value)
+			v, err := l.vars.Render(c.Value, evalCtx)
 			if err != nil {
 				return nil, fmt.Errorf("interpolate with-cookies[%d] value: %w", i, err)
 			}
@@ -254,11 +268,11 @@ func (l *Lemming) interpolateStep(step *plan.PlanItem) (*plan.PlanItem, error) {
 	if len(step.WithBody) > 0 {
 		bodyPairs := make([]plan.PlanBody, len(step.WithBody))
 		for i, b := range step.WithBody {
-			k, err := l.vars.Interpolate(b.Key)
+			k, err := l.vars.Render(b.Key, evalCtx)
 			if err != nil {
 				return nil, fmt.Errorf("interpolate with-body[%d] key: %w", i, err)
 			}
-			v, err := l.vars.Interpolate(b.Value)
+			v, err := l.vars.Render(b.Value, evalCtx)
 			if err != nil {
 				return nil, fmt.Errorf("interpolate with-body[%d] value: %w", i, err)
 			}
@@ -268,15 +282,41 @@ func (l *Lemming) interpolateStep(step *plan.PlanItem) (*plan.PlanItem, error) {
 	}
 
 	if strings.Contains(step.Body, "{{") {
-		b, err := l.vars.Interpolate(step.Body)
+		b, err := l.vars.Render(step.Body, evalCtx)
 		if err != nil {
 			return nil, fmt.Errorf("interpolate body: %w", err)
 		}
 		out.Body = b
 	}
 
+	if len(step.Multipart) > 0 {
+		parts := make([]plan.MultipartField, len(step.Multipart))
+		for i, mf := range step.Multipart {
+			cp := mf
+			if strings.Contains(mf.Value, "{{") {
+				v, err := l.vars.Render(mf.Value, evalCtx)
+				if err != nil {
+					return nil, fmt.Errorf("interpolate multipart[%d] value: %w", i, err)
+				}
+				cp.Value = v
+			}
+			if strings.Contains(mf.Filename, "{{") {
+				fn, err := l.vars.Render(mf.Filename, evalCtx)
+				if err != nil {
+					return nil, fmt.Errorf("interpolate multipart[%d] filename: %w", i, err)
+				}
+				if strings.ContainsAny(fn, "\r\n\x00") {
+					return nil, fmt.Errorf("interpolated multipart[%d] filename contains forbidden control characters", i)
+				}
+				cp.Filename = fn
+			}
+			parts[i] = cp
+		}
+		out.Multipart = parts
+	}
+
 	if step.MCPArgs != nil {
-		anyArgs, err := l.vars.InterpolateAny(step.MCPArgs)
+		anyArgs, err := l.vars.RenderAny(step.MCPArgs, evalCtx)
 		if err != nil {
 			return nil, fmt.Errorf("interpolate mcp-args: %w", err)
 		}
@@ -288,7 +328,7 @@ func (l *Lemming) interpolateStep(step *plan.PlanItem) (*plan.PlanItem, error) {
 	}
 
 	if step.RPCParams != nil {
-		anyParams, err := l.vars.InterpolateAny(step.RPCParams)
+		anyParams, err := l.vars.RenderAny(step.RPCParams, evalCtx)
 		if err != nil {
 			return nil, fmt.Errorf("interpolate rpc-params: %w", err)
 		}
@@ -296,11 +336,52 @@ func (l *Lemming) interpolateStep(step *plan.PlanItem) (*plan.PlanItem, error) {
 	}
 
 	if strings.Contains(step.WSSend, "{{") {
-		msg, err := l.vars.Interpolate(step.WSSend)
+		msg, err := l.vars.Render(step.WSSend, evalCtx)
 		if err != nil {
 			return nil, fmt.Errorf("interpolate ws-send: %w", err)
 		}
 		out.WSSend = msg
+	}
+
+	if strings.Contains(step.GRPCMethod, "{{") {
+		m, err := l.vars.Render(step.GRPCMethod, evalCtx)
+		if err != nil {
+			return nil, fmt.Errorf("interpolate grpc-method: %w", err)
+		}
+		if strings.ContainsAny(m, "\r\n\x00 \t") {
+			return nil, errors.New("interpolated grpc-method contains forbidden whitespace or control characters")
+		}
+		out.GRPCMethod = m
+	}
+
+	if step.GRPCBody != nil {
+		anyBody, err := l.vars.RenderAny(step.GRPCBody, evalCtx)
+		if err != nil {
+			return nil, fmt.Errorf("interpolate grpc-body: %w", err)
+		}
+		out.GRPCBody = anyBody
+	}
+
+	if len(step.GRPCMetadata) > 0 {
+		mds := make([]plan.PlanHeader, len(step.GRPCMetadata))
+		for i, md := range step.GRPCMetadata {
+			k, err := l.vars.Render(md.Key, evalCtx)
+			if err != nil {
+				return nil, fmt.Errorf("interpolate grpc-metadata[%d] key: %w", i, err)
+			}
+			v, err := l.vars.Render(md.Value, evalCtx)
+			if err != nil {
+				return nil, fmt.Errorf("interpolate grpc-metadata[%d] value: %w", i, err)
+			}
+			if strings.ContainsAny(k, "\r\n\x00") || strings.ContainsAny(v, "\r\n\x00") {
+				return nil, fmt.Errorf("interpolated grpc-metadata %q contains forbidden control characters", k)
+			}
+			if strings.HasPrefix(strings.TrimSpace(k), ":") || strings.EqualFold(strings.TrimSpace(k), "host") {
+				return nil, fmt.Errorf("interpolated grpc-metadata key %q is forbidden", k)
+			}
+			mds[i] = plan.PlanHeader{Key: k, Value: v}
+		}
+		out.GRPCMetadata = mds
 	}
 
 	return &out, nil
@@ -314,6 +395,12 @@ func resolveStepTargetURL(baseTarget, interpPath, proto string) (string, error) 
 	if isStdioURL(baseTarget) {
 		if p != "" {
 			return "", fmt.Errorf("stdio target does not accept step path: %w", ErrOffsiteRedirect)
+		}
+		return baseTarget, nil
+	}
+	if proto == protocol.GRPC {
+		if p != "" {
+			return "", fmt.Errorf("grpc target does not accept step path: %w", ErrOffsiteRedirect)
 		}
 		return baseTarget, nil
 	}
@@ -736,6 +823,10 @@ func (l *Lemming) hitWS(ctx context.Context, targetURL string, step *plan.PlanIt
 			hs := l.wsClient.HandshakeOutcome()
 			visit.PeerAddr = hs.PeerAddr
 			visit.Backend = hs.Backend
+			if hs.TLS != nil {
+				cp := *hs.TLS
+				visit.TLS = &cp
+			}
 			hdrs = hs.Headers
 			l.closeWS()
 		}
@@ -854,6 +945,214 @@ func (l *Lemming) hitSSE(ctx context.Context, targetURL string, step *plan.PlanI
 	return visit, nil, out.Body, out.Headers, out.ContentType
 }
 
+func (l *Lemming) ensureGRPCClient(targetURL string) error {
+	if l.grpcClient != nil && l.grpcTarget == targetURL {
+		return nil
+	}
+	if l.grpcClient != nil {
+		l.closeGRPC()
+	}
+	var reg *protoregistry.Files
+	if l.cfg.GRPCWorkload != nil {
+		reg = l.cfg.GRPCWorkload.Registry
+	}
+	client, err := protocol.NewGRPCClient(protocol.GRPCClientConfig{
+		Target:    targetURL,
+		Plaintext: l.cfg.GRPCPlaintext,
+		Auth:      l.authConfig(),
+		Registry:  reg,
+	})
+	if err != nil {
+		return err
+	}
+	l.grpcClient = client
+	l.grpcTarget = targetURL
+	return nil
+}
+
+func grpcExtraMetadata(step *plan.PlanItem) []secrets.Header {
+	if step == nil || (len(step.WithHeaders) == 0 && len(step.GRPCMetadata) == 0) {
+		return nil
+	}
+	meta := make([]secrets.Header, 0, len(step.WithHeaders)+len(step.GRPCMetadata))
+	appendPairs := func(pairs []plan.PlanHeader) {
+		for _, h := range pairs {
+			key := strings.TrimSpace(h.Key)
+			if key == "" || strings.EqualFold(key, "Host") || strings.HasPrefix(key, ":") {
+				continue
+			}
+			meta = append(meta, secrets.Header{
+				Key:   key,
+				Value: secrets.New(h.Value),
+			})
+		}
+	}
+	appendPairs(step.WithHeaders)
+	appendPairs(step.GRPCMetadata)
+	return meta
+}
+
+func (l *Lemming) executeGRPC(ctx context.Context, targetURL string, step *plan.PlanItem, stepIdx int) (Visit, []string, []byte, http.Header, string) {
+	start := time.Now()
+	visit := Visit{
+		LemmingID:     l.identity.ID,
+		LemmingNumber: l.identity.Number,
+		Method:        "GRPC",
+		Protocol:      protocol.GRPC,
+		PlanName:      l.identity.PlanName,
+		StepIndex:     stepIdx,
+		Role:          l.identity.Role,
+		URL:           targetURL,
+		FinalURL:      targetURL,
+		Referrer:      l.referrer,
+		Timestamp:     start,
+	}
+	if step != nil {
+		visit.Step = step.Name
+	}
+
+	var (
+		fullMethod string
+		jsonBody   []byte
+	)
+	switch {
+	case step != nil && strings.TrimSpace(step.GRPCMethod) != "":
+		fullMethod = strings.TrimSpace(step.GRPCMethod)
+		if step.GRPCBody != nil {
+			switch raw := step.GRPCBody.(type) {
+			case string:
+				if trimmed := strings.TrimSpace(raw); trimmed != "" {
+					jsonBody = []byte(trimmed)
+				}
+			default:
+				encoded, err := json.Marshal(raw)
+				if err != nil {
+					visit.Operation = "grpc:" + strings.TrimPrefix(fullMethod, "/")
+					visit.Error = fmt.Errorf("marshal grpc-body: %w", err)
+					visit.ErrorKind = "grpc-encode"
+					visit.Failed = true
+					visit.FinishedAt = time.Now()
+					visit.Duration = time.Since(start)
+					return visit, nil, nil, nil, ""
+				}
+				jsonBody = encoded
+			}
+		}
+	case strings.TrimSpace(l.cfg.GRPCMethod) != "":
+		fullMethod = strings.TrimSpace(l.cfg.GRPCMethod)
+		if trimmed := strings.TrimSpace(l.cfg.GRPCBody); trimmed != "" {
+			jsonBody = []byte(trimmed)
+		}
+	case l.cfg.GRPCWorkload != nil && len(l.cfg.GRPCWorkload.Kept) > 0:
+		kept := l.cfg.GRPCWorkload.Kept
+		idx := int(l.grpcSeq % int64(len(kept)))
+		l.grpcSeq++
+		fullMethod = kept[idx].FullMethod
+		if trimmed := strings.TrimSpace(l.cfg.GRPCBody); trimmed != "" {
+			jsonBody = []byte(trimmed)
+		}
+	default:
+		err := errors.New("grpc requires -grpc-method, a plan step with grpc-method, or discovered reflection methods")
+		visit.Operation = "grpc"
+		visit.Error = err
+		visit.ErrorKind = "invalid-config"
+		visit.Failed = true
+		visit.FinishedAt = time.Now()
+		visit.Duration = time.Since(start)
+		return visit, nil, nil, nil, ""
+	}
+	visit.Operation = "grpc:" + strings.TrimPrefix(fullMethod, "/")
+
+	if err := l.ensureGRPCClient(targetURL); err != nil {
+		visit.Error = err
+		visit.ErrorKind = ErrorKind(err)
+		visit.Failed = true
+		visit.FinishedAt = time.Now()
+		visit.Duration = time.Since(start)
+		visit.Latency = visit.Duration
+		return visit, nil, nil, nil, ""
+	}
+
+	out := l.grpcClient.Call(ctx, fullMethod, jsonBody, grpcExtraMetadata(step))
+	if errors.Is(out.Err, protocol.ErrClientClosed) {
+		l.closeGRPC()
+	}
+
+	applyOutcomeToVisit(&visit, out, start, ctx)
+	body := outcomeBody(out)
+	l.inspectGRPCVisit(&visit, out, body, step, targetURL)
+	return visit, nil, body, out.Headers, out.ContentType
+}
+
+func (l *Lemming) inspectGRPCVisit(
+	v *Visit,
+	out protocol.CallOutcome,
+	body []byte,
+	step *plan.PlanItem,
+	targetURL string,
+) {
+	if v.Cancelled {
+		return
+	}
+	if step == nil {
+		return
+	}
+
+	// Evaluate want-grpc-code (defaulting to OK). When a step explicitly expects
+	// a non-OK gRPC status code (e.g. NOT_FOUND) and the server returned that
+	// exact gRPC status code (not a transport/blocked/body-limit error), clear
+	// the transport error and evaluate remaining header/JSON/extract checks.
+	codeCheck := plan.InspectGRPCCode(step.WantGRPCCode, out.GRPCCode)
+	expectedNonOK := step.WantGRPCCode != "" &&
+		codeCheck.Passed &&
+		out.Err != nil &&
+		out.GRPCCode != "" &&
+		!errors.Is(out.Err, discovery.ErrBlockedAddress) &&
+		!errors.Is(out.Err, protocol.ErrBodyTooLarge) &&
+		!errors.Is(out.Err, protocol.ErrClientClosed)
+
+	if expectedNonOK {
+		v.Error = nil
+		v.ErrorKind = ""
+		v.Failed = false
+		v.Banned = false
+	}
+
+	if v.Error != nil {
+		if out.GRPCCode != "" {
+			v.Page.Checks = append(v.Page.Checks, codeCheck)
+		}
+		return
+	}
+
+	// For gRPC steps with want-grpc-code and no explicit HTTP want-status, pass
+	// Status: 0 so InspectResponse skips the default 2xx HTTP status assertion
+	// and lets InspectGRPCCode govern status success.
+	inspectStatus := out.StatusCode
+	if step.WantGRPCCode != "" && step.WantStatus.IsEmpty() {
+		inspectStatus = 0
+	}
+	v.Page, _ = plan.InspectResponse(plan.ResponseInput{
+		Method:      v.Method,
+		Body:        body,
+		ContentType: out.ContentType,
+		Status:      inspectStatus,
+		Headers:     out.Headers,
+		Step:        step,
+		Base:        targetURL,
+		Protocol:    protocol.GRPC,
+	})
+	v.Page.Checks = append(v.Page.Checks, codeCheck)
+
+	if len(step.Extract) > 0 {
+		if l.vars == nil {
+			l.vars = plan.NewVarStore()
+		}
+		v.Page.Checks = append(v.Page.Checks, l.vars.Extract(step.Extract, out.Headers, body)...)
+	}
+	v.Failed = !v.Cancelled && (v.Failed || v.Error != nil || v.Page.FailedChecks() > 0)
+}
+
 func outcomeBody(out protocol.CallOutcome) []byte {
 	if len(out.Body) > 0 {
 		return out.Body
@@ -866,6 +1165,7 @@ func outcomeBody(out protocol.CallOutcome) []byte {
 
 func applyOutcomeToVisit(v *Visit, out protocol.CallOutcome, start time.Time, ctx context.Context) {
 	v.StatusCode = out.StatusCode
+	v.GRPCCode = out.GRPCCode
 	v.BytesIn = out.BytesIn
 	v.FinishedAt = time.Now()
 	v.Duration = time.Since(start)
@@ -877,6 +1177,10 @@ func applyOutcomeToVisit(v *Visit, out protocol.CallOutcome, start time.Time, ct
 	v.Timing = RequestTiming{
 		TTFB:   out.TTFB,
 		Reused: out.Reused,
+	}
+	if out.TLS != nil {
+		cp := *out.TLS
+		v.TLS = &cp
 	}
 	v.PeerAddr = out.PeerAddr
 	v.Backend = out.Backend

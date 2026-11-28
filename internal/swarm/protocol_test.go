@@ -2,11 +2,14 @@ package swarm
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +23,20 @@ import (
 	"github.com/andreimerlescu/lemmings/v2/internal/protocol"
 	"github.com/andreimerlescu/lemmings/v2/internal/secrets"
 	"golang.org/x/net/websocket"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/reflection"
+	"google.golang.org/grpc/reflection/grpc_reflection_v1"
+	"google.golang.org/grpc/reflection/grpc_reflection_v1alpha"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
 )
 
 type sliceLifeSink struct {
@@ -144,7 +161,7 @@ func TestConfig_Validate_V21ProtocolsAndRedaction(t *testing.T) {
 			{"bad target strategy", func(c *Config) { c.TargetStrategy = "least-conn" }},
 			{"bad conn mode", func(c *Config) { c.ConnMode = "http3" }},
 			{"lb header CRLF", func(c *Config) { c.LBHeaders = []string{"X-Node\r\nEvil: 1"} }},
-			{"bad protocol", func(c *Config) { c.Protocol = "grpc" }},
+			{"bad protocol", func(c *Config) { c.Protocol = "amqp" }},
 			{"bad mcp transport", func(c *Config) { c.MCPTransport = "tcp" }},
 			{"bad rpc params json", func(c *Config) { c.RPCMethod = "ping"; c.RPCParams = "{not-json" }},
 			{"negative sse events", func(c *Config) { c.SSEMaxEvents = -1 }},
@@ -1313,5 +1330,518 @@ plan:
 	seenQueries.Range(func(_, _ any) bool { count++; return true })
 	if count != 3 {
 		t.Errorf("expected 3 distinct interpolated project queries, got %d", count)
+	}
+}
+
+type swarmGRPCResolver struct {
+	primary *protoregistry.Files
+}
+
+func (r swarmGRPCResolver) FindFileByPath(p string) (protoreflect.FileDescriptor, error) {
+	if fd, err := r.primary.FindFileByPath(p); err == nil {
+		return fd, nil
+	}
+	return protoregistry.GlobalFiles.FindFileByPath(p)
+}
+
+func (r swarmGRPCResolver) FindDescriptorByName(name protoreflect.FullName) (protoreflect.Descriptor, error) {
+	if d, err := r.primary.FindDescriptorByName(name); err == nil {
+		return d, nil
+	}
+	return protoregistry.GlobalFiles.FindDescriptorByName(name)
+}
+
+type swarmCatalogIface interface{}
+type swarmCatalogImpl struct{}
+
+func startSwarmTestGRPCServer(t *testing.T, tlsCfg *tls.Config, backend string) (addr string, reg *protoregistry.Files, methodHits *sync.Map) {
+	t.Helper()
+
+	if backend == "" {
+		backend = "grpc-swarm-1"
+	}
+	catalogFile := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("swarmdemo/catalog.proto"),
+		Package: proto.String("swarmdemo"),
+		Syntax:  proto.String("proto3"),
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name: proto.String("ItemReq"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{
+						Name:     proto.String("id"),
+						Number:   proto.Int32(1),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						JsonName: proto.String("id"),
+					},
+					{
+						Name:     proto.String("fail_code"),
+						Number:   proto.Int32(2),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						JsonName: proto.String("failCode"),
+					},
+				},
+			},
+			{
+				Name: proto.String("ItemResp"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{
+						Name:     proto.String("id"),
+						Number:   proto.Int32(1),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						JsonName: proto.String("id"),
+					},
+					{
+						Name:     proto.String("value"),
+						Number:   proto.Int32(2),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						JsonName: proto.String("value"),
+					},
+					{
+						Name:     proto.String("client_meta"),
+						Number:   proto.Int32(3),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						JsonName: proto.String("clientMeta"),
+					},
+				},
+			},
+		},
+		Service: []*descriptorpb.ServiceDescriptorProto{
+			{
+				Name: proto.String("Catalog"),
+				Method: []*descriptorpb.MethodDescriptorProto{
+					{
+						Name:       proto.String("GetItem"),
+						InputType:  proto.String(".swarmdemo.ItemReq"),
+						OutputType: proto.String(".swarmdemo.ItemResp"),
+					},
+					{
+						Name:       proto.String("Echo"),
+						InputType:  proto.String(".swarmdemo.ItemReq"),
+						OutputType: proto.String(".swarmdemo.ItemResp"),
+					},
+					{
+						Name:       proto.String("DeleteItem"),
+						InputType:  proto.String(".swarmdemo.ItemReq"),
+						OutputType: proto.String(".swarmdemo.ItemResp"),
+					},
+					{
+						Name:            proto.String("StreamItems"),
+						InputType:       proto.String(".swarmdemo.ItemReq"),
+						OutputType:      proto.String(".swarmdemo.ItemResp"),
+						ServerStreaming: proto.Bool(true),
+					},
+				},
+			},
+		},
+	}
+
+	files, err := protodesc.NewFiles(&descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{catalogFile},
+	})
+	if err != nil {
+		t.Fatalf("protodesc.NewFiles: %v", err)
+	}
+	reqDesc := mustFindMessage(t, files, "swarmdemo.ItemReq")
+	respDesc := mustFindMessage(t, files, "swarmdemo.ItemResp")
+
+	hits := &sync.Map{}
+	incHit := func(op string) {
+		v, _ := hits.LoadOrStore(op, new(atomic.Int64))
+		v.(*atomic.Int64).Add(1)
+	}
+
+	unaryHandler := func(op string) func(any, context.Context, func(any) error, grpc.UnaryServerInterceptor) (any, error) {
+		return func(_ any, ctx context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+			incHit(op)
+			req := dynamicpb.NewMessage(reqDesc)
+			if err := dec(req); err != nil {
+				return nil, err
+			}
+			_ = grpc.SetHeader(ctx, metadata.Pairs("x-served-by", backend))
+			_ = grpc.SetTrailer(ctx, metadata.Pairs("x-grpc-node", backend))
+
+			failCode := req.Get(reqDesc.Fields().ByName("fail_code")).String()
+			switch failCode {
+			case "NotFound":
+				return nil, status.Error(codes.NotFound, "item not found")
+			case "PermissionDenied":
+				return nil, status.Error(codes.PermissionDenied, "denied")
+			}
+
+			inMD, _ := metadata.FromIncomingContext(ctx)
+			metaVal := ""
+			if vals := inMD.Get("x-client-key"); len(vals) > 0 {
+				metaVal = vals[0]
+			}
+			id := req.Get(reqDesc.Fields().ByName("id")).String()
+			resp := dynamicpb.NewMessage(respDesc)
+			resp.Set(respDesc.Fields().ByName("id"), protoreflect.ValueOfString(id))
+			resp.Set(respDesc.Fields().ByName("value"), protoreflect.ValueOfString(op+":"+id))
+			resp.Set(respDesc.Fields().ByName("client_meta"), protoreflect.ValueOfString(metaVal))
+			return resp, nil
+		}
+	}
+
+	streamHandler := func(_ any, stream grpc.ServerStream) error {
+		incHit("StreamItems")
+		req := dynamicpb.NewMessage(reqDesc)
+		if err := stream.RecvMsg(req); err != nil {
+			return err
+		}
+		_ = stream.SendHeader(metadata.Pairs("x-served-by", backend))
+		resp := dynamicpb.NewMessage(respDesc)
+		resp.Set(respDesc.Fields().ByName("id"), protoreflect.ValueOfString("s1"))
+		resp.Set(respDesc.Fields().ByName("value"), protoreflect.ValueOfString("stream:s1"))
+		return stream.SendMsg(resp)
+	}
+
+	svcDesc := grpc.ServiceDesc{
+		ServiceName: "swarmdemo.Catalog",
+		HandlerType: (*swarmCatalogIface)(nil),
+		Methods: []grpc.MethodDesc{
+			{MethodName: "GetItem", Handler: unaryHandler("GetItem")},
+			{MethodName: "Echo", Handler: unaryHandler("Echo")},
+			{MethodName: "DeleteItem", Handler: unaryHandler("DeleteItem")},
+		},
+		Streams: []grpc.StreamDesc{
+			{StreamName: "StreamItems", Handler: streamHandler, ServerStreams: true},
+		},
+		Metadata: "swarmdemo/catalog.proto",
+	}
+
+	var opts []grpc.ServerOption
+	if tlsCfg != nil {
+		opts = append(opts, grpc.Creds(credentials.NewTLS(tlsCfg)))
+	}
+	srv := grpc.NewServer(opts...)
+	srv.RegisterService(&svcDesc, &swarmCatalogImpl{})
+
+	reflOpts := reflection.ServerOptions{
+		Services:           srv,
+		DescriptorResolver: swarmGRPCResolver{primary: files},
+	}
+	grpc_reflection_v1.RegisterServerReflectionServer(srv, reflection.NewServerV1(reflOpts))
+	grpc_reflection_v1alpha.RegisterServerReflectionServer(srv, reflection.NewServer(reflOpts))
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_ = srv.Serve(ln)
+	})
+	t.Cleanup(func() {
+		srv.Stop()
+		wg.Wait()
+	})
+	return ln.Addr().String(), files, hits
+}
+
+func mustFindMessage(t *testing.T, reg *protoregistry.Files, name protoreflect.FullName) protoreflect.MessageDescriptor {
+	t.Helper()
+	d, err := reg.FindDescriptorByName(name)
+	if err != nil {
+		t.Fatalf("FindDescriptorByName(%q): %v", name, err)
+	}
+	md, ok := d.(protoreflect.MessageDescriptor)
+	if !ok {
+		t.Fatalf("descriptor %q is not a MessageDescriptor", name)
+	}
+	return md
+}
+
+func TestConfig_Validate_GRPC(t *testing.T) {
+	t.Parallel()
+
+	t.Run("auto-detects gRPC and enforces plaintext fail-closed", func(t *testing.T) {
+		cPlainBlocked := DefaultConfig()
+		cPlainBlocked.Hit = "grpc://127.0.0.1:50051"
+		cPlainBlocked.Until = 2 * time.Second
+		if err := cPlainBlocked.Validate(); !errors.Is(err, protocol.ErrGRPCPlaintextDisallowed) {
+			t.Fatalf("plaintext grpc:// without GRPCPlaintext: err = %v, want ErrGRPCPlaintextDisallowed", err)
+		}
+
+		cMixedBlocked := DefaultConfig()
+		cMixedBlocked.Hit = "grpcs://127.0.0.1:50051,grpc://127.0.0.1:50052"
+		cMixedBlocked.Until = 2 * time.Second
+		if err := cMixedBlocked.Validate(); !errors.Is(err, protocol.ErrGRPCPlaintextDisallowed) {
+			t.Fatalf("mixed grpcs+grpc without GRPCPlaintext: err = %v, want ErrGRPCPlaintextDisallowed", err)
+		}
+
+		cPlainOK := DefaultConfig()
+		cPlainOK.Hit = "grpc://127.0.0.1:50051"
+		cPlainOK.GRPCPlaintext = true
+		cPlainOK.GRPCMethod = "swarmdemo.Catalog/GetItem"
+		cPlainOK.GRPCBody = `{"id":"secret-canary-body"}`
+		cPlainOK.Until = 2 * time.Second
+		if err := cPlainOK.Validate(); err != nil {
+			t.Fatalf("valid plaintext gRPC failed: %v", err)
+		}
+		if cPlainOK.Protocol != protocol.GRPC || !cPlainOK.IsNonHTTP() {
+			t.Errorf("Protocol=%q IsNonHTTP=%v, want grpc + true", cPlainOK.Protocol, cPlainOK.IsNonHTTP())
+		}
+		raw, err := json.Marshal(cPlainOK)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		if strings.Contains(string(raw), "secret-canary-body") {
+			t.Errorf("GRPCBody leaked into marshaled Config JSON: %s", raw)
+		}
+
+		cSecure := DefaultConfig()
+		cSecure.Hit = "grpcs://127.0.0.1:50443"
+		cSecure.Until = 2 * time.Second
+		if err := cSecure.Validate(); err != nil {
+			t.Fatalf("valid grpcs:// failed: %v", err)
+		}
+		if cSecure.Protocol != protocol.GRPC {
+			t.Errorf("grpcs:// Protocol = %q, want grpc", cSecure.Protocol)
+		}
+	})
+
+	t.Run("rejects invalid gRPC config combinations", func(t *testing.T) {
+		badCases := []struct {
+			name string
+			mod  func(*Config)
+		}{
+			{"grpc flag with http target", func(c *Config) { c.Hit = "http://127.0.0.1:8080"; c.GRPCMethod = "svc/Meth" }},
+			{"grpc allow-writes with http target", func(c *Config) { c.Hit = "http://127.0.0.1:8080"; c.GRPCAllowWrites = true }},
+			{"grpc workload with http target", func(c *Config) { c.Hit = "http://127.0.0.1:8080"; c.GRPCWorkload = &protocol.GRPCWorkload{} }},
+			{"invalid grpc body json", func(c *Config) { c.Hit = "grpcs://127.0.0.1:50443"; c.GRPCBody = "{bad" }},
+			{"invalid grpc method format", func(c *Config) { c.Hit = "grpcs://127.0.0.1:50443"; c.GRPCMethod = "no-slash" }},
+		}
+		for _, tc := range badCases {
+			c := DefaultConfig()
+			c.Until = 2 * time.Second
+			tc.mod(&c)
+			if err := c.Validate(); err == nil {
+				t.Errorf("%s: expected validation error, got nil", tc.name)
+			}
+		}
+	})
+}
+
+func TestSwarm_GRPC_PlaintextDirectAndAutoReflection(t *testing.T) {
+	addr, _, hits := startSwarmTestGRPCServer(t, nil, "grpc-plain-edge")
+
+	t.Run("direct -grpc-method and -grpc-body over plaintext", func(t *testing.T) {
+		sink := &sliceLifeSink{}
+		cfg := DefaultConfig()
+		cfg.Hit = "grpc://" + addr
+		cfg.GRPCPlaintext = true
+		cfg.GRPCMethod = "swarmdemo.Catalog/GetItem"
+		cfg.GRPCBody = `{"id":"direct-42"}`
+		cfg.LBHeaders = []string{"X-Served-By"}
+		cfg.Terrain = 1
+		cfg.Pack = 2
+		cfg.Limit = 2
+		cfg.MaxPages = 3
+		cfg.Until = 5 * time.Second
+
+		sw, err := New(t.Context(), cfg, Options{LifeSink: sink})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := sw.Run(t.Context()); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if sw.Metrics().TotalVisits.Load() != 6 || sw.Metrics().FailedVisits.Load() != 0 {
+			t.Fatalf("TotalVisits=%d FailedVisits=%d, want 6 and 0",
+				sw.Metrics().TotalVisits.Load(), sw.Metrics().FailedVisits.Load())
+		}
+		for _, ll := range sink.snapshot() {
+			for _, v := range ll.Visits {
+				if v.Protocol != protocol.GRPC || v.GRPCCode != "OK" || v.Backend != "grpc-plain-edge" {
+					t.Errorf("unexpected direct gRPC visit: proto=%q code=%q backend=%q", v.Protocol, v.GRPCCode, v.Backend)
+				}
+			}
+		}
+	})
+
+	t.Run("auto-reflection discovers read-only unary methods and skips mutating/streaming", func(t *testing.T) {
+		hits.Clear()
+		sink := &sliceLifeSink{}
+		cfg := DefaultConfig()
+		cfg.Hit = "grpc://" + addr
+		cfg.GRPCPlaintext = true
+		cfg.Terrain = 1
+		cfg.Pack = 2
+		cfg.Limit = 2
+		cfg.MaxPages = 4
+		cfg.Until = 5 * time.Second
+
+		sw, err := New(t.Context(), cfg, Options{LifeSink: sink})
+		if err != nil {
+			t.Fatalf("New(auto-reflection): %v", err)
+		}
+		wl := sw.GRPCWorkload()
+		if wl == nil {
+			t.Fatal("expected non-nil GRPCWorkload()")
+		}
+		if !slices.Contains(wl.Services, "swarmdemo.Catalog") {
+			t.Errorf("Services = %v, missing swarmdemo.Catalog", wl.Services)
+		}
+		if len(wl.Kept) != 2 || len(wl.Skipped) != 2 {
+			t.Errorf("Kept=%d Skipped=%d, want 2 and 2 (kept=%+v skipped=%+v)", len(wl.Kept), len(wl.Skipped), wl.Kept, wl.Skipped)
+		}
+
+		if err := sw.Run(t.Context()); err != nil {
+			t.Fatalf("Run(auto-reflection): %v", err)
+		}
+		if sw.Metrics().TotalVisits.Load() != 8 || sw.Metrics().FailedVisits.Load() != 0 {
+			t.Fatalf("TotalVisits=%d FailedVisits=%d, want 8 and 0",
+				sw.Metrics().TotalVisits.Load(), sw.Metrics().FailedVisits.Load())
+		}
+		getCounter, _ := hits.Load("GetItem")
+		echoCounter, _ := hits.Load("Echo")
+		if getCounter == nil || echoCounter == nil || getCounter.(*atomic.Int64).Load() != 4 || echoCounter.(*atomic.Int64).Load() != 4 {
+			t.Errorf("expected round-robin 4 GetItem + 4 Echo calls, got get=%v echo=%v", getCounter, echoCounter)
+		}
+		if _, mutCalled := hits.Load("DeleteItem"); mutCalled {
+			t.Error("mutating DeleteItem must NOT be called when GRPCAllowWrites is false")
+		}
+		if _, streamCalled := hits.Load("StreamItems"); streamCalled {
+			t.Error("streaming StreamItems must NOT be called during auto-discovery")
+		}
+	})
+}
+
+func TestSwarm_GRPC_TLS13MTLS_AndPlanSteps(t *testing.T) {
+	pki := newSwarmTestPKI(t, "grpc-swarm-mtls")
+	srvTLS := &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    pki.caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		MinVersion:   tls.VersionTLS13,
+	}
+	addr, _, _ := startSwarmTestGRPCServer(t, srvTLS, "grpc-mtls-edge")
+
+	yamlDoc := `
+name: grpc-mtls-plan
+protocol: grpc
+stop-on-fail: true
+plan:
+  - name: get-item
+    grpc-method: swarmdemo.Catalog/GetItem
+    grpc-body:
+      id: "sku-{{lemming_num}}"
+    grpc-metadata:
+      - key: x-client-key
+        value: "meta-{{lemming_num}}"
+    want-grpc-code: OK
+    want-headers:
+      - key: x-served-by
+        is: grpc-mtls-edge
+    want-json:
+      - path: value
+        begins-with: "GetItem:sku-"
+      - path: clientMeta
+        begins-with: "meta-"
+    extract:
+      - name: found_id
+        json: id
+  - name: echo-extracted
+    grpc-method: swarmdemo.Catalog/Echo
+    grpc-body:
+      id: "{{found_id}}"
+    want-grpc-code: OK
+    want-json:
+      - path: value
+        begins-with: "Echo:sku-"
+  - name: expected-not-found
+    grpc-method: swarmdemo.Catalog/GetItem
+    grpc-body:
+      id: "missing-{{lemming_num}}"
+      failCode: NotFound
+    want-grpc-code: NOT_FOUND
+`
+	target := "grpcs://" + addr
+	plans, err := plan.ParsePlanYAML(strings.NewReader(yamlDoc), "grpc-mtls", target, 10)
+	if err != nil {
+		t.Fatalf("ParsePlanYAML: %v", err)
+	}
+	suite, err := plan.NewSuite(plans)
+	if err != nil {
+		t.Fatalf("NewSuite: %v", err)
+	}
+
+	bus := events.NewBus()
+	evLog := events.NewLog(128)
+	bus.Subscribe(evLog.AsSubscriber())
+	sink := &sliceLifeSink{}
+
+	cfg := DefaultConfig()
+	cfg.Hit = target
+	cfg.TLSCertFile = pki.clientCertPath
+	cfg.TLSKeyFile = pki.clientKeyPath
+	cfg.TLSCAFile = pki.caCertPath
+	cfg.TLSMinVersion = "1.3"
+	cfg.Plan = suite
+	cfg.RogueRate = 0
+	cfg.Terrain = 1
+	cfg.Pack = 2
+	cfg.Limit = 2
+	cfg.Until = 5 * time.Second
+
+	sw, err := New(t.Context(), cfg, Options{Bus: bus, LifeSink: sink})
+	if err != nil {
+		t.Fatalf("New(grpcs mTLS plan): %v", err)
+	}
+	if err := sw.Run(t.Context()); err != nil {
+		t.Fatalf("Run(grpcs mTLS plan): %v", err)
+	}
+
+	if got := sw.Metrics().PlanLemmingsPassed.Load(); got != 2 {
+		t.Errorf("PlanLemmingsPassed = %d, want 2", got)
+	}
+	if got := sw.Metrics().FailedVisits.Load(); got != 0 {
+		t.Errorf("FailedVisits = %d, want 0", got)
+	}
+
+	// Verify shared template GRPCBody was NEVER mutated (R1).
+	if bodyMap, ok := suite.Plans[0].Items[0].GRPCBody.(map[string]any); !ok || bodyMap["id"] != "sku-{{lemming_num}}" {
+		t.Errorf("shared GRPCBody template mutated: %+v", suite.Plans[0].Items[0].GRPCBody)
+	}
+
+	logs := sink.snapshot()
+	if len(logs) != 2 {
+		t.Fatalf("expected 2 LifeLogs, got %d", len(logs))
+	}
+	for _, ll := range logs {
+		if len(ll.Visits) != 3 {
+			t.Fatalf("lemming #%d expected 3 visits, got %d", ll.Identity.Number, len(ll.Visits))
+		}
+		if ll.Visits[0].GRPCCode != "OK" || ll.Visits[1].GRPCCode != "OK" || ll.Visits[2].GRPCCode != "NotFound" {
+			t.Errorf("lemming #%d codes = [%s, %s, %s], want [OK, OK, NotFound]",
+				ll.Identity.Number, ll.Visits[0].GRPCCode, ll.Visits[1].GRPCCode, ll.Visits[2].GRPCCode)
+		}
+		for i, v := range ll.Visits {
+			if v.Backend != "grpc-mtls-edge" {
+				t.Errorf("visit %d Backend = %q, want grpc-mtls-edge", i, v.Backend)
+			}
+			if v.TLS == nil || v.TLS.Version != "TLS 1.3" || !v.TLS.MutualTLS || v.TLS.CertSubject != "grpc-swarm-mtls" {
+				t.Errorf("visit %d TLS telemetry mismatch: %+v", i, v.TLS)
+			}
+		}
+	}
+
+	tlsEvents := 0
+	for _, ev := range evLog.Snapshot() {
+		if ev.Kind == events.VisitComplete && ev.Protocol == protocol.GRPC {
+			if ev.TLSVersion != "TLS 1.3" || ev.TLSCipher == "" {
+				t.Errorf("gRPC VisitComplete missing TLS telemetry: version=%q cipher=%q", ev.TLSVersion, ev.TLSCipher)
+			}
+			tlsEvents++
+		}
+	}
+	if tlsEvents != 6 {
+		t.Errorf("gRPC TLS VisitComplete events = %d, want 6", tlsEvents)
 	}
 }

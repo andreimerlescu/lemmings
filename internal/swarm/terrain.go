@@ -32,6 +32,7 @@ type Terrain struct {
 	nextNumber    func() int64
 	fpKey         []byte
 	targetCounter *atomic.Int64
+	setupVars     map[string]map[string]string // read-only plan setup vars published before Launch (R1/C2)
 	wg            sync.WaitGroup
 }
 
@@ -138,6 +139,9 @@ func (t *Terrain) live(ctx context.Context, packIndex int64) {
 
 	lemming := NewLemming(number, t.id, packIndex, t.cfg, t.pool, client, jar, t.bus, t.metrics, t.forensics)
 	lemming.targetCounter = t.targetCounter
+	if lemming.assignedPlan != nil && len(t.setupVars) > 0 {
+		lemming.sharedVars = t.setupVars[lemming.assignedPlan.Name]
+	}
 	ident := lemming.Identity()
 
 	if t.metrics != nil {
@@ -195,14 +199,27 @@ func (t *Terrain) newClient() (*http.Client, *InspectingJar, error) {
 	return &http.Client{
 		Jar:       jar,
 		Timeout:   timeout,
-		Transport: newLemmingTransport(t.cfg.ConnMode),
+		Transport: NewHTTPTransport(t.cfg.ConnMode, t.cfg.TLSConfig),
 	}, jar, nil
 }
 
-func newLemmingTransport(connMode ...string) *http.Transport {
+// NewHTTPTransport builds a hardened *http.Transport for connMode
+// (ConnModeReuse, ConnModeFresh, or ConnModeHTTP1) wired through
+// discovery.SafeDialContext and a cloned, verified *tls.Config.
+// InsecureSkipVerify is always forced false and MinVersion is clamped to at
+// least TLS 1.2 (S9).
+func NewHTTPTransport(connMode string, tlsCfg *tls.Config) *http.Transport {
 	mode := ConnModeReuse
-	if len(connMode) > 0 && strings.TrimSpace(connMode[0]) != "" {
-		mode = strings.ToLower(strings.TrimSpace(connMode[0]))
+	if strings.TrimSpace(connMode) != "" {
+		mode = strings.ToLower(strings.TrimSpace(connMode))
+	}
+	clientTLS := discovery.MinTLSConfig()
+	if tlsCfg != nil {
+		clientTLS = tlsCfg.Clone()
+		clientTLS.InsecureSkipVerify = false
+		if clientTLS.MinVersion < tls.VersionTLS12 {
+			clientTLS.MinVersion = tls.VersionTLS12
+		}
 	}
 	tr := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
@@ -210,7 +227,7 @@ func newLemmingTransport(connMode ...string) *http.Transport {
 			Timeout:   30 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}),
-		TLSClientConfig:       discovery.MinTLSConfig(),
+		TLSClientConfig:       clientTLS,
 		MaxConnsPerHost:       6,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: time.Second,
@@ -235,6 +252,14 @@ func newLemmingTransport(connMode ...string) *http.Transport {
 		tr.IdleConnTimeout = 90 * time.Second
 	}
 	return tr
+}
+
+func newLemmingTransport(connMode string, tlsCfg ...*tls.Config) *http.Transport {
+	var cfg *tls.Config
+	if len(tlsCfg) > 0 {
+		cfg = tlsCfg[0]
+	}
+	return NewHTTPTransport(connMode, cfg)
 }
 
 // String returns a human-readable identifier for this terrain.
