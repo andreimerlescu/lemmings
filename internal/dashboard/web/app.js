@@ -86,6 +86,7 @@
     readPalette();
     scene.paintBackground();
     charts.redraw();
+    capacityUI.drawChart();
   }
   function toggleFx() {
     root.dataset.fx = fxOn() ? 'off' : 'on';
@@ -1237,8 +1238,458 @@
     $(id).addEventListener('pointerleave', () => charts.leave(id));
   });
 
+  // ── protocol badges, live capacity search, LB & protocol ops panels ──────
+  const PROTO_LABELS = { http: 'HTTP', mcp: 'MCP', jsonrpc: 'JSON-RPC', ws: 'WS', sse: 'SSE' };
+  function activeProtoKey() {
+    const p = String(CFG.protocol || 'http').toLowerCase();
+    return PROTO_LABELS[p] ? p : 'http';
+  }
+  function initProtocolBadge() {
+    const key = activeProtoKey();
+    const pill = $('proto-pill');
+    if (pill) {
+      pill.textContent = PROTO_LABELS[key];
+      pill.className = 'proto-pill proto-' + key;
+    }
+    const capPill = $('cap-pill');
+    if (capPill) capPill.hidden = !(CFG.capacity_mode || capacityUI.active);
+  }
+
+  const capacityUI = {
+    active: !!CFG.capacity_mode,
+    levels: [],
+    best: 0,
+    done: false,
+    bestP95MS: 0,
+    bestRPS: 0,
+    bestFail: 0,
+    points: [],
+    geom: null,
+    hoverIdx: null,
+    tip: null,
+
+    applySnapshot(cap) {
+      if (!cap) return;
+      this.active = true;
+      this.levels = Array.isArray(cap.levels) ? cap.levels.slice() : [];
+      this.best = Number(cap.best) || 0;
+      this.done = !!cap.done;
+      this.bestP95MS = Number(cap.best_p95_ms) || 0;
+      this.bestRPS = Number(cap.best_rps) || 0;
+      this.bestFail = Number(cap.best_failure_rate) || 0;
+      this.render();
+    },
+
+    onLevel(payload) {
+      if (!payload) return;
+      if (payload.capacity) {
+        this.applySnapshot(payload.capacity);
+        return;
+      }
+      const lvl = payload.level || payload;
+      if (!lvl || typeof lvl.concurrency !== 'number') return;
+      this.active = true;
+      if (this.levels.length >= 256) this.levels.shift();
+      this.levels.push(lvl);
+      if (lvl.passed && lvl.concurrency > this.best) {
+        this.best = lvl.concurrency;
+        this.bestP95MS = Number(lvl.p95_ms) || 0;
+        this.bestRPS = Number(lvl.rps) || 0;
+        this.bestFail = Number(lvl.failure_rate) || 0;
+      }
+      this.render();
+    },
+
+    onDone(snap) {
+      this.active = true;
+      if (snap && Array.isArray(snap.levels)) {
+        this.applySnapshot(Object.assign({}, snap, { done: true }));
+        return;
+      }
+      if (snap) {
+        this.best = Number(snap.best ?? snap.concurrency) || 0;
+        this.bestP95MS = Number(snap.best_p95_ms ?? snap.p95_ms) || 0;
+        this.bestRPS = Number(snap.best_rps ?? snap.rps) || 0;
+        this.bestFail = Number(snap.best_failure_rate ?? snap.failure_rate) || 0;
+      }
+      this.done = true;
+      this.render();
+    },
+
+    render() {
+      const sec = $('capacity-section');
+      const capPill = $('cap-pill');
+      if (sec) sec.hidden = !this.active;
+      if (capPill) capPill.hidden = !this.active;
+      if (!this.active) return;
+
+      const verdict = $('cap-verdict');
+      if (verdict) {
+        if (this.done) {
+          if (this.best > 0) {
+            verdict.textContent = 'Confirmed: ' + fmtInt(this.best) + ' concurrent lemmings';
+            verdict.className = 'cap-verdict good';
+          } else {
+            verdict.textContent = 'No passing level confirmed';
+            verdict.className = 'cap-verdict bad';
+          }
+        } else {
+          verdict.textContent = this.best > 0
+            ? 'Searching… · best passing: ' + fmtInt(this.best) + ' concurrent lemmings'
+            : 'Searching…';
+          verdict.className = 'cap-verdict searching';
+        }
+      }
+
+      const metaBits = [fmtInt(this.levels.length) + ' level' + (this.levels.length === 1 ? '' : 's') + ' probed'];
+      if (CFG.capacity_max > 0) metaBits.push('ceiling ' + fmtInt(CFG.capacity_max));
+      if (this.done && this.best > 0 && (this.bestP95MS > 0 || this.bestRPS > 0)) {
+        metaBits.push('p95 ' + fmtMs(this.bestP95MS));
+        metaBits.push(this.bestRPS.toFixed(1) + ' req/s');
+        metaBits.push((this.bestFail * 100).toFixed(2) + '% fail');
+      }
+      setText('cap-meta', metaBits.join(' · '));
+
+      const body = $('cap-levels');
+      if (body) {
+        if (!this.levels.length) {
+          const tr = el('tr');
+          const td = el('td', 'muted', 'waiting for first capacity level…');
+          td.colSpan = 6;
+          tr.append(td);
+          body.replaceChildren(tr);
+        } else {
+          const frag = document.createDocumentFragment();
+          for (const lvl of this.levels) {
+            const tr = el('tr', lvl.passed ? '' : 'cap-row-fail');
+            const phase = String(lvl.phase || 'probe');
+            const phaseCls = phase === 'confirm' ? 's2' : phase === 'narrowing' ? 's4' : 's3';
+            const phaseTd = el('td');
+            phaseTd.append(el('span', 'chip ' + phaseCls, phase));
+
+            const failPct = (Number(lvl.failure_rate) || 0) * 100;
+            const resTd = el('td');
+            resTd.append(el('span', 'chip ' + (lvl.passed ? 's2' : 's5'), lvl.passed ? 'PASS' : 'FAIL'));
+
+            tr.append(
+              phaseTd,
+              el('td', 'num mono', fmtInt(lvl.concurrency)),
+              el('td', 'num', fmtMs(Number(lvl.p95_ms) || 0)),
+              el('td', 'num', (Number(lvl.rps) || 0).toFixed(1)),
+              el('td', 'num' + (failPct > 0 ? ' bad' : ''), failPct.toFixed(2) + '%'),
+              resTd
+            );
+            frag.append(tr);
+          }
+          body.replaceChildren(frag);
+        }
+      }
+
+      this.drawChart();
+    },
+
+    chartPoints() {
+      const byConc = new Map();
+      for (const lvl of this.levels) {
+        byConc.set(lvl.concurrency, lvl);
+      }
+      return [...byConc.values()].sort((a, b) => a.concurrency - b.concurrency);
+    },
+
+    drawChart() {
+      const canvas = $('chart-capacity');
+      if (!canvas || !this.active) return;
+      const r = canvas.getBoundingClientRect();
+      if (!r.width || !r.height) return;
+
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.round(r.width * dpr);
+      canvas.height = Math.round(r.height * dpr);
+      const c = canvas.getContext('2d');
+      c.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      const W = r.width, H = r.height, L = 52, R = 48, T = 14, B = 24;
+      const pw = W - L - R, ph = H - T - B;
+      c.clearRect(0, 0, W, H);
+      c.font = '11px ui-monospace, Menlo, monospace';
+
+      const pts = this.chartPoints();
+      this.points = pts;
+      const budgetLeg = $('cap-budget-legend');
+      const bestLeg = $('cap-best-legend');
+      if (budgetLeg) budgetLeg.hidden = !(CFG.p95_gate > 0);
+      if (bestLeg) bestLeg.hidden = !(this.done && this.best > 0);
+
+      if (!pts.length) {
+        c.fillStyle = P.muted;
+        c.textAlign = 'center';
+        c.fillText('probing initial concurrency level…', W / 2, H / 2);
+        this.geom = null;
+        return;
+      }
+
+      const nice = (v) => {
+        if (v <= 0) return 1;
+        const m = Math.pow(10, Math.floor(Math.log10(v / 4))), r2 = v / 4 / m;
+        const step = (r2 <= 1 ? 1 : r2 <= 2 ? 2 : r2 <= 5 ? 5 : 10) * m;
+        return Math.ceil(v / step) * step;
+      };
+      const budgetMS = CFG.p95_gate > 0 ? CFG.p95_gate * 1000 : 0;
+      const maxP95 = nice(Math.max(1, budgetMS, ...pts.map((p) => Number(p.p95_ms) || 0)));
+      const maxRPS = nice(Math.max(1, ...pts.map((p) => Number(p.rps) || 0)));
+      const minC = pts[0].concurrency;
+      const maxC = pts[pts.length - 1].concurrency;
+      const X = (conc) => (minC === maxC ? L + pw / 2 : L + ((conc - minC) / (maxC - minC)) * pw);
+      const Yp = (ms) => T + ph - (clamp(ms, 0, maxP95) / maxP95) * ph;
+      const Yr = (rps) => T + ph - (clamp(rps, 0, maxRPS) / maxRPS) * ph;
+      const fmtYms = (v) => (v >= 1000 ? (v / 1000).toFixed(1) + 's' : Math.round(v) + 'ms');
+
+      c.strokeStyle = P.line;
+      c.fillStyle = P.muted;
+      c.lineWidth = 1;
+      for (let i = 0; i <= 4; i++) {
+        const vp = (maxP95 / 4) * i;
+        const vr = (maxRPS / 4) * i;
+        const y = Yp(vp);
+        c.beginPath(); c.moveTo(L, y); c.lineTo(W - R, y); c.stroke();
+        c.textAlign = 'right'; c.fillText(fmtYms(vp), L - 6, y + 4);
+        c.textAlign = 'left'; c.fillText(vr >= 10 ? fmtInt(vr) : vr.toFixed(1), W - R + 6, y + 4);
+      }
+
+      c.textAlign = 'center';
+      const labelStep = Math.max(1, Math.ceil(pts.length / 6));
+      pts.forEach((p, i) => {
+        if (i % labelStep === 0 || i === pts.length - 1) {
+          c.fillText(fmtInt(p.concurrency), X(p.concurrency), H - 6);
+        }
+      });
+
+      if (budgetMS > 0) {
+        c.save();
+        c.strokeStyle = P.red;
+        c.setLineDash([4, 4]);
+        c.lineWidth = 1.5;
+        const by = Yp(budgetMS);
+        c.beginPath(); c.moveTo(L, by); c.lineTo(W - R, by); c.stroke();
+        c.restore();
+      }
+
+      if (this.done && this.best > 0 && this.best >= minC && this.best <= maxC) {
+        c.save();
+        c.strokeStyle = P.green;
+        c.setLineDash([5, 4]);
+        c.lineWidth = 1.5;
+        const bx = X(this.best);
+        c.beginPath(); c.moveTo(bx, T); c.lineTo(bx, T + ph); c.stroke();
+        c.restore();
+      }
+
+      const drawSeries = (color, dotColor, getY) => {
+        c.save();
+        c.strokeStyle = color;
+        c.lineWidth = 2;
+        c.lineJoin = 'round';
+        if (P.dark) { c.shadowColor = color; c.shadowBlur = 6; }
+        if (pts.length > 1) {
+          c.beginPath();
+          pts.forEach((p, i) => {
+            const x = X(p.concurrency), y = getY(p);
+            if (i) c.lineTo(x, y); else c.moveTo(x, y);
+          });
+          c.stroke();
+        }
+        c.shadowBlur = 0;
+        for (const p of pts) {
+          const x = X(p.concurrency), y = getY(p);
+          c.beginPath();
+          c.arc(x, y, 4, 0, Math.PI * 2);
+          c.fillStyle = p.passed ? dotColor : P.red;
+          c.fill();
+          c.strokeStyle = P.panel;
+          c.lineWidth = 1.5;
+          c.stroke();
+        }
+        c.restore();
+      };
+
+      drawSeries(P.yellow, P.green, (p) => Yr(Number(p.rps) || 0));
+      drawSeries(P.pink, P.cyan, (p) => Yp(Number(p.p95_ms) || 0));
+
+      if (this.hoverIdx != null && pts[this.hoverIdx]) {
+        const p = pts[this.hoverIdx], x = X(p.concurrency);
+        c.save();
+        c.strokeStyle = P['line-strong'];
+        c.setLineDash([3, 3]);
+        c.beginPath(); c.moveTo(x, T); c.lineTo(x, T + ph); c.stroke();
+        c.restore();
+      }
+
+      this.geom = { L, pw, minC, maxC, X };
+    },
+
+    hover(e) {
+      if (!this.geom || !this.points.length) return;
+      const canvas = $('chart-capacity');
+      const r = canvas.getBoundingClientRect();
+      const mx = e.clientX - r.left;
+      let best = 0, bestDist = Infinity;
+      this.points.forEach((p, i) => {
+        const dist = Math.abs(this.geom.X(p.concurrency) - mx);
+        if (dist < bestDist) { bestDist = dist; best = i; }
+      });
+      this.hoverIdx = best;
+      this.drawChart();
+      const p = this.points[best];
+      if (!this.tip) this.tip = el('div', 'tip');
+      const wrap = canvas.parentElement;
+      if (this.tip.parentElement !== wrap) wrap.append(this.tip);
+      this.tip.replaceChildren(
+        el('b', null, fmtInt(p.concurrency) + ' lemmings · ' + (p.phase || 'probe') + ' · ' + (p.passed ? 'PASS' : 'FAIL'))
+      );
+      const addRow = (color, text) => {
+        const row = el('span');
+        const sw = el('i');
+        sw.style.background = color;
+        row.append(sw, document.createTextNode(text));
+        this.tip.append(row);
+      };
+      addRow(P.pink, 'p95: ' + fmtMs(Number(p.p95_ms) || 0));
+      addRow(P.yellow, 'rps: ' + (Number(p.rps) || 0).toFixed(1) + ' / s');
+      addRow(p.passed ? P.green : P.red, 'fail: ' + ((Number(p.failure_rate) || 0) * 100).toFixed(2) + '%');
+      this.tip.style.left = (mx > r.width - 190 ? Math.max(8, mx - 180) : mx + 12) + 'px';
+      this.tip.style.top = '8px';
+    },
+
+    leave() {
+      this.hoverIdx = null;
+      this.drawChart();
+      if (this.tip) this.tip.remove();
+    },
+  };
+
+  const capCanvas = $('chart-capacity');
+  if (capCanvas) {
+    capCanvas.addEventListener('pointermove', (e) => capacityUI.hover(e));
+    capCanvas.addEventListener('pointerleave', () => capacityUI.leave());
+  }
+
+  function renderLoadBalancer(backends, jain, skew) {
+    const sec = $('lb-section');
+    const body = $('lb-body');
+    if (!sec || !body) return;
+    if (!backends || !backends.length) {
+      sec.hidden = true;
+      return;
+    }
+    sec.hidden = false;
+
+    const metaBits = [fmtInt(backends.length) + ' backend' + (backends.length === 1 ? '' : 's')];
+    if (CFG.target_strategy) metaBits.push(CFG.target_strategy);
+    if (CFG.conn_mode) metaBits.push('conn ' + CFG.conn_mode);
+    setText('lb-meta', metaBits.join(' · '));
+
+    const fairEl = $('lb-fairness');
+    if (fairEl) {
+      const jf = Number(jain) || 0;
+      fairEl.textContent = 'Jain ' + jf.toFixed(3);
+      fairEl.className = 'metric-chip ' + (jf >= 0.95 ? 'good' : jf >= 0.8 ? 'warn' : 'bad');
+    }
+    const skewEl = $('lb-skew');
+    if (skewEl) {
+      const sk = Number(skew) || 0;
+      skewEl.textContent = 'Max skew ' + sk.toFixed(1) + '%';
+      skewEl.className = 'metric-chip ' + (sk <= 5 ? 'good' : sk <= 15 ? 'warn' : 'bad');
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const b of backends) {
+      const tr = el('tr');
+      const pct = clamp((Number(b.share) || 0) * 100, 0, 100);
+      const barTd = el('td');
+      const track = el('div', 'bar-track');
+      const fill = el('div', 'bar-fill');
+      fill.style.width = clamp(pct, 1, 100).toFixed(1) + '%';
+      track.append(fill);
+      barTd.append(track);
+
+      tr.append(
+        el('td', 'url', b.backend || '—'),
+        el('td', 'num', fmtInt(b.hits)),
+        el('td', 'num', pct.toFixed(1) + '%'),
+        barTd,
+        el('td', 'num' + (b.failed ? ' bad' : ''), fmtInt(b.failed)),
+        el('td', 'num', fmtMs(Number(b.p95_ms) || 0))
+      );
+      frag.append(tr);
+    }
+    body.replaceChildren(frag);
+  }
+
+  function renderProtocolOps(operations, m) {
+    const sec = $('proto-section');
+    const body = $('proto-body');
+    if (!sec || !body) return;
+    const ops = operations || [];
+    const key = activeProtoKey();
+    const isNonHTTP = key !== 'http';
+    const wsSent = Number(m && m.ws_frames_sent) || 0;
+    const wsRecv = Number(m && m.ws_frames_recv) || 0;
+    const sseEvts = Number(m && m.sse_events) || 0;
+
+    if (!ops.length && !isNonHTTP && !wsSent && !wsRecv && !sseEvts) {
+      sec.hidden = true;
+      return;
+    }
+    sec.hidden = false;
+
+    const metaBits = [PROTO_LABELS[key]];
+    if (ops.length) metaBits.push(fmtInt(ops.length) + ' operation' + (ops.length === 1 ? '' : 's'));
+    setText('proto-meta', metaBits.join(' · '));
+
+    const wsBadge = $('ws-frames-badge');
+    if (wsBadge) {
+      if (wsSent > 0 || wsRecv > 0) {
+        wsBadge.textContent = 'WS frames: ' + fmtInt(wsSent) + ' sent · ' + fmtInt(wsRecv) + ' recv';
+        wsBadge.hidden = false;
+      } else {
+        wsBadge.hidden = true;
+      }
+    }
+    const sseBadge = $('sse-events-badge');
+    if (sseBadge) {
+      if (sseEvts > 0) {
+        sseBadge.textContent = 'SSE events: ' + fmtInt(sseEvts);
+        sseBadge.hidden = false;
+      } else {
+        sseBadge.hidden = true;
+      }
+    }
+
+    if (!ops.length) {
+      const tr = el('tr');
+      const td = el('td', 'muted', 'waiting for protocol operations…');
+      td.colSpan = 4;
+      tr.append(td);
+      body.replaceChildren(tr);
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const op of ops) {
+      const tr = el('tr');
+      tr.append(
+        el('td', 'url', op.operation || '—'),
+        el('td', 'num', fmtInt(op.hits)),
+        el('td', 'num' + (op.failed ? ' bad' : ''), fmtInt(op.failed)),
+        el('td', 'num', fmtMs(Number(op.p95_ms) || 0))
+      );
+      frag.append(tr);
+    }
+    body.replaceChildren(frag);
+  }
+
   // ── the feed ─────────────────────────────────────────────────────────────
-  const GLYPH = { fail: '✗', capture: '◉', queue: '⧗', admit: '→', home: '✓', terrain: '▦', swarm: '★', drop: '!', unborn: '∅' };
+  const GLYPH = { fail: '✗', capture: '◉', queue: '⧗', admit: '→', home: '✓', terrain: '▦', swarm: '★', drop: '!', unborn: '∅', capacity: '⚡' };
   function feedLine(item) {
     const li = el('li', item.k);
     if (item.artifact_id) li.dataset.artifactId = item.artifact_id;
@@ -1387,6 +1838,15 @@
       renderPlan(null);
       if (polls > 0) setText('wr-sub', fmtInt(polls) + ' polls');
     }
+    if (s.capacity) capacityUI.applySnapshot(s.capacity);
+
+    const backends = (s.backends && s.backends.length) ? s.backends : ((live && live.backends) || []);
+    const operations = (s.operations && s.operations.length) ? s.operations : ((live && live.operations) || []);
+    const jain = (s.jain_fairness !== undefined && s.jain_fairness !== 0) ? s.jain_fairness : ((live && live.jain_fairness) || 0);
+    const skew = (s.backend_skew !== undefined && s.backend_skew !== 0) ? s.backend_skew : ((live && live.backend_skew) || 0);
+    renderLoadBalancer(backends, jain, skew);
+    renderProtocolOps(operations, m);
+
     renderTerrains(s.terrains || []);
     const droppedQueue = (s.forensics && s.forensics.dropped_queue) || 0;
     if (m.dropped_logs > 0 || droppedQueue > 0) {
@@ -1593,6 +2053,8 @@
       else if (msg.kind === 'metrics') applyStats(msg.data);
       else if (msg.kind === 'artifact') forensicsUI.onArtifact(msg.data);
       else if (msg.kind === 'artifact_review') forensicsUI.onReviewUpdate(msg.data);
+      else if (msg.kind === 'capacity_level') capacityUI.onLevel(msg.data);
+      else if (msg.kind === 'capacity_done') capacityUI.onDone(msg.data);
     };
     source.onerror = async () => {
       failures++;
@@ -1624,6 +2086,8 @@
       scene.reconcile(s.stage || []);
       addFeed(s.feed || []);
       applyStats(s.stats);
+      const initCap = s.capacity || (s.stats && s.stats.capacity);
+      if (initCap) capacityUI.applySnapshot(initCap);
       forensicsUI.loadInitial(s.artifacts || [], s.forensics);
       if (!(s.feed || []).length) {
         const rr = await fetch('/replay', { cache: 'no-store' });
@@ -1729,15 +2193,17 @@
     try { saved = localStorage.getItem('lemmings-theme'); } catch (err) {}
     if (saved) return;
     root.dataset.theme = e.matches ? 'light' : 'dark';
-    readPalette(); scene.paintBackground(); charts.redraw();
+    readPalette(); scene.paintBackground(); charts.redraw(); capacityUI.drawChart();
   });
-  window.addEventListener('resize', () => charts.redraw());
+  window.addEventListener('resize', () => { charts.redraw(); capacityUI.drawChart(); });
 
   const planLabel = (CFG.plans && CFG.plans.length)
     ? (CFG.plans.length === 1 ? 'plan “' + CFG.plans[0] + '”' : CFG.plans.length + ' plans (' + CFG.plans.join(', ') + ')') +
       (CFG.rogue_rate > 0 ? ' · ' + (CFG.rogue_rate * 100).toFixed(1) + '% rogue' : '')
     : (CFG.navigation || 'links') + ' navigation';
   setText('plan', fmtInt(CFG.terrain) + ' × ' + fmtInt(CFG.pack) + ' lemmings · ' +
+    (activeProtoKey() !== 'http' ? PROTO_LABELS[activeProtoKey()] + ' · ' : '') +
+    (CFG.capacity_mode ? 'capacity mode · ' : '') +
     planLabel + ' · ramp ' +
     (CFG.ramp_shape || 'linear') +
     (CFG.assets ? ' · assets (' + (CFG.assets_per_page || 8) + '/page)' : '') +
@@ -1745,6 +2211,9 @@
 
   readPalette();
   syncToggles();
+  initProtocolBadge();
+  if (CFG.capacity_mode) capacityUI.render();
+  renderProtocolOps([], {});
   scene.init();
   let last = performance.now();
   const loop = (now) => {
