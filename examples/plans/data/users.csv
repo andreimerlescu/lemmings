@@ -1,0 +1,9 @@
+user_id,username,email,role,tier
+usr-001,cobalt_beacon,cobalt.beacon@example.test,admin,enterprise
+usr-002,neon_cursor,neon.cursor@example.test,member,pro
+usr-003,solar_lattice,solar.lattice@example.test,member,free
+usr-004,lunar_prism,lunar.prism@example.test,admin,enterprise
+usr-005,swift_orbit,swift.orbit@example.test,member,pro
+usr-006,vivid_relay,vivid.relay@example.test,member,free
+usr-007,polar_cipher,polar.cipher@example.test,admin,pro
+usr-008,amber_matrix,amber.matrix@example.test,member,free
