@@ -1065,6 +1065,57 @@ func TestSSEEventsTelemetry(t *testing.T) {
 		t.Fatalf("resumed second event err=%v ev=%+v, want id=43", err, evB)
 	}
 
+	// 2b. Boundary Last-Event-ID values (MaxInt64 and MaxUint64) must never overflow or panic.
+	for _, tc := range []struct {
+		name    string
+		lastID  string
+		wantIDs []string
+	}{
+		{
+			name:    "MaxInt64",
+			lastID:  "9223372036854775807",
+			wantIDs: []string{"9223372036854775808", "9223372036854775809", "9223372036854775810"},
+		},
+		{
+			name:    "MaxUint64",
+			lastID:  "18446744073709551615",
+			wantIDs: []string{"0", "1", "2"},
+		},
+	} {
+		t.Run("LastEventID_"+tc.name, func(t *testing.T) {
+			reqEdge, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/events?max=3", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reqEdge.Header.Set("Last-Event-ID", tc.lastID)
+			respEdge, err := client.Do(reqEdge)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer respEdge.Body.Close()
+			if respEdge.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", respEdge.StatusCode)
+			}
+			rEdge := bufio.NewReader(respEdge.Body)
+			for i, wantID := range tc.wantIDs {
+				ev, err := readSSEEvent(rEdge)
+				if err != nil {
+					t.Fatalf("event[%d] read err: %v", i, err)
+				}
+				if ev.ID != wantID || ev.Event != "score" {
+					t.Fatalf("event[%d] = %+v, want id=%s event=score", i, ev, wantID)
+				}
+				var payload sseScoreEvent
+				if err := json.Unmarshal([]byte(ev.Data), &payload); err != nil {
+					t.Fatalf("event[%d] json err: %v", i, err)
+				}
+				if payload.Game == "" || payload.Score < 10000 || payload.Score > 999999 {
+					t.Fatalf("event[%d] payload = %+v, want valid game and score in [10000,999999]", i, payload)
+				}
+			}
+		})
+	}
+
 	// 3. Default ?max=0 streams until client cancels, leaving zero active eventStreams.
 	streamCtx, streamCancel := context.WithCancel(t.Context())
 	req3, _ := http.NewRequestWithContext(streamCtx, http.MethodGet, srv.URL+"/events", nil)
