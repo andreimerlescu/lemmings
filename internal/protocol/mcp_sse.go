@@ -489,24 +489,7 @@ func (c *MCPClient) callLegacySSE(ctx context.Context, method string, params any
 
 	select {
 	case res := <-respCh:
-		out.Duration = time.Since(start)
-		if res.err != nil {
-			out.ErrorKind = classifyError(res.err)
-			out.Err = fmt.Errorf("mcp legacy-sse %s: %w", method, res.err)
-			return out
-		}
-		out.TTFE = out.Duration
-		out.SSEEvents = 1
-		out.LastEvent = "message"
-		out.BytesIn = int64(len(res.raw))
-		out.Body = res.raw
-		if res.resp.Error != nil {
-			out.ErrorKind = "mcp-rpc-error"
-			out.Err = fmt.Errorf("mcp %s: %w", method, res.resp.Error)
-			return out
-		}
-		out.ResultJSON = res.resp.Result
-		return out
+		return finishLegacySSEReply(out, start, method, res)
 	case <-reqCtx.Done():
 		sess.deletePending(idKey)
 		out.Duration = time.Since(start)
@@ -514,6 +497,13 @@ func (c *MCPClient) callLegacySSE(ctx context.Context, method string, params any
 		out.Err = fmt.Errorf("mcp legacy-sse %s: %w", method, reqCtx.Err())
 		return out
 	case <-sess.closedCh:
+		// Prioritize an already-delivered reply when the server closes the SSE
+		// stream immediately after emitting the JSON-RPC response.
+		select {
+		case res := <-respCh:
+			return finishLegacySSEReply(out, start, method, res)
+		default:
+		}
 		sess.deletePending(idKey)
 		out.Duration = time.Since(start)
 		err := sess.lastError()
@@ -524,4 +514,25 @@ func (c *MCPClient) callLegacySSE(ctx context.Context, method string, params any
 		out.Err = fmt.Errorf("mcp legacy-sse %s: %w", method, err)
 		return out
 	}
+}
+
+func finishLegacySSEReply(out CallOutcome, start time.Time, method string, res sseRPCResult) CallOutcome {
+	out.Duration = time.Since(start)
+	if res.err != nil {
+		out.ErrorKind = classifyError(res.err)
+		out.Err = fmt.Errorf("mcp legacy-sse %s: %w", method, res.err)
+		return out
+	}
+	out.TTFE = out.Duration
+	out.SSEEvents = 1
+	out.LastEvent = "message"
+	out.BytesIn = int64(len(res.raw))
+	out.Body = res.raw
+	if res.resp.Error != nil {
+		out.ErrorKind = "mcp-rpc-error"
+		out.Err = fmt.Errorf("mcp %s: %w", method, res.resp.Error)
+		return out
+	}
+	out.ResultJSON = res.resp.Result
+	return out
 }

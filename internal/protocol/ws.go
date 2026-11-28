@@ -123,7 +123,9 @@ func DialWS(ctx context.Context, rawURL string, cookies []*http.Cookie, auth Aut
 	if dl, ok := dialCtx.Deadline(); ok {
 		_ = netConn.SetDeadline(dl)
 	}
+	afterDone := make(chan struct{})
 	stopCancel := context.AfterFunc(dialCtx, func() {
+		defer close(afterDone)
 		_ = netConn.SetDeadline(time.Now())
 	})
 
@@ -131,6 +133,9 @@ func DialWS(ctx context.Context, rawURL string, cookies []*http.Cookie, auth Aut
 	ws, err := websocket.NewClient(cfg, sniffer)
 	sniffer.stop()
 	stopped := stopCancel()
+	if !stopped {
+		<-afterDone
+	}
 	if !stopped || err != nil {
 		if ws != nil {
 			_ = ws.Close()
@@ -240,12 +245,16 @@ func (c *WSClient) Send(ctx context.Context, msg string) (int64, error) {
 	if dl, ok := writeCtx.Deadline(); ok {
 		_ = c.ws.SetWriteDeadline(dl)
 	}
+	afterDone := make(chan struct{})
 	stopCancel := context.AfterFunc(writeCtx, func() {
+		defer close(afterDone)
 		_ = c.ws.SetWriteDeadline(time.Now())
 	})
 
 	err := websocket.Message.Send(c.ws, msg)
-	stopCancel()
+	if !stopCancel() {
+		<-afterDone
+	}
 	_ = c.ws.SetWriteDeadline(time.Time{})
 
 	if err != nil {
@@ -294,13 +303,17 @@ func (c *WSClient) Receive(ctx context.Context, timeout time.Duration) (string, 
 	if dl, ok := readCtx.Deadline(); ok {
 		_ = c.ws.SetReadDeadline(dl)
 	}
+	afterDone := make(chan struct{})
 	stopCancel := context.AfterFunc(readCtx, func() {
+		defer close(afterDone)
 		_ = c.ws.SetReadDeadline(time.Now())
 	})
 
 	var payload []byte
 	err := websocket.Message.Receive(c.ws, &payload)
-	stopCancel()
+	if !stopCancel() {
+		<-afterDone
+	}
 	_ = c.ws.SetReadDeadline(time.Time{})
 
 	if err != nil {
