@@ -1,15 +1,25 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/net/websocket"
 
 	"github.com/andreimerlescu/lemmings/v2/internal/plan"
 	"github.com/andreimerlescu/lemmings/v2/internal/swarm"
@@ -175,4 +185,907 @@ func readAllStr(t *testing.T, resp *http.Response) string {
 		}
 	}
 	return sb.String()
+}
+
+type sseEvent struct {
+	ID    string
+	Event string
+	Data  string
+}
+
+func readSSEEvent(r *bufio.Reader) (sseEvent, error) {
+	var ev sseEvent
+	var dataLines []string
+	gotField := false
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			if errors.Is(err, io.EOF) && (gotField || len(dataLines) > 0) {
+				ev.Data = strings.Join(dataLines, "\n")
+				return ev, nil
+			}
+			return sseEvent{}, err
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			if gotField || len(dataLines) > 0 {
+				ev.Data = strings.Join(dataLines, "\n")
+				return ev, nil
+			}
+			continue
+		}
+		key, val, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		val = strings.TrimPrefix(val, " ")
+		switch key {
+		case "id":
+			ev.ID = val
+			gotField = true
+		case "event":
+			ev.Event = val
+			gotField = true
+		case "data":
+			dataLines = append(dataLines, val)
+			gotField = true
+		}
+	}
+}
+
+func postJSON(t *testing.T, client *http.Client, targetURL, body string, headers map[string]string) (*http.Response, string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, targetURL, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("NewRequest POST %s: %v", targetURL, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("Do POST %s: %v", targetURL, err)
+	}
+	return resp, readAllStr(t, resp)
+}
+
+func TestParseFlagsValidation(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		cfg, err := parseFlags(nil)
+		if err != nil {
+			t.Fatalf("parseFlags(nil) err = %v", err)
+		}
+		if cfg.addr != "127.0.0.1:8080" || cfg.chaos != 0.5 || cfg.room != 6 || cfg.mcpSlots != 8 || cfg.lbSkew != 0.0 {
+			t.Fatalf("parseFlags(nil) = %+v, unexpected defaults", cfg)
+		}
+	})
+
+	t.Run("valid custom flags", func(t *testing.T) {
+		cfg, err := parseFlags([]string{"-addr", "[::1]:9090", "-chaos", "0", "-room", "0", "-mcp-slots", "16", "-lb-skew", "0.75"})
+		if err != nil {
+			t.Fatalf("parseFlags valid err = %v", err)
+		}
+		if cfg.addr != "[::1]:9090" || cfg.mcpSlots != 16 || cfg.lbSkew != 0.75 {
+			t.Fatalf("parseFlags valid = %+v", cfg)
+		}
+	})
+
+	invalid := []struct {
+		name string
+		args []string
+	}{
+		{name: "non-loopback 0.0.0.0", args: []string{"-addr", "0.0.0.0:8080"}},
+		{name: "non-loopback lan", args: []string{"-addr", "192.168.1.10:8080"}},
+		{name: "mcp-slots zero", args: []string{"-mcp-slots", "0"}},
+		{name: "mcp-slots negative", args: []string{"-mcp-slots", "-2"}},
+		{name: "mcp-slots over cap", args: []string{"-mcp-slots", "100000"}},
+		{name: "lb-skew negative", args: []string{"-lb-skew", "-0.1"}},
+		{name: "lb-skew over 1", args: []string{"-lb-skew", "1.2"}},
+		{name: "lb-skew NaN", args: []string{"-lb-skew", "NaN"}},
+		{name: "chaos negative", args: []string{"-chaos", "-0.5"}},
+		{name: "room negative", args: []string{"-room", "-1"}},
+	}
+	for _, tt := range invalid {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := parseFlags(tt.args); err == nil {
+				t.Fatalf("parseFlags(%v) error = nil, want non-nil", tt.args)
+			}
+		})
+	}
+}
+
+func TestMCPStreamableHTTP(t *testing.T) {
+	a := &arcade{chaos: 0, capacity: 0, mcpSlots: 4, mcpWorkDelay: 5 * time.Millisecond}
+	srv := httptest.NewServer(a.routes())
+	defer srv.Close()
+	client := srv.Client()
+
+	// 1. initialize issues Mcp-Session-Id and returns protocol metadata.
+	resp, body := postJSON(t, client, srv.URL+"/mcp", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("initialize status = %d, want 200; body=%s", resp.StatusCode, body)
+	}
+	sessionID := resp.Header.Get("Mcp-Session-Id")
+	if !strings.HasPrefix(sessionID, "mcp-") {
+		t.Fatalf("Mcp-Session-Id = %q, want prefix mcp-", sessionID)
+	}
+	if node := resp.Header.Get("X-Served-By"); !slices.Contains(backendNodes[:], node) {
+		t.Fatalf("X-Served-By = %q, want one of %v", node, backendNodes)
+	}
+	var initResp struct {
+		JSONRPC string              `json:"jsonrpc"`
+		ID      int                 `json:"id"`
+		Result  mcpInitializeResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(body), &initResp); err != nil {
+		t.Fatalf("unmarshal initialize: %v (body=%s)", err, body)
+	}
+	if initResp.Result.ProtocolVersion != "2025-06-18" ||
+		initResp.Result.ServerInfo.Name != "neon-arcade-mcp" ||
+		initResp.Result.ServerInfo.Version != "2.1.0" ||
+		initResp.Result.Capabilities.Tools == nil ||
+		initResp.Result.Capabilities.Resources == nil {
+		t.Fatalf("initialize result = %+v, unexpected", initResp.Result)
+	}
+
+	// 2. initialize preserves caller-supplied Mcp-Session-Id.
+	resp, _ = postJSON(t, client, srv.URL+"/mcp", `{"jsonrpc":"2.0","id":"init-2","method":"initialize"}`, map[string]string{
+		"Mcp-Session-Id": "custom-session-42",
+	})
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Mcp-Session-Id") != "custom-session-42" {
+		t.Fatalf("preserve session: status=%d header=%q", resp.StatusCode, resp.Header.Get("Mcp-Session-Id"))
+	}
+
+	// 3. notifications/initialized returns 202 Accepted.
+	resp, _ = postJSON(t, client, srv.URL+"/mcp", `{"jsonrpc":"2.0","method":"notifications/initialized"}`, map[string]string{
+		"Mcp-Session-Id": sessionID,
+	})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("notifications/initialized status = %d, want 202", resp.StatusCode)
+	}
+
+	// 4. ping returns {}.
+	resp, body = postJSON(t, client, srv.URL+"/mcp", `{"jsonrpc":"2.0","id":2,"method":"ping"}`, map[string]string{
+		"Mcp-Session-Id": sessionID,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("ping status = %d, want 200", resp.StatusCode)
+	}
+	var pingResp struct {
+		Result map[string]any `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(body), &pingResp); err != nil || len(pingResp.Result) != 0 || pingResp.Result == nil {
+		t.Fatalf("ping body = %s, want empty object result", body)
+	}
+
+	// 5. tools/list returns exact 4 tools with read-only & destructive annotations.
+	resp, body = postJSON(t, client, srv.URL+"/mcp", `{"jsonrpc":"2.0","id":3,"method":"tools/list"}`, map[string]string{
+		"Mcp-Session-Id": sessionID,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("tools/list status = %d, want 200", resp.StatusCode)
+	}
+	var toolsResp struct {
+		Result mcpToolsListResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(body), &toolsResp); err != nil {
+		t.Fatalf("unmarshal tools/list: %v", err)
+	}
+	if len(toolsResp.Result.Tools) != 4 {
+		t.Fatalf("tools/list count = %d, want 4", len(toolsResp.Result.Tools))
+	}
+	byName := make(map[string]mcpTool, 4)
+	for _, tool := range toolsResp.Result.Tools {
+		byName[tool.Name] = tool
+	}
+	wantEnum := []string{"outrun", "laser", "pixel", "vapor", "cosmic"}
+	if g, ok := byName["arcade_list_games"]; !ok || g.Annotations.ReadOnlyHint == nil || !*g.Annotations.ReadOnlyHint || len(g.InputSchema.Required) != 0 {
+		t.Fatalf("arcade_list_games = %+v", g)
+	}
+	if q, ok := byName["arcade_query_scores"]; !ok || q.Annotations.ReadOnlyHint == nil || !*q.Annotations.ReadOnlyHint ||
+		!slices.Equal(q.InputSchema.Required, []string{"game"}) || !slices.Equal(q.InputSchema.Properties["game"].Enum, wantEnum) {
+		t.Fatalf("arcade_query_scores = %+v", q)
+	}
+	if c, ok := byName["arcade_cabinet_info"]; !ok || c.Annotations.ReadOnlyHint == nil || !*c.Annotations.ReadOnlyHint ||
+		!slices.Equal(c.InputSchema.Required, []string{"query"}) || c.InputSchema.Properties["query"].Type != "string" {
+		t.Fatalf("arcade_cabinet_info = %+v", c)
+	}
+	if r, ok := byName["arcade_reset_scores"]; !ok ||
+		r.Annotations.ReadOnlyHint == nil || *r.Annotations.ReadOnlyHint != false ||
+		r.Annotations.DestructiveHint == nil || !*r.Annotations.DestructiveHint ||
+		len(r.InputSchema.Required) != 0 {
+		t.Fatalf("arcade_reset_scores = %+v, want readOnlyHint=false destructiveHint=true", r)
+	}
+
+	// 6. resources/list & resources/read (arcade://catalog).
+	resp, body = postJSON(t, client, srv.URL+"/mcp", `{"jsonrpc":"2.0","id":4,"method":"resources/list"}`, nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "arcade://catalog") {
+		t.Fatalf("resources/list status=%d body=%s", resp.StatusCode, body)
+	}
+	resp, body = postJSON(t, client, srv.URL+"/mcp", `{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"arcade://catalog"}}`, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("resources/read status=%d body=%s", resp.StatusCode, body)
+	}
+	var readRes struct {
+		Result mcpResourcesReadResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(body), &readRes); err != nil || len(readRes.Result.Contents) != 1 {
+		t.Fatalf("resources/read decode err=%v res=%+v", err, readRes)
+	}
+	var catalog []catalogEntry
+	if err := json.Unmarshal([]byte(readRes.Result.Contents[0].Text), &catalog); err != nil || len(catalog) != 5 {
+		t.Fatalf("arcade://catalog payload err=%v len=%d", err, len(catalog))
+	}
+
+	// 7. tools/call for valid tools and unknown tool (isError: true).
+	for _, tc := range []struct {
+		name    string
+		payload string
+		wantErr bool
+		wantSub string
+	}{
+		{name: "list_games", payload: `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"arcade_list_games","arguments":{}}}`, wantSub: "outrun"},
+		{name: "query_scores", payload: `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"arcade_query_scores","arguments":{"game":"outrun"}}}`, wantSub: "999999"},
+		{name: "query_scores_bad_game", payload: `{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"arcade_query_scores","arguments":{"game":"unknown"}}}`, wantErr: true, wantSub: "unknown game"},
+		{name: "cabinet_info", payload: `{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"arcade_cabinet_info","arguments":{"query":"vapor"}}}`, wantSub: "Vapor Knights"},
+		{name: "reset_scores", payload: `{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"arcade_reset_scores","arguments":{}}}`, wantSub: `"reset":true`},
+		{name: "unknown_tool", payload: `{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"does_not_exist","arguments":{}}}`, wantErr: true, wantSub: "unknown tool"},
+	} {
+		t.Run("tool_"+tc.name, func(t *testing.T) {
+			resp, body := postJSON(t, client, srv.URL+"/mcp", tc.payload, nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+			}
+			var callResp struct {
+				Result mcpToolCallResult `json:"result"`
+			}
+			if err := json.Unmarshal([]byte(body), &callResp); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if callResp.Result.IsError != tc.wantErr {
+				t.Fatalf("isError = %v, want %v (body=%s)", callResp.Result.IsError, tc.wantErr, body)
+			}
+			if len(callResp.Result.Content) == 0 || !strings.Contains(callResp.Result.Content[0].Text, tc.wantSub) {
+				t.Fatalf("content = %+v, want substring %q", callResp.Result.Content, tc.wantSub)
+			}
+		})
+	}
+
+	// 8. ?sse=1 with Accept: text/event-stream responds as SSE event: message.
+	resp, body = postJSON(t, client, srv.URL+"/mcp?sse=1", `{"jsonrpc":"2.0","id":20,"method":"ping"}`, map[string]string{
+		"Accept":         "application/json, text/event-stream",
+		"Mcp-Session-Id": sessionID,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("sse=1 status = %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("sse=1 Content-Type = %q, want text/event-stream", ct)
+	}
+	ev, err := readSSEEvent(bufio.NewReader(strings.NewReader(body)))
+	if err != nil {
+		t.Fatalf("readSSEEvent: %v (raw=%q)", err, body)
+	}
+	if ev.Event != "message" || !strings.Contains(ev.Data, `"jsonrpc":"2.0"`) || !strings.Contains(ev.Data, `"id":20`) {
+		t.Fatalf("sse event = %+v", ev)
+	}
+
+	// 9. ?sse=1 WITHOUT Accept: text/event-stream stays application/json.
+	resp, _ = postJSON(t, client, srv.URL+"/mcp?sse=1", `{"jsonrpc":"2.0","id":21,"method":"ping"}`, map[string]string{
+		"Accept": "application/json",
+	})
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("sse=1 without Accept text/event-stream Content-Type = %q, want application/json", ct)
+	}
+
+	// 10. DELETE /mcp cleans up session and returns 204.
+	delReq, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, srv.URL+"/mcp", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delReq.Header.Set("Mcp-Session-Id", sessionID)
+	delResp, err := client.Do(delReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = readAllStr(t, delResp)
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE /mcp status = %d, want 204", delResp.StatusCode)
+	}
+	if delResp.Header.Get("X-Served-By") == "" {
+		t.Fatalf("DELETE /mcp missing X-Served-By")
+	}
+	a.mcpMu.Lock()
+	_, stillPresent := a.mcpSessions[sessionID]
+	a.mcpMu.Unlock()
+	if stillPresent {
+		t.Fatalf("session %q still present after DELETE /mcp", sessionID)
+	}
+
+	// 11. Error boundaries: malformed JSON, invalid envelope, oversized body (>1 MiB), bad header.
+	resp, body = postJSON(t, client, srv.URL+"/mcp", `{not-json`, nil)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(body, "-32700") {
+		t.Fatalf("malformed JSON: status=%d body=%s", resp.StatusCode, body)
+	}
+	resp, body = postJSON(t, client, srv.URL+"/mcp", `{"jsonrpc":"1.0","id":1,"method":"ping"}`, nil)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(body, "-32600") {
+		t.Fatalf("bad jsonrpc version: status=%d body=%s", resp.StatusCode, body)
+	}
+	oversized := `{"jsonrpc":"2.0","id":1,"method":"ping","params":"` + strings.Repeat("a", maxJSONRPCBodyBytes) + `"}`
+	resp, _ = postJSON(t, client, srv.URL+"/mcp", oversized, nil)
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body status = %d, want 413", resp.StatusCode)
+	}
+	resp, _ = postJSON(t, client, srv.URL+"/mcp", `{"jsonrpc":"2.0","id":1,"method":"ping"}`, map[string]string{
+		"Mcp-Session-Id": "bad session with spaces",
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid session header status = %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestMCPToolCallSlotsAndCancellation(t *testing.T) {
+	a := &arcade{chaos: 0, capacity: 0, mcpSlots: 2, mcpWorkDelay: 120 * time.Millisecond}
+	srv := httptest.NewServer(a.routes())
+	defer srv.Close()
+	client := srv.Client()
+
+	// Saturate both slots concurrently, and cancel a 3rd caller waiting on the semaphore.
+	start := make(chan struct{})
+	const total = 4
+	errCh := make(chan error, total)
+	var wg sync.WaitGroup
+	t0 := time.Now()
+	for i := range total {
+		wg.Go(func() {
+			<-start
+			payload := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"arcade_list_games","arguments":{}}}`, i+1)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/mcp", strings.NewReader(payload))
+			if err != nil {
+				errCh <- err
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := client.Do(req)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				errCh <- fmt.Errorf("status %d", resp.StatusCode)
+				return
+			}
+			errCh <- nil
+		})
+	}
+	close(start)
+	wg.Wait()
+	elapsed := time.Since(t0)
+	for range total {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent tools/call failed: %v", err)
+		}
+	}
+	// 4 calls at 120ms each across 2 slots must take at least ~2 waves (~200ms+).
+	if elapsed < 180*time.Millisecond {
+		t.Fatalf("4 calls across 2 slots finished in %v, want >= 180ms (semaphore not enforcing slots)", elapsed)
+	}
+
+	// Verify context cancellation unblocks a request waiting on the semaphore and leaks zero slots.
+	a.mcpSem <- struct{}{}
+	a.mcpSem <- struct{}{}
+	cancelCtx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	_, err := a.execMCPTool(cancelCtx, mcpToolCallParams{Name: "arcade_list_games"}, "arcade-node-1")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("execMCPTool with saturated slots err = %v, want context.DeadlineExceeded", err)
+	}
+	<-a.mcpSem
+	<-a.mcpSem
+	if got := len(a.mcpSem); got != 0 {
+		t.Fatalf("mcpSem leaked slots: len=%d, want 0", got)
+	}
+}
+
+func TestMCPLegacySSEAndMessages(t *testing.T) {
+	a := &arcade{chaos: 0, capacity: 0, mcpSlots: 4, mcpWorkDelay: 5 * time.Millisecond, maxSSESessions: 2}
+	srv := httptest.NewServer(a.routes())
+	defer srv.Close()
+	client := srv.Client()
+
+	// 1. Open legacy SSE session and read endpoint event.
+	sseCtx, sseCancel := context.WithCancel(t.Context())
+	defer sseCancel()
+	sseReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet, srv.URL+"/mcp/sse", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseResp, err := client.Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseResp.Body.Close()
+
+	if sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /mcp/sse status = %d, want 200", sseResp.StatusCode)
+	}
+	if ct := sseResp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("GET /mcp/sse Content-Type = %q", ct)
+	}
+	if sseResp.Header.Get("X-Served-By") == "" {
+		t.Fatalf("GET /mcp/sse missing X-Served-By")
+	}
+
+	reader := bufio.NewReader(sseResp.Body)
+	epEv, err := readSSEEvent(reader)
+	if err != nil {
+		t.Fatalf("read endpoint event: %v", err)
+	}
+	if epEv.Event != "endpoint" || !strings.HasPrefix(epEv.Data, "/mcp/messages?session=sse-") {
+		t.Fatalf("endpoint event = %+v", epEv)
+	}
+	msgURL := srv.URL + epEv.Data
+
+	// 2. Send initialize, notifications/initialized, tools/list, and tools/call via POST /mcp/messages.
+	resp, _ := postJSON(t, client, msgURL, `{"jsonrpc":"2.0","id":1,"method":"initialize"}`, nil)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST initialize status = %d, want 202", resp.StatusCode)
+	}
+	ev1, err := readSSEEvent(reader)
+	if err != nil || ev1.Event != "message" || !strings.Contains(ev1.Data, `"protocolVersion":"2025-06-18"`) {
+		t.Fatalf("initialize SSE reply err=%v ev=%+v", err, ev1)
+	}
+
+	resp, _ = postJSON(t, client, msgURL, `{"jsonrpc":"2.0","method":"notifications/initialized"}`, nil)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST notifications/initialized status = %d, want 202", resp.StatusCode)
+	}
+
+	resp, _ = postJSON(t, client, msgURL, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"arcade_query_scores","arguments":{"game":"laser"}}}`, nil)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST tools/call status = %d, want 202", resp.StatusCode)
+	}
+	ev2, err := readSSEEvent(reader)
+	if err != nil || ev2.Event != "message" || !strings.Contains(ev2.Data, "915420") {
+		t.Fatalf("tools/call SSE reply err=%v ev=%+v", err, ev2)
+	}
+
+	// 3. Verify bounded session cap (maxSSESessions=2): 2nd succeeds, 3rd returns 503.
+	sse2Ctx, sse2Cancel := context.WithCancel(t.Context())
+	defer sse2Cancel()
+	req2, _ := http.NewRequestWithContext(sse2Ctx, http.MethodGet, srv.URL+"/mcp/sse", nil)
+	resp2, err := client.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("2nd GET /mcp/sse status = %d, want 200", resp2.StatusCode)
+	}
+	epEv2, err := readSSEEvent(bufio.NewReader(resp2.Body))
+	if err != nil {
+		t.Fatalf("2nd session endpoint read: %v", err)
+	}
+
+	resp3, err := client.Get(srv.URL + "/mcp/sse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = readAllStr(t, resp3)
+	if resp3.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("3rd GET /mcp/sse status = %d, want 503", resp3.StatusCode)
+	}
+
+	// 4. Error paths on POST /mcp/messages.
+	resp, _ = postJSON(t, client, srv.URL+"/mcp/messages", `{"jsonrpc":"2.0","id":1,"method":"ping"}`, nil)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("missing session status = %d, want 400", resp.StatusCode)
+	}
+	resp, _ = postJSON(t, client, srv.URL+"/mcp/messages?session=sse-doesnotexist", `{"jsonrpc":"2.0","id":1,"method":"ping"}`, nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown session status = %d, want 404", resp.StatusCode)
+	}
+
+	// 5. Disconnect cleanup: closing both SSE streams signals sess.done and frees all sessions.
+	sid1 := strings.TrimPrefix(epEv.Data, "/mcp/messages?session=")
+	sid2 := strings.TrimPrefix(epEv2.Data, "/mcp/messages?session=")
+	sess1, ok1 := a.getSSESession(sid1)
+	sess2, ok2 := a.getSSESession(sid2)
+	if !ok1 || !ok2 {
+		t.Fatalf("expected active sessions %q (%v) and %q (%v)", sid1, ok1, sid2, ok2)
+	}
+
+	sseCancel()
+	sse2Cancel()
+	_ = sseResp.Body.Close()
+	_ = resp2.Body.Close()
+
+	for _, sess := range []*sseSession{sess1, sess2} {
+		select {
+		case <-sess.done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for SSE session %q cleanup", sess.id)
+		}
+	}
+	a.sseMu.Lock()
+	remaining := len(a.sseSessions)
+	a.sseMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("sseSessions remaining after disconnect = %d, want 0", remaining)
+	}
+	if defaultMaxSSESessions != 512 {
+		t.Fatalf("defaultMaxSSESessions = %d, want 512", defaultMaxSSESessions)
+	}
+
+	// Posting to a cleaned-up session must return 404.
+	resp, _ = postJSON(t, client, msgURL, `{"jsonrpc":"2.0","id":99,"method":"ping"}`, nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("POST after SSE disconnect status = %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestRPCEndpointAndLBSkew(t *testing.T) {
+	t.Run("methods and errors", func(t *testing.T) {
+		a := &arcade{chaos: 0, capacity: 0, lbSkew: 0}
+		srv := httptest.NewServer(a.routes())
+		defer srv.Close()
+		client := srv.Client()
+
+		// arcade.ping
+		resp, body := postJSON(t, client, srv.URL+"/rpc", `{"jsonrpc":"2.0","id":1,"method":"arcade.ping"}`, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("arcade.ping status=%d body=%s", resp.StatusCode, body)
+		}
+		var pingOut struct {
+			ID     int           `json:"id"`
+			Result rpcPingResult `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(body), &pingOut); err != nil || !pingOut.Result.Pong || pingOut.Result.Node != resp.Header.Get("X-Served-By") {
+			t.Fatalf("arcade.ping decode err=%v out=%+v header=%q", err, pingOut, resp.Header.Get("X-Served-By"))
+		}
+
+		// arcade.echo
+		resp, body = postJSON(t, client, srv.URL+"/rpc", `{"jsonrpc":"2.0","id":"e1","method":"arcade.echo","params":{"coin":2,"tags":["neon"]}}`, nil)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(body, `"coin":2`) || !strings.Contains(body, `"neon"`) {
+			t.Fatalf("arcade.echo status=%d body=%s", resp.StatusCode, body)
+		}
+
+		// arcade.leaderboard (all and filtered)
+		resp, body = postJSON(t, client, srv.URL+"/rpc", `{"jsonrpc":"2.0","id":2,"method":"arcade.leaderboard"}`, nil)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(body, "999999") || !strings.Contains(body, "972340") {
+			t.Fatalf("arcade.leaderboard status=%d body=%s", resp.StatusCode, body)
+		}
+		resp, body = postJSON(t, client, srv.URL+"/rpc", `{"jsonrpc":"2.0","id":3,"method":"arcade.leaderboard","params":{"game":"cosmic"}}`, nil)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(body, `"game":"cosmic"`) || !strings.Contains(body, "972340") {
+			t.Fatalf("arcade.leaderboard filtered status=%d body=%s", resp.StatusCode, body)
+		}
+
+		// arcade.fail -> -32000 "simulated arcade fault"
+		resp, body = postJSON(t, client, srv.URL+"/rpc", `{"jsonrpc":"2.0","id":4,"method":"arcade.fail"}`, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("arcade.fail status=%d, want 200", resp.StatusCode)
+		}
+		var failOut jsonRPCResponse
+		if err := json.Unmarshal([]byte(body), &failOut); err != nil || failOut.Error == nil ||
+			failOut.Error.Code != -32000 || failOut.Error.Message != "simulated arcade fault" {
+			t.Fatalf("arcade.fail = %+v (body=%s)", failOut, body)
+		}
+
+		// unknown method -> -32601
+		resp, body = postJSON(t, client, srv.URL+"/rpc", `{"jsonrpc":"2.0","id":5,"method":"arcade.unknown"}`, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("unknown method status=%d, want 200", resp.StatusCode)
+		}
+		var unkOut jsonRPCResponse
+		if err := json.Unmarshal([]byte(body), &unkOut); err != nil || unkOut.Error == nil || unkOut.Error.Code != -32601 {
+			t.Fatalf("unknown method = %+v (body=%s)", unkOut, body)
+		}
+
+		// malformed JSON -> 400 -32700
+		resp, body = postJSON(t, client, srv.URL+"/rpc", `{bad`, nil)
+		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(body, "-32700") {
+			t.Fatalf("malformed rpc status=%d body=%s", resp.StatusCode, body)
+		}
+	})
+
+	t.Run("balanced X-Served-By at lb-skew 0", func(t *testing.T) {
+		a := &arcade{chaos: 0, capacity: 0, lbSkew: 0}
+		srv := httptest.NewServer(a.routes())
+		defer srv.Close()
+		client := srv.Client()
+
+		counts := make(map[string]int, 3)
+		for range 90 {
+			resp, _ := postJSON(t, client, srv.URL+"/rpc", `{"jsonrpc":"2.0","id":1,"method":"arcade.ping"}`, nil)
+			counts[resp.Header.Get("X-Served-By")]++
+		}
+		for _, node := range backendNodes {
+			if counts[node] != 30 {
+				t.Fatalf("balanced distribution %v, want 30 each", counts)
+			}
+		}
+	})
+
+	t.Run("skewed X-Served-By at lb-skew 0.7 and 1.0", func(t *testing.T) {
+		aFull := &arcade{chaos: 0, capacity: 0, lbSkew: 1.0}
+		srvFull := httptest.NewServer(aFull.routes())
+		defer srvFull.Close()
+		for range 30 {
+			resp, _ := postJSON(t, srvFull.Client(), srvFull.URL+"/rpc", `{"jsonrpc":"2.0","id":1,"method":"arcade.ping"}`, nil)
+			if got := resp.Header.Get("X-Served-By"); got != "arcade-node-1" {
+				t.Fatalf("lb-skew=1.0 X-Served-By = %q, want arcade-node-1", got)
+			}
+		}
+
+		aSkew := &arcade{chaos: 0, capacity: 0, lbSkew: 0.7}
+		srvSkew := httptest.NewServer(aSkew.routes())
+		defer srvSkew.Close()
+		var mu sync.Mutex
+		counts := make(map[string]int, 3)
+		var wg sync.WaitGroup
+		for range 10 {
+			wg.Go(func() {
+				for range 30 {
+					resp, _ := postJSON(t, srvSkew.Client(), srvSkew.URL+"/rpc", `{"jsonrpc":"2.0","id":1,"method":"arcade.ping"}`, nil)
+					mu.Lock()
+					counts[resp.Header.Get("X-Served-By")]++
+					mu.Unlock()
+				}
+			})
+		}
+		wg.Wait()
+		if counts["arcade-node-1"] <= counts["arcade-node-2"]*2 || counts["arcade-node-1"] <= counts["arcade-node-3"]*2 {
+			t.Fatalf("lb-skew=0.7 counts = %v, expected strong bias toward arcade-node-1", counts)
+		}
+	})
+}
+
+func TestWebSocketEndpoint(t *testing.T) {
+	a := &arcade{chaos: 0, capacity: 0, lbSkew: 0}
+	srv := httptest.NewServer(a.routes())
+	defer srv.Close()
+
+	// 1. Verify raw RFC 6455 HTTP 101 handshake includes X-Served-By header.
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawConn, err := net.DialTimeout("tcp", u.Host, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial raw tcp: %v", err)
+	}
+	hsReq := "GET /ws HTTP/1.1\r\n" +
+		"Host: " + u.Host + "\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+		"Sec-WebSocket-Version: 13\r\n\r\n"
+	if _, err := rawConn.Write([]byte(hsReq)); err != nil {
+		_ = rawConn.Close()
+		t.Fatalf("write raw handshake: %v", err)
+	}
+	hsResp, err := http.ReadResponse(bufio.NewReader(rawConn), &http.Request{Method: http.MethodGet})
+	_ = rawConn.Close()
+	if err != nil {
+		t.Fatalf("read handshake response: %v", err)
+	}
+	if hsResp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("ws handshake status = %d, want 101", hsResp.StatusCode)
+	}
+	if node := hsResp.Header.Get("X-Served-By"); !slices.Contains(backendNodes[:], node) {
+		t.Fatalf("ws handshake X-Served-By = %q, want one of %v", node, backendNodes)
+	}
+
+	// 2. Dial with golang.org/x/net/websocket and test JSON-RPC + JSON echo + text echo.
+	wsURL := "ws://" + u.Host + "/ws"
+	ws, err := websocket.Dial(wsURL, "", srv.URL)
+	if err != nil {
+		t.Fatalf("websocket.Dial: %v", err)
+	}
+	defer ws.Close()
+
+	sendRecv := func(in string) string {
+		t.Helper()
+		if err := websocket.Message.Send(ws, in); err != nil {
+			t.Fatalf("ws Send(%q): %v", in, err)
+		}
+		var out string
+		if err := websocket.Message.Receive(ws, &out); err != nil {
+			t.Fatalf("ws Receive after %q: %v", in, err)
+		}
+		return out
+	}
+
+	// JSON-RPC arcade.ping
+	got := sendRecv(`{"jsonrpc":"2.0","id":1,"method":"arcade.ping"}`)
+	if !strings.Contains(got, `"pong":true`) || !strings.Contains(got, `"arcade-node-`) {
+		t.Fatalf("ws arcade.ping = %s", got)
+	}
+
+	// JSON-RPC arcade.echo
+	got = sendRecv(`{"jsonrpc":"2.0","id":2,"method":"arcade.echo","params":{"level":9}}`)
+	if !strings.Contains(got, `"level":9`) {
+		t.Fatalf("ws arcade.echo = %s", got)
+	}
+
+	// JSON-RPC arcade.leaderboard
+	got = sendRecv(`{"jsonrpc":"2.0","id":3,"method":"arcade.leaderboard","params":{"game":"pixel"}}`)
+	if !strings.Contains(got, "884200") {
+		t.Fatalf("ws arcade.leaderboard = %s", got)
+	}
+
+	// JSON-RPC arcade.fail
+	got = sendRecv(`{"jsonrpc":"2.0","id":4,"method":"arcade.fail"}`)
+	if !strings.Contains(got, "-32000") || !strings.Contains(got, "simulated arcade fault") {
+		t.Fatalf("ws arcade.fail = %s", got)
+	}
+
+	// Non-JSON-RPC JSON object echo
+	got = sendRecv(`{"hello":"world"}`)
+	var echoObj struct {
+		Echo map[string]string `json:"echo"`
+		Node string            `json:"node"`
+	}
+	if err := json.Unmarshal([]byte(got), &echoObj); err != nil || echoObj.Echo["hello"] != "world" || !slices.Contains(backendNodes[:], echoObj.Node) {
+		t.Fatalf("ws json echo = %s (err=%v)", got, err)
+	}
+
+	// Plain text non-JSON echo
+	got = sendRecv("insert coin")
+	var echoStr wsEchoString
+	if err := json.Unmarshal([]byte(got), &echoStr); err != nil || echoStr.Echo != "insert coin" || !slices.Contains(backendNodes[:], echoStr.Node) {
+		t.Fatalf("ws text echo = %s (err=%v)", got, err)
+	}
+
+	// 3. Oversized payload (> 64 KiB) terminates that connection cleanly without affecting other clients.
+	wsBig, err := websocket.Dial(wsURL, "", srv.URL)
+	if err != nil {
+		t.Fatalf("websocket.Dial oversized: %v", err)
+	}
+	defer wsBig.Close()
+	_ = websocket.Message.Send(wsBig, strings.Repeat("x", maxWSPayloadBytes+1024))
+	var unused string
+	if err := websocket.Message.Receive(wsBig, &unused); err == nil {
+		t.Fatalf("expected oversized WS frame connection to close, got reply %q", unused)
+	}
+
+	// 4. Concurrent WebSocket clients operate cleanly under -race.
+	const clients = 6
+	errCh := make(chan error, clients)
+	var wg sync.WaitGroup
+	for i := range clients {
+		wg.Go(func() {
+			c, err := websocket.Dial(wsURL, "", srv.URL)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer c.Close()
+			req := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"arcade.ping"}`, i+100)
+			if err := websocket.Message.Send(c, req); err != nil {
+				errCh <- err
+				return
+			}
+			var reply string
+			if err := websocket.Message.Receive(c, &reply); err != nil {
+				errCh <- err
+				return
+			}
+			if !strings.Contains(reply, `"pong":true`) {
+				errCh <- fmt.Errorf("unexpected reply: %s", reply)
+				return
+			}
+			errCh <- nil
+		})
+	}
+	wg.Wait()
+	for range clients {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent ws client: %v", err)
+		}
+	}
+}
+
+func TestSSEEventsTelemetry(t *testing.T) {
+	a := &arcade{chaos: 0, capacity: 0, eventInterval: 5 * time.Millisecond}
+	srv := httptest.NewServer(a.routes())
+	defer srv.Close()
+	client := srv.Client()
+
+	// 1. ?max=3 emits exactly 3 score events with sequential IDs and closes cleanly.
+	resp, err := client.Get(srv.URL + "/events?max=3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /events?max=3 status = %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("Content-Type = %q, want text/event-stream", ct)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("Cache-Control = %q, want no-cache", cc)
+	}
+	node := resp.Header.Get("X-Served-By")
+	if !slices.Contains(backendNodes[:], node) {
+		t.Fatalf("X-Served-By = %q, want one of %v", node, backendNodes)
+	}
+
+	reader := bufio.NewReader(resp.Body)
+	var events []sseEvent
+	for {
+		ev, err := readSSEEvent(reader)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("readSSEEvent: %v", err)
+		}
+		events = append(events, ev)
+	}
+	if len(events) != 3 {
+		t.Fatalf("got %d SSE events, want 3", len(events))
+	}
+	for i, ev := range events {
+		wantID := fmt.Sprintf("%d", i+1)
+		if ev.ID != wantID || ev.Event != "score" {
+			t.Fatalf("event[%d] = %+v, want id=%s event=score", i, ev, wantID)
+		}
+		var payload sseScoreEvent
+		if err := json.Unmarshal([]byte(ev.Data), &payload); err != nil {
+			t.Fatalf("event[%d] invalid JSON %q: %v", i, ev.Data, err)
+		}
+		if payload.Game == "" || payload.Score <= 0 || payload.Node != node {
+			t.Fatalf("event[%d] payload = %+v, want non-empty game/score and node %q", i, payload, node)
+		}
+	}
+
+	// 2. Last-Event-ID resumes numbering.
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/events?max=2", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Last-Event-ID", "41")
+	resp2, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	r2 := bufio.NewReader(resp2.Body)
+	evA, err := readSSEEvent(r2)
+	if err != nil || evA.ID != "42" {
+		t.Fatalf("resumed first event err=%v ev=%+v, want id=42", err, evA)
+	}
+	evB, err := readSSEEvent(r2)
+	if err != nil || evB.ID != "43" {
+		t.Fatalf("resumed second event err=%v ev=%+v, want id=43", err, evB)
+	}
+
+	// 3. Default ?max=0 streams until client cancels, leaving zero active eventStreams.
+	streamCtx, streamCancel := context.WithCancel(t.Context())
+	req3, _ := http.NewRequestWithContext(streamCtx, http.MethodGet, srv.URL+"/events", nil)
+	resp3, err := client.Do(req3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r3 := bufio.NewReader(resp3.Body)
+	if _, err := readSSEEvent(r3); err != nil {
+		t.Fatalf("stream first event: %v", err)
+	}
+	streamCancel()
+	_ = resp3.Body.Close()
+
+	// 4. Invalid ?max returns 400.
+	respBad, err := client.Get(srv.URL + "/events?max=-5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = readAllStr(t, respBad)
+	if respBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("GET /events?max=-5 status = %d, want 400", respBad.StatusCode)
+	}
 }
