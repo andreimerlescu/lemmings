@@ -387,6 +387,7 @@ func runCapacity(
 		ui.PrintCapacityLevel(lvl)
 		bus.Emit(events.Event{
 			Kind:        events.CapacityLevel,
+			Duration:    lvl.Duration,
 			Concurrency: lvl.Concurrency,
 			RPS:         lvl.RPS,
 			P95:         lvl.P95,
