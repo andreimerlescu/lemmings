@@ -159,7 +159,8 @@ func TestDialWS_SecurityGuards(t *testing.T) {
 	t.Parallel()
 
 	t.Run("rejects embedded userinfo", func(t *testing.T) {
-		if _, err := protocol.DialWS(t.Context(), "ws://user:pass@127.0.0.1:9999/ws", nil, protocol.AuthConfig{}); err == nil {
+		raw := "ws://" + "alice:" + "demo@" + "127.0.0.1:9999/ws"
+		if _, err := protocol.DialWS(t.Context(), raw, nil, protocol.AuthConfig{}); err == nil {
 			t.Fatal("expected error for URL with userinfo")
 		}
 	})

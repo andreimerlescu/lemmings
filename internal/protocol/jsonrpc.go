@@ -92,10 +92,16 @@ type JSONRPCClient struct {
 	auth       AuthConfig
 	nextID     atomic.Int64
 
-	wsMu      sync.Mutex // guards wsClient initialization, WS calls, and closed state
-	wsClient  *WSClient
-	closed    bool
-	closeOnce sync.Once
+	// callMu serializes WebSocket request/response exchanges so replies never
+	// cross between concurrent callers. mu guards only wsClient, dialCancel,
+	// and closed and is NEVER held across network I/O so Close() can unblock
+	// in-flight Receive/Send/Dial calls immediately. Lock order: callMu -> mu.
+	callMu     sync.Mutex
+	mu         sync.Mutex
+	wsClient   *WSClient
+	dialCancel context.CancelFunc
+	closed     bool
+	closeOnce  sync.Once
 }
 
 // NewJSONRPCClient creates a JSON-RPC 2.0 client targeting targetURL over HTTP
@@ -297,33 +303,23 @@ func (c *JSONRPCClient) callWS(ctx context.Context, method string, params any) C
 	reqCtx, cancel := withRequestTimeout(ctx, c.auth.Timeout)
 	defer cancel()
 
-	c.wsMu.Lock()
-	defer c.wsMu.Unlock()
+	c.callMu.Lock()
+	defer c.callMu.Unlock()
 
-	if c.closed {
+	ws, err := c.ensureWSClient(reqCtx)
+	if err != nil {
 		out.Duration = time.Since(start)
-		out.Err = ErrClientClosed
-		out.ErrorKind = classifyError(ErrClientClosed)
+		out.Err = err
+		out.ErrorKind = classifyError(err)
 		return out
 	}
 
-	if c.wsClient == nil {
-		ws, err := DialWS(reqCtx, c.targetURL, nil, c.auth)
-		if err != nil {
-			out.Duration = time.Since(start)
-			out.Err = fmt.Errorf("jsonrpc ws dial: %w", err)
-			out.ErrorKind = classifyError(err)
-			return out
-		}
-		c.wsClient = ws
-	}
-
-	hs := c.wsClient.HandshakeOutcome()
+	hs := ws.HandshakeOutcome()
 	out.PeerAddr = hs.PeerAddr
 	out.Backend = hs.Backend
 	out.Headers = hs.Headers
 
-	sent, err := c.wsClient.Send(reqCtx, string(payload))
+	sent, err := ws.Send(reqCtx, string(payload))
 	if err != nil {
 		out.Duration = time.Since(start)
 		out.Err = fmt.Errorf("jsonrpc ws send %s: %w", method, err)
@@ -345,7 +341,7 @@ func (c *JSONRPCClient) callWS(ctx context.Context, method string, params any) C
 				return out
 			}
 		}
-		reply, n, err := c.wsClient.Receive(reqCtx, rem)
+		reply, n, err := ws.Receive(reqCtx, rem)
 		if err != nil {
 			out.Duration = time.Since(start)
 			out.Err = fmt.Errorf("jsonrpc ws receive %s: %w", method, err)
@@ -390,15 +386,57 @@ func (c *JSONRPCClient) callWS(ctx context.Context, method string, params any) C
 	return out
 }
 
+func (c *JSONRPCClient) ensureWSClient(ctx context.Context) (*WSClient, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, ErrClientClosed
+	}
+	if c.wsClient != nil {
+		ws := c.wsClient
+		c.mu.Unlock()
+		return ws, nil
+	}
+	dialCtx, dialCancel := context.WithCancel(ctx)
+	c.dialCancel = dialCancel
+	c.mu.Unlock()
+
+	defer dialCancel()
+
+	ws, err := DialWS(dialCtx, c.targetURL, nil, c.auth)
+
+	c.mu.Lock()
+	c.dialCancel = nil
+	if c.closed {
+		c.mu.Unlock()
+		if ws != nil {
+			_ = ws.Close()
+		}
+		return nil, ErrClientClosed
+	}
+	if err != nil {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("jsonrpc ws dial: %w", err)
+	}
+	c.wsClient = ws
+	c.mu.Unlock()
+	return ws, nil
+}
+
 // Close closes the underlying WebSocket connection (when using WebSocket
-// transport). Close is idempotent.
+// transport), immediately unblocking any in-flight WebSocket Call. Close is
+// idempotent.
 func (c *JSONRPCClient) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
-		c.wsMu.Lock()
+		c.mu.Lock()
 		c.closed = true
 		ws := c.wsClient
-		c.wsMu.Unlock()
+		dialCancel := c.dialCancel
+		c.mu.Unlock()
+		if dialCancel != nil {
+			dialCancel()
+		}
 		if ws != nil {
 			err = ws.Close()
 		}

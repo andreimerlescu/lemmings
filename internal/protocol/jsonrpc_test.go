@@ -250,3 +250,66 @@ func TestJSONRPCClient_WS(t *testing.T) {
 		t.Fatalf("lazy second Close: %v", err)
 	}
 }
+
+func TestJSONRPCClient_WS_CloseUnblocksBlockedCall(t *testing.T) {
+	t.Parallel()
+
+	reqArrived := make(chan struct{})
+	releaseSrv := make(chan struct{})
+	wsSrv := websocket.Server{
+		Handler: func(conn *websocket.Conn) {
+			var raw string
+			if err := websocket.Message.Receive(conn, &raw); err != nil {
+				return
+			}
+			close(reqArrived)
+			// Hold connection open without replying until test finishes.
+			<-releaseSrv
+		},
+	}
+
+	srv := httptest.NewServer(wsSrv)
+	t.Cleanup(func() {
+		close(releaseSrv)
+		srv.Close()
+	})
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	rpcClient, err := protocol.NewJSONRPCClient(wsURL, nil, nil, protocol.AuthConfig{
+		Timeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewJSONRPCClient: %v", err)
+	}
+
+	callDone := make(chan protocol.CallOutcome, 1)
+	go func() {
+		callDone <- rpcClient.Call(t.Context(), "arcade.hang", nil)
+	}()
+
+	select {
+	case <-reqArrived:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server to receive WS request")
+	}
+
+	closeStart := time.Now()
+	if err := rpcClient.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if elapsed := time.Since(closeStart); elapsed > time.Second {
+		t.Fatalf("Close took %v, expected immediate return without waiting for blocked Call", elapsed)
+	}
+
+	select {
+	case out := <-callDone:
+		if out.Err == nil {
+			t.Fatal("expected Call to fail after Close")
+		}
+		if !errors.Is(out.Err, protocol.ErrClientClosed) {
+			t.Fatalf("Call error = %v, want ErrClientClosed", out.Err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked WS Call did not unblock promptly after Close")
+	}
+}

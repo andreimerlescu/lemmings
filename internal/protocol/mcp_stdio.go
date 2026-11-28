@@ -608,23 +608,7 @@ func (c *MCPClient) callStdio(ctx context.Context, method string, params any, no
 
 	select {
 	case res := <-respCh:
-		out.Duration = time.Since(start)
-		if res.err != nil {
-			out.ErrorKind = classifyError(res.err)
-			out.Err = fmt.Errorf("mcp stdio %s: %w", method, res.err)
-			return out
-		}
-		out.TTFB = out.Duration
-		out.FramesRecv = 1
-		out.BytesIn = int64(len(res.raw))
-		out.Body = res.raw
-		if res.resp.Error != nil {
-			out.ErrorKind = "mcp-rpc-error"
-			out.Err = fmt.Errorf("mcp %s: %w", method, res.resp.Error)
-			return out
-		}
-		out.ResultJSON = res.resp.Result
-		return out
+		return finishStdioReply(out, start, method, res)
 	case <-reqCtx.Done():
 		proc.deletePending(idKey)
 		out.Duration = time.Since(start)
@@ -632,6 +616,13 @@ func (c *MCPClient) callStdio(ctx context.Context, method string, params any, no
 		out.Err = fmt.Errorf("mcp stdio %s: %w", method, proc.withStderr(reqCtx.Err()))
 		return out
 	case <-proc.closedCh:
+		// Prioritize an already-delivered reply when the child exits right
+		// after writing the JSON-RPC response line to stdout.
+		select {
+		case res := <-respCh:
+			return finishStdioReply(out, start, method, res)
+		default:
+		}
 		proc.deletePending(idKey)
 		out.Duration = time.Since(start)
 		err := proc.lastError()
@@ -642,4 +633,24 @@ func (c *MCPClient) callStdio(ctx context.Context, method string, params any, no
 		out.Err = fmt.Errorf("mcp stdio %s: %w", method, err)
 		return out
 	}
+}
+
+func finishStdioReply(out CallOutcome, start time.Time, method string, res stdioRPCResult) CallOutcome {
+	out.Duration = time.Since(start)
+	if res.err != nil {
+		out.ErrorKind = classifyError(res.err)
+		out.Err = fmt.Errorf("mcp stdio %s: %w", method, res.err)
+		return out
+	}
+	out.TTFB = out.Duration
+	out.FramesRecv = 1
+	out.BytesIn = int64(len(res.raw))
+	out.Body = res.raw
+	if res.resp.Error != nil {
+		out.ErrorKind = "mcp-rpc-error"
+		out.Err = fmt.Errorf("mcp %s: %w", method, res.resp.Error)
+		return out
+	}
+	out.ResultJSON = res.resp.Result
+	return out
 }

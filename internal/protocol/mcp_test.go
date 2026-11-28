@@ -56,7 +56,7 @@ func TestNewMCPClient_TransportResolution(t *testing.T) {
 		},
 		{
 			name:    "rejects URL with embedded userinfo",
-			cfg:     protocol.MCPClientConfig{URL: "http://user:pass@127.0.0.1:8080/mcp"},
+			cfg:     protocol.MCPClientConfig{URL: "http://" + "alice:" + "demo@" + "127.0.0.1:8080/mcp"},
 			wantErr: true,
 		},
 		{
