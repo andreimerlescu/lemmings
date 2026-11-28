@@ -3,9 +3,12 @@ package protocol_test
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -175,6 +178,358 @@ func TestDialWS_SecurityGuards(t *testing.T) {
 		_, err := protocol.DialWS(t.Context(), "ws://169.254.169.254:80/ws", nil, protocol.AuthConfig{Timeout: time.Second})
 		if !errors.Is(err, discovery.ErrBlockedAddress) {
 			t.Fatalf("DialWS IMDS error = %v, want ErrBlockedAddress", err)
+		}
+	})
+}
+
+// deadlineOnlyContext exposes a Deadline while keeping Done nil and Err nil,
+// deterministically exercising the window where a socket deadline fires before
+// Go's runtime timer marks ctx.Err() != nil.
+type deadlineOnlyContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (d deadlineOnlyContext) Deadline() (time.Time, bool) { return d.deadline, true }
+func (d deadlineOnlyContext) Done() <-chan struct{}       { return nil }
+func (d deadlineOnlyContext) Err() error                  { return nil }
+
+func TestWSClient_DeadlineSemantics(t *testing.T) {
+	t.Parallel()
+
+	silentCh := make(chan struct{}, 16)
+	wsHandler := websocket.Server{
+		Handler: func(conn *websocket.Conn) {
+			for {
+				var msg string
+				if err := websocket.Message.Receive(conn, &msg); err != nil {
+					return
+				}
+				if msg == "silent" {
+					select {
+					case silentCh <- struct{}{}:
+					default:
+					}
+					continue
+				}
+				if err := websocket.Message.Send(conn, "echo:"+msg); err != nil {
+					return
+				}
+			}
+		},
+	}
+
+	srv := httptest.NewServer(wsHandler)
+	t.Cleanup(srv.Close)
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	c, err := protocol.DialWS(t.Context(), wsURL, nil, protocol.AuthConfig{
+		Timeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("DialWS: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+
+	sendSilent := func(t *testing.T) {
+		t.Helper()
+		if _, err := c.Send(t.Context(), "silent"); err != nil {
+			t.Fatalf("Send(silent): %v", err)
+		}
+		select {
+		case <-silentCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for server to receive silent trigger")
+		}
+	}
+
+	t.Run("ctx deadline expires mid-Receive returns DeadlineExceeded with ctx.Err set", func(t *testing.T) {
+		sendSilent(t)
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+		defer cancel()
+
+		_, _, err := c.Receive(ctx, 2*time.Second)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Receive error = %v, want context.DeadlineExceeded", err)
+		}
+		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			t.Fatalf("ctx.Err() on return = %v, want context.DeadlineExceeded", ctx.Err())
+		}
+	})
+
+	t.Run("ctx deadline equal to per-call wait returns DeadlineExceeded consistently", func(t *testing.T) {
+		for i := range 5 {
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+			_, _, err := c.Receive(ctx, 20*time.Millisecond)
+			ctxErr := ctx.Err()
+			cancel()
+
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("iter %d: Receive error = %v, want context.DeadlineExceeded", i, err)
+			}
+			if !errors.Is(ctxErr, context.DeadlineExceeded) {
+				t.Fatalf("iter %d: ctx.Err() on return = %v, want context.DeadlineExceeded", i, ctxErr)
+			}
+		}
+	})
+
+	t.Run("socket deadline firing before ctx.Err still returns DeadlineExceeded", func(t *testing.T) {
+		dlCtx := deadlineOnlyContext{
+			Context:  t.Context(),
+			deadline: time.Now().Add(25 * time.Millisecond),
+		}
+		_, _, err := c.Receive(dlCtx, 2*time.Second)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Receive(deadlineOnlyContext) error = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("per-call wait expires while ctx has plenty of time returns non-context timeout", func(t *testing.T) {
+		longCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		_, _, err := c.Receive(longCtx, 30*time.Millisecond)
+		if err == nil {
+			t.Fatal("Receive error = nil, want timeout error")
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Receive error = %v, must NOT match context.DeadlineExceeded when only per-call wait expired", err)
+		}
+		if errors.Is(err, context.Canceled) {
+			t.Fatalf("Receive error = %v, must NOT match context.Canceled", err)
+		}
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("Receive error = %v, want net.Error with Timeout()==true", err)
+		}
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("Receive error = %v, want os.ErrDeadlineExceeded", err)
+		}
+		if longCtx.Err() != nil {
+			t.Fatalf("longCtx.Err() = %v, want nil", longCtx.Err())
+		}
+	})
+
+	t.Run("per-call wait expires with no ctx deadline preserves timeout error and classifies timeout", func(t *testing.T) {
+		ex := c.Exchange(t.Context(), "silent", 30*time.Millisecond, "")
+		if ex.Err == nil {
+			t.Fatal("Exchange error = nil, want timeout error")
+		}
+		if errors.Is(ex.Err, context.DeadlineExceeded) {
+			t.Fatalf("Exchange error = %v, must NOT match context.DeadlineExceeded", ex.Err)
+		}
+		var netErr net.Error
+		if !errors.As(ex.Err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("Exchange error = %v, want net.Error with Timeout()==true", ex.Err)
+		}
+		if ex.ErrorKind != "timeout" {
+			t.Fatalf("Exchange ErrorKind = %q, want timeout", ex.ErrorKind)
+		}
+		select {
+		case <-silentCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out draining silent trigger")
+		}
+	})
+
+	t.Run("explicit ctx cancellation unblocks Receive promptly", func(t *testing.T) {
+		cancelCtx, cancel := context.WithCancel(t.Context())
+		timer := time.AfterFunc(25*time.Millisecond, cancel)
+		defer timer.Stop()
+		defer cancel()
+
+		start := time.Now()
+		_, _, err := c.Receive(cancelCtx, 5*time.Second)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Receive on cancelled ctx error = %v, want context.Canceled", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("Receive took %v to unblock after cancel, want < 1s", elapsed)
+		}
+	})
+
+	t.Run("connection stays usable after Receive deadlines are cleared", func(t *testing.T) {
+		ex := c.Exchange(t.Context(), "after-timeouts", time.Second, "echo:after-timeouts")
+		if ex.Err != nil {
+			t.Fatalf("Exchange after Receive timeouts failed: %v", ex.Err)
+		}
+	})
+}
+
+func TestWSClient_SendTimeoutSemantics(t *testing.T) {
+	t.Parallel()
+
+	releaseSrv := make(chan struct{})
+	wsHandler := websocket.Server{
+		Handler: func(conn *websocket.Conn) {
+			// Intentionally never read so client writes eventually block on TCP backpressure.
+			<-releaseSrv
+		},
+	}
+	srv := httptest.NewServer(wsHandler)
+	t.Cleanup(func() {
+		close(releaseSrv)
+		srv.Close()
+	})
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	chunk := strings.Repeat("A", 64<<10)
+
+	t.Run("socket deadline firing before ctx.Err returns DeadlineExceeded", func(t *testing.T) {
+		c, err := protocol.DialWS(t.Context(), wsURL, nil, protocol.AuthConfig{
+			Timeout: 5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("DialWS: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+
+		dlCtx := deadlineOnlyContext{
+			Context:  t.Context(),
+			deadline: time.Now().Add(-time.Millisecond),
+		}
+		if _, err := c.Send(dlCtx, "past-deadline"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Send(deadlineOnlyContext) error = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("per-call write timeout while ctx active returns non-context timeout", func(t *testing.T) {
+		c, err := protocol.DialWS(t.Context(), wsURL, nil, protocol.AuthConfig{
+			Timeout: 30 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("DialWS: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+
+		longCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		var sendErr error
+		for range 512 {
+			if _, err := c.Send(longCtx, chunk); err != nil {
+				sendErr = err
+				break
+			}
+		}
+		if sendErr == nil {
+			t.Fatal("expected blocked Send to time out on stalled peer")
+		}
+		if errors.Is(sendErr, context.DeadlineExceeded) {
+			t.Fatalf("Send error = %v, must NOT match context.DeadlineExceeded when only per-call timeout expired", sendErr)
+		}
+		var netErr net.Error
+		if !errors.As(sendErr, &netErr) || !netErr.Timeout() {
+			t.Fatalf("Send error = %v, want net.Error with Timeout()==true", sendErr)
+		}
+		if longCtx.Err() != nil {
+			t.Fatalf("longCtx.Err() = %v, want nil", longCtx.Err())
+		}
+	})
+
+	t.Run("ctx deadline expiring mid-Send returns DeadlineExceeded with ctx.Err set", func(t *testing.T) {
+		c, err := protocol.DialWS(t.Context(), wsURL, nil, protocol.AuthConfig{
+			Timeout: 5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("DialWS: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+
+		shortCtx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
+		defer cancel()
+
+		var sendErr error
+		for range 512 {
+			if _, err := c.Send(shortCtx, chunk); err != nil {
+				sendErr = err
+				break
+			}
+		}
+		if !errors.Is(sendErr, context.DeadlineExceeded) {
+			t.Fatalf("Send error = %v, want context.DeadlineExceeded", sendErr)
+		}
+		if !errors.Is(shortCtx.Err(), context.DeadlineExceeded) {
+			t.Fatalf("shortCtx.Err() on return = %v, want context.DeadlineExceeded", shortCtx.Err())
+		}
+	})
+}
+
+func TestDialWS_HandshakeDeadlineSemantics(t *testing.T) {
+	t.Parallel()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	var (
+		mu    sync.Mutex
+		conns []net.Conn
+		wg    sync.WaitGroup
+	)
+	wg.Go(func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, conn)
+			mu.Unlock()
+		}
+	})
+	t.Cleanup(func() {
+		_ = ln.Close()
+		wg.Wait()
+		mu.Lock()
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+		mu.Unlock()
+	})
+
+	wsURL := "ws://" + ln.Addr().String() + "/ws"
+
+	t.Run("ctx deadline expires during handshake returns DeadlineExceeded", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 35*time.Millisecond)
+		defer cancel()
+
+		_, err := protocol.DialWS(ctx, wsURL, nil, protocol.AuthConfig{Timeout: 5 * time.Second})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("DialWS error = %v, want context.DeadlineExceeded", err)
+		}
+		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			t.Fatalf("ctx.Err() = %v, want context.DeadlineExceeded", ctx.Err())
+		}
+	})
+
+	t.Run("socket deadline firing before ctx.Err during handshake returns DeadlineExceeded", func(t *testing.T) {
+		dlCtx := deadlineOnlyContext{
+			Context:  t.Context(),
+			deadline: time.Now().Add(35 * time.Millisecond),
+		}
+		_, err := protocol.DialWS(dlCtx, wsURL, nil, protocol.AuthConfig{Timeout: 5 * time.Second})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("DialWS(deadlineOnlyContext) error = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("per-call auth timeout expires during handshake while ctx active returns non-context timeout", func(t *testing.T) {
+		longCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		_, err := protocol.DialWS(longCtx, wsURL, nil, protocol.AuthConfig{Timeout: 35 * time.Millisecond})
+		if err == nil {
+			t.Fatal("DialWS error = nil, want timeout error")
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("DialWS error = %v, must NOT match context.DeadlineExceeded", err)
+		}
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("DialWS error = %v, want net.Error with Timeout()==true", err)
+		}
+		if longCtx.Err() != nil {
+			t.Fatalf("longCtx.Err() = %v, want nil", longCtx.Err())
 		}
 	})
 }

@@ -22,6 +22,46 @@ import (
 
 const maxWSHandshakeSniffBytes = 64 << 10
 
+// aLongTimeAgo is a non-zero time in the past used to unblock in-flight
+// net.Conn I/O immediately when a caller context is cancelled or expires.
+var aLongTimeAgo = time.Unix(1, 0)
+
+// wsOperationDeadline computes the effective deadline for a WebSocket operation
+// bounded by ctx and timeout (defaulting to DefaultTimeout when timeout <= 0).
+// deadlineFromCtx is true when ctx carries a deadline earlier than or equal to
+// the per-call deadline.
+func wsOperationDeadline(ctx context.Context, timeout time.Duration) (dl time.Time, ctxDeadline time.Time, deadlineFromCtx bool) {
+	callDeadline := time.Now().Add(effectiveTimeout(timeout))
+	if cdl, ok := ctx.Deadline(); ok && !cdl.After(callDeadline) {
+		return cdl, cdl, true
+	}
+	return callDeadline, time.Time{}, false
+}
+
+func isTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func normalizeWSDialErr(ctx context.Context, err error, ctxDeadline time.Time, deadlineFromCtx bool) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if deadlineFromCtx && isTimeout(err) && !time.Now().Before(ctxDeadline) {
+		return context.DeadlineExceeded
+	}
+	if !deadlineFromCtx && errors.Is(err, context.DeadlineExceeded) {
+		return os.ErrDeadlineExceeded
+	}
+	return sanitizeURLError(err)
+}
+
 // WSClient is a bounded WebSocket client dialed through discovery.SafeDialContext
 // and discovery.MinTLSConfig.
 //
@@ -88,8 +128,21 @@ func DialWS(ctx context.Context, rawURL string, cookies []*http.Cookie, auth Aut
 	applyAuthToHeaderMap(cfg.Header, authCopy)
 	attachCookiesToHeader(cfg.Header, cookies)
 
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("ws dial %s: %w", discovery.SafeURL(rawURL), err)
+	}
+
 	timeout := effectiveTimeout(authCopy.Timeout)
-	dialCtx, cancel := withRequestTimeout(ctx, timeout)
+	dl, ctxDeadline, deadlineFromCtx := wsOperationDeadline(ctx, timeout)
+	var (
+		dialCtx context.Context
+		cancel  context.CancelFunc
+	)
+	if deadlineFromCtx {
+		dialCtx, cancel = ctx, func() {}
+	} else {
+		dialCtx, cancel = context.WithDeadline(ctx, dl)
+	}
 	defer cancel()
 
 	start := time.Now()
@@ -99,7 +152,7 @@ func DialWS(ctx context.Context, rawURL string, cookies []*http.Cookie, auth Aut
 	})
 	rawConn, err := safeDial(dialCtx, "tcp", net.JoinHostPort(host, port))
 	if err != nil {
-		return nil, fmt.Errorf("ws dial %s: %w", discovery.SafeURL(rawURL), err)
+		return nil, fmt.Errorf("ws dial %s: %w", discovery.SafeURL(rawURL), normalizeWSDialErr(ctx, err, ctxDeadline, deadlineFromCtx))
 	}
 
 	peerAddr := ""
@@ -114,19 +167,23 @@ func DialWS(ctx context.Context, rawURL string, cookies []*http.Cookie, auth Aut
 		tlsConn := tls.Client(rawConn, tlsCfg)
 		if err := tlsConn.HandshakeContext(dialCtx); err != nil {
 			_ = rawConn.Close() // best-effort cleanup on TLS handshake failure
-			return nil, fmt.Errorf("ws tls handshake %s: %w", discovery.SafeURL(rawURL), err)
+			return nil, fmt.Errorf("ws tls handshake %s: %w", discovery.SafeURL(rawURL), normalizeWSDialErr(ctx, err, ctxDeadline, deadlineFromCtx))
 		}
 		cfg.TlsConfig = tlsCfg
 		netConn = tlsConn
 	}
 
-	if dl, ok := dialCtx.Deadline(); ok {
+	// Only arm a socket deadline directly when the per-call timeout governs
+	// (or when ctx has no Done channel). When ctx's deadline governs, letting
+	// context.AfterFunc unblock netConn ensures ctx.Err() is already marked
+	// before websocket.NewClient returns, avoiding a netpoll-vs-context timer race.
+	if !deadlineFromCtx || ctx.Done() == nil {
 		_ = netConn.SetDeadline(dl)
 	}
 	afterDone := make(chan struct{})
-	stopCancel := context.AfterFunc(dialCtx, func() {
+	stopCancel := context.AfterFunc(ctx, func() {
 		defer close(afterDone)
-		_ = netConn.SetDeadline(time.Now())
+		_ = netConn.SetDeadline(aLongTimeAgo)
 	})
 
 	sniffer := newHandshakeSniffConn(netConn, maxWSHandshakeSniffBytes)
@@ -142,10 +199,10 @@ func DialWS(ctx context.Context, rawURL string, cookies []*http.Cookie, auth Aut
 		} else {
 			_ = netConn.Close()
 		}
-		if dialCtx.Err() != nil {
-			return nil, fmt.Errorf("ws handshake %s: %w", discovery.SafeURL(rawURL), dialCtx.Err())
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("ws handshake %s: %w", discovery.SafeURL(rawURL), ctxErr)
 		}
-		if errors.Is(err, os.ErrDeadlineExceeded) {
+		if deadlineFromCtx && isTimeout(err) && !time.Now().Before(ctxDeadline) {
 			return nil, fmt.Errorf("ws handshake %s: %w", discovery.SafeURL(rawURL), context.DeadlineExceeded)
 		}
 		if err != nil {
@@ -221,7 +278,10 @@ func (c *WSClient) HandshakeOutcome() CallOutcome {
 }
 
 // Send writes a single text frame to the WebSocket connection, honoring ctx
-// cancellation and deadlines. Returns bytes written on success.
+// cancellation and deadlines. Returns bytes written on success. When ctx is
+// cancelled or its deadline expires, Send returns ctx.Err() (or
+// context.DeadlineExceeded); when only the per-call write timeout expires while
+// ctx remains active, Send preserves the underlying timeout net.Error.
 func (c *WSClient) Send(ctx context.Context, msg string) (int64, error) {
 	if ctx == nil {
 		return 0, errors.New("ws send: nil context")
@@ -236,19 +296,21 @@ func (c *WSClient) Send(ctx context.Context, msg string) (int64, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if c.closed.Load() {
 		return 0, ErrClientClosed
 	}
 
-	writeCtx, cancel := withRequestTimeout(ctx, c.auth.Timeout)
-	defer cancel()
-	if dl, ok := writeCtx.Deadline(); ok {
+	dl, ctxDeadline, deadlineFromCtx := wsOperationDeadline(ctx, effectiveTimeout(c.auth.Timeout))
+	if !deadlineFromCtx || ctx.Done() == nil {
 		_ = c.ws.SetWriteDeadline(dl)
 	}
 	afterDone := make(chan struct{})
-	stopCancel := context.AfterFunc(writeCtx, func() {
+	stopCancel := context.AfterFunc(ctx, func() {
 		defer close(afterDone)
-		_ = c.ws.SetWriteDeadline(time.Now())
+		_ = c.ws.SetWriteDeadline(aLongTimeAgo)
 	})
 
 	err := websocket.Message.Send(c.ws, msg)
@@ -258,10 +320,10 @@ func (c *WSClient) Send(ctx context.Context, msg string) (int64, error) {
 	_ = c.ws.SetWriteDeadline(time.Time{})
 
 	if err != nil {
-		if writeCtx.Err() != nil {
-			return 0, writeCtx.Err()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, ctxErr
 		}
-		if errors.Is(err, os.ErrDeadlineExceeded) {
+		if deadlineFromCtx && isTimeout(err) && !time.Now().Before(ctxDeadline) {
 			return 0, context.DeadlineExceeded
 		}
 		if c.closed.Load() {
@@ -274,7 +336,10 @@ func (c *WSClient) Send(ctx context.Context, msg string) (int64, error) {
 
 // Receive reads a single WebSocket message frame bounded by AuthConfig.MaxBodyBytes
 // and timeout (or ctx deadline if earlier; defaults to AuthConfig.Timeout when
-// timeout <= 0). Returns the decoded payload string and byte count.
+// timeout <= 0). Returns the decoded payload string and byte count. When ctx is
+// cancelled or its deadline expires, Receive returns ctx.Err() (or
+// context.DeadlineExceeded); when only the per-call timeout expires while ctx
+// remains active, Receive preserves the underlying timeout net.Error.
 func (c *WSClient) Receive(ctx context.Context, timeout time.Duration) (string, int64, error) {
 	if ctx == nil {
 		return "", 0, errors.New("ws receive: nil context")
@@ -289,6 +354,9 @@ func (c *WSClient) Receive(ctx context.Context, timeout time.Duration) (string, 
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
+	}
 	if c.closed.Load() {
 		return "", 0, ErrClientClosed
 	}
@@ -297,16 +365,14 @@ func (c *WSClient) Receive(ctx context.Context, timeout time.Duration) (string, 
 	if wait <= 0 {
 		wait = effectiveTimeout(c.auth.Timeout)
 	}
-	readCtx, cancel := withRequestTimeout(ctx, wait)
-	defer cancel()
-
-	if dl, ok := readCtx.Deadline(); ok {
+	dl, ctxDeadline, deadlineFromCtx := wsOperationDeadline(ctx, wait)
+	if !deadlineFromCtx || ctx.Done() == nil {
 		_ = c.ws.SetReadDeadline(dl)
 	}
 	afterDone := make(chan struct{})
-	stopCancel := context.AfterFunc(readCtx, func() {
+	stopCancel := context.AfterFunc(ctx, func() {
 		defer close(afterDone)
-		_ = c.ws.SetReadDeadline(time.Now())
+		_ = c.ws.SetReadDeadline(aLongTimeAgo)
 	})
 
 	var payload []byte
@@ -317,10 +383,10 @@ func (c *WSClient) Receive(ctx context.Context, timeout time.Duration) (string, 
 	_ = c.ws.SetReadDeadline(time.Time{})
 
 	if err != nil {
-		if readCtx.Err() != nil {
-			return "", 0, readCtx.Err()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", 0, ctxErr
 		}
-		if errors.Is(err, os.ErrDeadlineExceeded) {
+		if deadlineFromCtx && isTimeout(err) && !time.Now().Before(ctxDeadline) {
 			return "", 0, context.DeadlineExceeded
 		}
 		if errors.Is(err, websocket.ErrFrameTooLarge) {
