@@ -555,3 +555,219 @@ func TestUI_V21MCPCapacityProtocolLBAndCompare(t *testing.T) {
 		t.Errorf("compare output missing capacity delta line:\n%s", cmpOut)
 	}
 }
+
+func TestUI_V21GRPCTLSRateAndMultiTerrainCapacity(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	var buf bytes.Buffer
+
+	grpcW := &protocol.GRPCWorkload{
+		Services: []string{"arcade.v1.ArcadeService", "grpc.health.v1.Health"},
+		Kept: []protocol.GRPCMethodSpec{
+			{FullMethod: "arcade.v1.ArcadeService/GetStatus", Service: "arcade.v1.ArcadeService", Method: "GetStatus"},
+			{FullMethod: "grpc.health.v1.Health/Check", Service: "grpc.health.v1.Health", Method: "Check"},
+		},
+		Skipped: []protocol.GRPCMethodSpec{
+			{FullMethod: "arcade.v1.ArcadeService/SubmitScore", Service: "arcade.v1.ArcadeService", Method: "SubmitScore", Reason: "non-read-only method skipped (enable allow-writes to include)"},
+		},
+	}
+
+	cfg := swarm.Config{
+		Hit:            "grpcs://grpc.example.test:443",
+		Protocol:       protocol.GRPC,
+		GRPCMethod:     "arcade.v1.ArcadeService/GetStatus",
+		GRPCBody:       `{"never_print":"hidden-grpc-body-payload"}`,
+		TLSCertFile:    "/tmp/nonexistent-client.crt",
+		TLSKeyFile:     "/tmp/never-print-private-key-path.key",
+		TLSCAFile:      "/tmp/nonexistent-ca.pem",
+		TLSMinVersion:  discovery.TLSVersion13,
+		TLSServerName:  "grpc.example.test",
+		Rate:           50,
+		RateEnd:        250,
+		RateMaxWorkers: 512,
+		Until:          30 * time.Second,
+		Version:        "2.1.0",
+		SaveTo:         []string{"."},
+		TTY:            false,
+	}
+
+	u := New(cfg, &buf)
+	// Nil gRPC workload must be a clean no-op.
+	u.PrintGRPCDiscovery(nil)
+	if buf.Len() != 0 {
+		t.Fatalf("PrintGRPCDiscovery(nil) wrote unexpected output: %q", buf.String())
+	}
+
+	u.PrintDryRunWithWorkloads(cfg, &discovery.URLPool{
+		Origin: "grpcs://grpc.example.test:443",
+		URLs:   []string{"grpcs://grpc.example.test:443"},
+	}, "HTTP-only error forensics", nil, grpcW)
+
+	dryOut := buf.String()
+	for _, want := range []string{
+		"protocol:",
+		"grpc (tls)",
+		"tls:",
+		"TLS >= 1.3 · mTLS active · custom CA · SNI grpc.example.test",
+		"grpc method:",
+		"arcade.v1.ArcadeService/GetStatus",
+		"rate mode:",
+		"50.0/s → 250.0/s (linear ramp)",
+		"worker cap:",
+		"512 max workers",
+		"duration:",
+		"30s arrival window",
+		"grpc services:",
+		"2 services (arcade.v1.ArcadeService, grpc.health.v1.Health)",
+		"grpc kept:",
+		"2 methods (arcade.v1.ArcadeService/GetStatus, grpc.health.v1.Health/Check)",
+		"grpc skipped:",
+		"arcade.v1.ArcadeService/SubmitScore: non-read-only method skipped",
+	} {
+		if !strings.Contains(dryOut, want) {
+			t.Errorf("dry-run gRPC/TLS/Rate output missing %q:\n%s", want, dryOut)
+		}
+	}
+	for _, forbidden := range []string{"hidden-grpc-body-payload", "never-print-private-key-path", "terrain:"} {
+		if strings.Contains(dryOut, forbidden) {
+			t.Errorf("forbidden value %q appeared in dry-run output:\n%s", forbidden, dryOut)
+		}
+	}
+
+	// Constant rate with auto worker cap.
+	buf.Reset()
+	constCfg := cfg
+	constCfg.RateEnd = 0
+	constCfg.RateMaxWorkers = 0
+	constCfg.GRPCPlaintext = true
+	u.PrintBootSummary(constCfg, "HTTP-only")
+	constOut := buf.String()
+	for _, want := range []string{
+		"grpc (plaintext)",
+		"50.0/s (constant open-model)",
+		"200 max workers (auto)",
+	} {
+		if !strings.Contains(constOut, want) {
+			t.Errorf("constant rate boot summary missing %q:\n%s", want, constOut)
+		}
+	}
+
+	// Final summary with gRPC services, TLS compliance (<30d warning), and Rate dual latency.
+	buf.Reset()
+	u.PrintFinalSummary(cfg, time.Now().Add(-3*time.Second), &swarm.Metrics{}, report.Data{
+		TotalVisits: 1200,
+		P50:         4 * time.Millisecond,
+		P95:         12 * time.Millisecond,
+		P99:         25 * time.Millisecond,
+		Protocol: &report.ProtocolReport{
+			Name:               protocol.GRPC,
+			GRPCServices:       []string{"arcade.v1.ArcadeService", "grpc.health.v1.Health"},
+			GRPCMethodsKept:    2,
+			GRPCMethodsSkipped: 1,
+		},
+		TLS: &report.TLSReport{
+			MinVersionConfigured: "TLS 1.3",
+			MutualTLS:            true,
+			Handshakes:           24,
+			HandshakeErrors:      1,
+			Versions:             []report.CountRow{{Label: "TLS 1.3", Count: 24}},
+			Ciphers:              []report.CountRow{{Label: "TLS_AES_128_GCM_SHA256", Count: 24}},
+			ALPNs:                []report.CountRow{{Label: "h2", Count: 24}},
+			CertSubject:          "grpc.example.test",
+			CertNotAfter:         time.Now().UTC().Add(12 * 24 * time.Hour),
+			CertDaysLeft:         12,
+			ExpiryWarning:        true,
+		},
+		Rate: &report.RateReport{
+			TargetRPS:     50,
+			EndRPS:        250,
+			AchievedRPS:   148.5,
+			Scheduled:     1210,
+			Completed:     1200,
+			Dropped:       10,
+			MaxWorkers:    512,
+			PeakWorkers:   88,
+			CorrectedP50:  6 * time.Millisecond,
+			CorrectedP95:  42 * time.Millisecond,
+			CorrectedP99:  95 * time.Millisecond,
+			MaxQueueDelay: 80 * time.Millisecond,
+		},
+	})
+	sumOut := buf.String()
+	for _, want := range []string{
+		"grpc services:",
+		"2 (arcade.v1.ArcadeService, grpc.health.v1.Health)",
+		"grpc methods:",
+		"2 kept · 1 skipped",
+		"tls:",
+		"min TLS 1.3 · mTLS · 24 handshakes · 1 errors",
+		"tls versions:",
+		"TLS 1.3 (24)",
+		"tls ciphers:",
+		"TLS_AES_128_GCM_SHA256 (24)",
+		"tls alpn:",
+		"h2 (24)",
+		"tls cert:",
+		"grpc.example.test · expires in 12d (⚠ <30d)",
+		"arrival rate:",
+		"target 50.0/s → 250.0/s · achieved 148.5/s",
+		"rate dispatch:",
+		"1,210 scheduled · 1,200 completed · 10 dropped · peak 88/512 workers",
+		"service latency:",
+		"raw p50 4.0 ms · p95 12.0 ms · p99 25.0 ms",
+		"corrected lat:",
+		"p50 6.0 ms · p95 42.0 ms · p99 95.0 ms · max queue 80.0 ms",
+	} {
+		if !strings.Contains(sumOut, want) {
+			t.Errorf("final summary missing %q:\n%s", want, sumOut)
+		}
+	}
+
+	// Multi-terrain capacity header, level row, and verdict.
+	buf.Reset()
+	multiOpts := capacity.Options{
+		Start:          1,
+		Max:            16,
+		Terrains:       4,
+		Precision:      1,
+		LevelDuration:  5 * time.Second,
+		Cooldown:       time.Second,
+		Confirm:        true,
+		TargetP95:      200 * time.Millisecond,
+		MaxFailureRate: 0.01,
+	}
+	u.PrintCapacityHeader(cfg, multiOpts)
+	u.PrintCapacityLevel(capacity.LevelResult{
+		Concurrency: 8,
+		PerTerrain:  2,
+		Terrains:    4,
+		Visits:      400,
+		Errors:      0,
+		FailureRate: 0,
+		P50:         10 * time.Millisecond,
+		P95:         30 * time.Millisecond,
+		RPS:         80.0,
+		Passed:      true,
+		Phase:       capacity.PhaseDoubling,
+	})
+	u.PrintCapacityVerdict(capacity.Summary{
+		Options:               multiOpts,
+		Best:                  capacity.LevelResult{Concurrency: 64, PerTerrain: 16, Terrains: 4, P95: 40 * time.Millisecond, RPS: 320.0, Passed: true},
+		Peak:                  capacity.LevelResult{Concurrency: 64, PerTerrain: 16, Terrains: 4, P95: 40 * time.Millisecond, RPS: 320.0, Passed: true},
+		AtMax:                 true,
+		RecommendedMax:        64,
+		RecommendedPerTerrain: 16,
+		Verdict:               "Your host can handle 16 lemmings/terrain × 4 terrains = 64 total concurrent lemmings (p95 40ms, 0.00% errors, 320.0 req/s).",
+	})
+	multiCapOut := buf.String()
+	for _, want := range []string{
+		"1..16 /terrain × 4 terrains = 4..64 total lemmings",
+		"LEMMINGS (P × T = N) |",
+		"2 × 4 = 8",
+		"16 × 4 = 64 concurrent lemmings",
+		"reached configured ceiling (64)",
+	} {
+		if !strings.Contains(multiCapOut, want) {
+			t.Errorf("multi-terrain capacity output missing %q:\n%s", want, multiCapOut)
+		}
+	}
+}

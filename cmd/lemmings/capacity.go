@@ -55,14 +55,25 @@ func staticPoolFromTargets(cfg swarm.Config) *discovery.URLPool {
 	}
 }
 
-func newProbeHTTPClient(connMode string) *http.Client {
+func newProbeHTTPClient(connMode string, tlsCfg *tls.Config) *http.Client {
+	clientTLS := discovery.MinTLSConfig()
+	if tlsCfg != nil {
+		clientTLS = tlsCfg.Clone()
+		clientTLS.InsecureSkipVerify = false
+		if clientTLS.MinVersion < tls.VersionTLS12 {
+			clientTLS.MinVersion = tls.VersionTLS12
+		}
+		if clientTLS.MinVersion == tls.VersionTLS12 && len(clientTLS.CipherSuites) == 0 {
+			clientTLS.CipherSuites = discovery.MinTLSConfig().CipherSuites
+		}
+	}
 	tr := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: discovery.SafeDialContext(&net.Dialer{
 			Timeout:   15 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}),
-		TLSClientConfig:       discovery.MinTLSConfig(),
+		TLSClientConfig:       clientTLS,
 		MaxConnsPerHost:       6,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: time.Second,
@@ -96,7 +107,7 @@ func discoverMCPOnce(ctx context.Context, cfg swarm.Config, onProgress func(stri
 		onProgress(fmt.Sprintf("discovering MCP workload at %s...", discovery.SafeURL(firstTarget)))
 	}
 
-	probeHTTP := newProbeHTTPClient(cfg.ConnMode)
+	probeHTTP := newProbeHTTPClient(cfg.ConnMode, cfg.TLSConfig)
 	defer probeHTTP.CloseIdleConnections()
 
 	probeClient, err := protocol.NewMCPClient(protocol.MCPClientConfig{
@@ -126,7 +137,40 @@ func discoverMCPOnce(ctx context.Context, cfg swarm.Config, onProgress func(stri
 	})
 }
 
-func buildCapacityOptions(cfg swarm.Config) capacity.Options {
+// discoverGRPCOnce probes a gRPC server once via Server Reflection, always
+// closing the probe client before returning. If reflection succeeds but zero
+// runnable unary methods pass the read-only filter, both the partial workload
+// and an actionable error are returned so callers can display skipped methods.
+func discoverGRPCOnce(ctx context.Context, cfg swarm.Config, onProgress func(string)) (*protocol.GRPCWorkload, error) {
+	firstTarget := firstTargetURL(cfg)
+	if onProgress != nil {
+		onProgress(fmt.Sprintf("discovering gRPC workload at %s...", discovery.SafeURL(firstTarget)))
+	}
+
+	probeClient, err := protocol.NewGRPCClient(protocol.GRPCClientConfig{
+		Target:    firstTarget,
+		Plaintext: cfg.GRPCPlaintext,
+		Auth:      cfg.AuthConfig(),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("grpc probe client: %w", err)
+	}
+	defer func() {
+		_ = probeClient.Close() // probe connection cleanup
+	}()
+
+	workload, err := protocol.DiscoverGRPCWorkload(ctx, probeClient, cfg.GRPCAllowWrites)
+	if err != nil {
+		return nil, err
+	}
+	if len(workload.Kept) == 0 {
+		return workload, fmt.Errorf("grpc discovery at %s found no runnable unary methods (%d services, %d skipped; pass -grpc-method or -grpc-allow-writes)",
+			discovery.SafeURL(firstTarget), len(workload.Services), len(workload.Skipped))
+	}
+	return workload, nil
+}
+
+func buildCapacityOptions(cfg swarm.Config, explicit explicitFlags) capacity.Options {
 	targetP95 := cfg.P95Budget
 	if targetP95 <= 0 {
 		targetP95 = capacity.DefaultTargetP95
@@ -135,9 +179,14 @@ func buildCapacityOptions(cfg swarm.Config) capacity.Options {
 	if cfg.FailureGate {
 		maxFail = cfg.MaxFailureRate
 	}
+	terrains := capacity.DefaultTerrains
+	if explicit.terrain && cfg.Terrain > 1 {
+		terrains = int(cfg.Terrain)
+	}
 	return capacity.Options{
 		Start:           cfg.CapacityStart,
 		Max:             cfg.CapacityMax,
+		Terrains:        terrains,
 		Precision:       cfg.CapacityPrecision,
 		LevelDuration:   cfg.CapacityLevel,
 		Cooldown:        cfg.CapacityCooldown,
@@ -197,6 +246,7 @@ func runCapacity(
 		pool, err = discovery.BuildURLPool(ctx, firstTarget, discovery.BuildOptions{
 			Crawl:      cfg.Crawl,
 			CrawlDepth: cfg.CrawlDepth,
+			TLSConfig:  cfg.TLSConfig,
 			OnProgress: ui.PrintProgress,
 		})
 		if err != nil {
@@ -219,7 +269,20 @@ func runCapacity(
 		ui.PrintMCPDiscovery(workload)
 	}
 
-	opts := buildCapacityOptions(cfg)
+	if cfg.Protocol == protocol.GRPC && cfg.Plan == nil && strings.TrimSpace(cfg.GRPCMethod) == "" && cfg.GRPCWorkload == nil {
+		workload, discErr := discoverGRPCOnce(ctx, cfg, ui.PrintProgress)
+		if discErr != nil {
+			if workload != nil {
+				ui.PrintGRPCDiscovery(workload)
+			}
+			fmt.Fprintln(os.Stderr, "grpc discovery error:", discErr)
+			return exitError
+		}
+		cfg.GRPCWorkload = workload
+		ui.PrintGRPCDiscovery(workload)
+	}
+
+	opts := buildCapacityOptions(cfg, explicit)
 	if err := opts.Validate(); err != nil {
 		fmt.Fprintln(os.Stderr, "capacity config error:", err)
 		return exitError
@@ -230,7 +293,7 @@ func runCapacity(
 	// Intentional overload probe levels would always fail aggregate gates, so
 	// clear them on the overall Reporter while retaining the capacity benchmark gate.
 	repCfg := cfg
-	repCfg.Terrain = 1
+	repCfg.Terrain = int64(max(opts.Terrains, 1))
 	repCfg.Pack = 0
 	repCfg.FailureGate = false
 	repCfg.P95Budget = 0
@@ -241,6 +304,9 @@ func runCapacity(
 	rep.SetDeliveryErrorHook(ui.PrintDeliveryError)
 	if cfg.MCPWorkload != nil {
 		rep.SetMCPWorkload(cfg.MCPWorkload)
+	}
+	if cfg.GRPCWorkload != nil {
+		rep.SetGRPCWorkload(cfg.GRPCWorkload)
 	}
 
 	if cfg.TraceFile != "" {
@@ -297,11 +363,14 @@ func runCapacity(
 
 	ui.PrintCapacityHeader(cfg, opts)
 
-	runLevel := func(lctx context.Context, n int, _ string) (capacity.LevelResult, error) {
+	runLevel := func(lctx context.Context, totalConcurrency int, _ string) (capacity.LevelResult, error) {
+		terrains := max(opts.Terrains, 1)
+		perTerrain := max(totalConcurrency/terrains, 1)
+
 		levelCfg := cfg
-		levelCfg.Terrain = 1
-		levelCfg.Pack = int64(n)
-		levelCfg.Limit = n
+		levelCfg.Terrain = int64(terrains)
+		levelCfg.Pack = int64(perTerrain)
+		levelCfg.Limit = totalConcurrency
 		levelCfg.Until = opts.LevelDuration
 		levelCfg.Ramp = 0
 		levelCfg.CapacityMode = false
@@ -369,7 +438,9 @@ func runCapacity(
 		}
 
 		return capacity.LevelResult{
-			Concurrency:  n,
+			Concurrency:  totalConcurrency,
+			PerTerrain:   perTerrain,
+			Terrains:     terrains,
 			Visits:       completedVisits,
 			Errors:       levelData.FailedVisits,
 			FailureRate:  levelData.FailureRate,
@@ -389,6 +460,8 @@ func runCapacity(
 			Kind:        events.CapacityLevel,
 			Duration:    lvl.Duration,
 			Concurrency: lvl.Concurrency,
+			PerTerrain:  lvl.PerTerrain,
+			Terrains:    lvl.Terrains,
 			RPS:         lvl.RPS,
 			P95:         lvl.P95,
 			FailureRate: lvl.FailureRate,
@@ -402,6 +475,8 @@ func runCapacity(
 	bus.Emit(events.Event{
 		Kind:        events.CapacityDone,
 		Concurrency: summary.RecommendedMax,
+		PerTerrain:  summary.RecommendedPerTerrain,
+		Terrains:    summary.Options.Terrains,
 		P95:         summary.Best.P95,
 		RPS:         summary.Best.RPS,
 		FailureRate: summary.Best.FailureRate,

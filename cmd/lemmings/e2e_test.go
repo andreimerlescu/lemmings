@@ -3,12 +3,20 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
@@ -30,6 +38,19 @@ import (
 	"github.com/andreimerlescu/lemmings/v2/internal/report"
 	"github.com/andreimerlescu/lemmings/v2/internal/version"
 	"golang.org/x/net/websocket"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
+	"google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/reflection"
+	"google.golang.org/grpc/reflection/grpc_reflection_v1"
+	"google.golang.org/grpc/reflection/grpc_reflection_v1alpha"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
 )
 
 var buildBinary = sync.OnceValues(func() (string, error) {
@@ -1936,5 +1957,618 @@ plan:
 		if strings.Contains(content, hdrVal) {
 			t.Errorf("S5 violation: header-file value leaked into %s output", label)
 		}
+	}
+}
+
+type e2eDescriptorResolver struct {
+	primary *protoregistry.Files
+}
+
+func (r e2eDescriptorResolver) FindFileByPath(path string) (protoreflect.FileDescriptor, error) {
+	if fd, err := r.primary.FindFileByPath(path); err == nil {
+		return fd, nil
+	}
+	return protoregistry.GlobalFiles.FindFileByPath(path)
+}
+
+func (r e2eDescriptorResolver) FindDescriptorByName(name protoreflect.FullName) (protoreflect.Descriptor, error) {
+	if d, err := r.primary.FindDescriptorByName(name); err == nil {
+		return d, nil
+	}
+	return protoregistry.GlobalFiles.FindDescriptorByName(name)
+}
+
+type e2eGRPCServiceIface interface{}
+type e2eGRPCServiceImpl struct{}
+
+func startE2EGRPCReflectionServer(t *testing.T) string {
+	t.Helper()
+
+	fdp := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("e2e/catalog.proto"),
+		Package: proto.String("e2e"),
+		Syntax:  proto.String("proto3"),
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name: proto.String("ItemReq"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{
+						Name:     proto.String("id"),
+						Number:   proto.Int32(1),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						JsonName: proto.String("id"),
+					},
+				},
+			},
+			{
+				Name: proto.String("ItemResp"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{
+						Name:     proto.String("id"),
+						Number:   proto.Int32(1),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						JsonName: proto.String("id"),
+					},
+					{
+						Name:     proto.String("status"),
+						Number:   proto.Int32(2),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						JsonName: proto.String("status"),
+					},
+				},
+			},
+		},
+		Service: []*descriptorpb.ServiceDescriptorProto{
+			{
+				Name: proto.String("Catalog"),
+				Method: []*descriptorpb.MethodDescriptorProto{
+					{
+						Name:       proto.String("GetItem"),
+						InputType:  proto.String(".e2e.ItemReq"),
+						OutputType: proto.String(".e2e.ItemResp"),
+					},
+					{
+						Name:       proto.String("DeleteItem"),
+						InputType:  proto.String(".e2e.ItemReq"),
+						OutputType: proto.String(".e2e.ItemResp"),
+					},
+				},
+			},
+		},
+	}
+
+	reg, err := protodesc.NewFiles(&descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{fdp}})
+	if err != nil {
+		t.Fatalf("protodesc.NewFiles: %v", err)
+	}
+	reqD, err := reg.FindDescriptorByName("e2e.ItemReq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respD, err := reg.FindDescriptorByName("e2e.ItemResp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqMD := reqD.(protoreflect.MessageDescriptor)
+	respMD := respD.(protoreflect.MessageDescriptor)
+
+	handler := func(statusVal string) func(any, context.Context, func(any) error, grpc.UnaryServerInterceptor) (any, error) {
+		return func(_ any, ctx context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+			req := dynamicpb.NewMessage(reqMD)
+			if err := dec(req); err != nil {
+				return nil, err
+			}
+			_ = grpc.SetHeader(ctx, metadata.Pairs("x-served-by", "grpc-e2e-node-1"))
+			resp := dynamicpb.NewMessage(respMD)
+			resp.Set(respMD.Fields().ByName("id"), req.Get(reqMD.Fields().ByName("id")))
+			resp.Set(respMD.Fields().ByName("status"), protoreflect.ValueOfString(statusVal))
+			return resp, nil
+		}
+	}
+
+	srv := grpc.NewServer()
+	hs := health.NewServer()
+	hs.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
+	hs.SetServingStatus("e2e.Catalog", grpc_health_v1.HealthCheckResponse_SERVING)
+	grpc_health_v1.RegisterHealthServer(srv, hs)
+
+	srv.RegisterService(&grpc.ServiceDesc{
+		ServiceName: "e2e.Catalog",
+		HandlerType: (*e2eGRPCServiceIface)(nil),
+		Methods: []grpc.MethodDesc{
+			{MethodName: "GetItem", Handler: handler("ok")},
+			{MethodName: "DeleteItem", Handler: handler("deleted")},
+		},
+		Metadata: "e2e/catalog.proto",
+	}, &e2eGRPCServiceImpl{})
+
+	reflOpts := reflection.ServerOptions{
+		Services:           srv,
+		DescriptorResolver: e2eDescriptorResolver{primary: reg},
+	}
+	grpc_reflection_v1.RegisterServerReflectionServer(srv, reflection.NewServerV1(reflOpts))
+	grpc_reflection_v1alpha.RegisterServerReflectionServer(srv, reflection.NewServer(reflOpts))
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_ = srv.Serve(ln)
+	})
+	t.Cleanup(func() {
+		srv.Stop()
+		wg.Wait()
+	})
+	return ln.Addr().String()
+}
+
+func TestE2E_GRPCReflection(t *testing.T) {
+	bin := e2eBinary(t)
+	addr := startE2EGRPCReflectionServer(t)
+
+	// Plaintext grpc:// must fail closed without -grpc-plaintext.
+	failCode, failOut := exitCode(t, exec.Command(bin,
+		"-hit", "grpc://"+addr,
+		"-dry-run", "-tty=false", "-capture=false",
+	))
+	if failCode != exitError {
+		t.Fatalf("grpc:// without -grpc-plaintext exited %d, want %d:\n%s", failCode, exitError, failOut)
+	}
+
+	// Dry-run Server Reflection auto-discovery discovers services, keeps read-only, skips DeleteItem.
+	dryCode, dryOut := exitCode(t, exec.Command(bin,
+		"-hit", "grpc://"+addr,
+		"-grpc-plaintext",
+		"-dry-run", "-tty=false", "-capture=false",
+	))
+	if dryCode != exitOK {
+		t.Fatalf("grpc dry-run exit %d, want 0:\n%s", dryCode, dryOut)
+	}
+	for _, want := range []string{
+		"grpc (plaintext)",
+		"grpc services:",
+		"e2e.Catalog",
+		"e2e.Catalog/GetItem",
+		"grpc skipped:",
+		"e2e.Catalog/DeleteItem",
+	} {
+		if !strings.Contains(dryOut, want) {
+			t.Errorf("grpc dry-run missing %q:\n%s", want, dryOut)
+		}
+	}
+
+	// Live unary call via auto-discovery produces JSON report with protocol == "grpc" and reflected services.
+	dirAuto := t.TempDir()
+	autoCode, autoOut := exitCode(t, exec.Command(bin,
+		"-hit", "grpc://"+addr,
+		"-grpc-plaintext",
+		"-lb-header", "x-served-by",
+		"-vus", "2", "-duration", "700ms",
+		"-think-min", "5ms", "-think-max", "10ms",
+		"-tty=false", "-capture=false",
+		"-save-to", dirAuto,
+		"-dashboard-port", fmt.Sprint(freePort(t)),
+	))
+	if autoCode != exitOK {
+		t.Fatalf("grpc auto-discovery run exit %d, want 0:\n%s", autoCode, autoOut)
+	}
+	dAuto, _ := readReport(t, dirAuto)
+	if dAuto.TotalVisits == 0 || dAuto.FailedVisits != 0 {
+		t.Fatalf("grpc auto visits=%d failed=%d:\n%s", dAuto.TotalVisits, dAuto.FailedVisits, autoOut)
+	}
+	if dAuto.Protocol == nil || dAuto.Protocol.Name != protocol.GRPC || len(dAuto.Protocol.GRPCServices) == 0 {
+		t.Fatalf("unexpected grpc Protocol report: %+v\n%s", dAuto.Protocol, autoOut)
+	}
+	if dAuto.LoadBalancer == nil || dAuto.LoadBalancer.BackendsCount < 1 {
+		t.Fatalf("expected x-served-by LB attribution, got %+v", dAuto.LoadBalancer)
+	}
+
+	// Live quick single-method unary call via -grpc-method & -grpc-body.
+	dirMethod := t.TempDir()
+	methCode, methOut := exitCode(t, exec.Command(bin,
+		"-hit", "grpc://"+addr,
+		"-protocol", "grpc",
+		"-grpc-plaintext",
+		"-grpc-method", "e2e.Catalog/GetItem",
+		"-grpc-body", `{"id":"e2e-42"}`,
+		"-vus", "2", "-duration", "600ms",
+		"-think-min", "5ms", "-think-max", "10ms",
+		"-tty=false", "-capture=false",
+		"-save-to", dirMethod,
+		"-dashboard-port", fmt.Sprint(freePort(t)),
+	))
+	if methCode != exitOK {
+		t.Fatalf("grpc -grpc-method run exit %d, want 0:\n%s", methCode, methOut)
+	}
+	dMeth, _ := readReport(t, dirMethod)
+	if dMeth.TotalVisits == 0 || dMeth.FailedVisits != 0 {
+		t.Fatalf("grpc method visits=%d failed=%d:\n%s", dMeth.TotalVisits, dMeth.FailedVisits, methOut)
+	}
+	if dMeth.Protocol == nil || dMeth.Protocol.Name != protocol.GRPC {
+		t.Fatalf("unexpected grpc method Protocol report: %+v", dMeth.Protocol)
+	}
+}
+
+type e2ePKI struct {
+	caPool        *x509.CertPool
+	caPath        string
+	serverCert    tls.Certificate
+	clientCrtPath string
+	clientKeyPath string
+	openKeyPath   string
+	canary        string
+}
+
+func generateE2EPKI(t *testing.T) e2ePKI {
+	t.Helper()
+	dir := t.TempDir()
+	now := time.Now().UTC()
+	notBefore := now.Add(-time.Hour)
+	notAfter := now.Add(15 * 24 * time.Hour) // < 30 days so ExpiryWarning triggers
+
+	caPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Lemmings E2E CA"},
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caPriv.PublicKey, caPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	caPath := writeModeFile(t, dir, "ca.pem", string(caPEM), 0o600)
+	caPool := x509.NewCertPool()
+	if !caPool.AppendCertsFromPEM(caPEM) {
+		t.Fatal("failed to append CA PEM")
+	}
+
+	srvPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "e2e-tls13.local"},
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"localhost", "e2e-tls13.local"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+	}
+	srvDER, err := x509.CreateCertificate(rand.Reader, srvTmpl, caCert, &srvPriv.PublicKey, caPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCrtPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srvDER})
+	srvKeyDER, err := x509.MarshalECPrivateKey(srvPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: srvKeyDER})
+	srvCert, err := tls.X509KeyPair(srvCrtPEM, srvKeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cliPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(3),
+		Subject:      pkix.Name{CommonName: "e2e-client"},
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	cliDER, err := x509.CreateCertificate(rand.Reader, cliTmpl, caCert, &cliPriv.PublicKey, caPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliCrtPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cliDER})
+	cliKeyDER, err := x509.MarshalECPrivateKey(cliPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: cliKeyDER})
+	cliCrtPath := writeModeFile(t, dir, "client.crt", string(cliCrtPEM), 0o600)
+	cliKeyPath := writeModeFile(t, dir, "client.key", string(cliKeyPEM), 0o600)
+	openKeyPath := writeModeFile(t, dir, "client-open.key", string(cliKeyPEM), 0o644)
+	canary := string(bytes.TrimSpace(bytes.Split(cliKeyPEM, []byte("\n"))[1]))
+
+	return e2ePKI{
+		caPool:        caPool,
+		caPath:        caPath,
+		serverCert:    srvCert,
+		clientCrtPath: cliCrtPath,
+		clientKeyPath: cliKeyPath,
+		openKeyPath:   openKeyPath,
+		canary:        canary,
+	}
+}
+
+func TestE2E_TLS13AndMTLS(t *testing.T) {
+	bin := e2eBinary(t)
+	pki := generateE2EPKI(t)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/{$}", func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+			http.Error(w, "client cert required", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprint(w, `<!doctype html><html><head><title>mTLS OK</title></head><body><a href="/">Home</a></body></html>`)
+	})
+	mux.HandleFunc("/sitemap.xml", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `<urlset><url><loc>https://%s/</loc></url></urlset>`, r.Host)
+	})
+
+	srv := httptest.NewUnstartedServer(mux)
+	srv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    pki.caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		MinVersion:   tls.VersionTLS13,
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	// Succeeds with strict TLS 1.3 + mTLS (0600 private key) + custom CA.
+	dir := t.TempDir()
+	code, out := exitCode(t, exec.Command(bin,
+		"-hit", srv.URL+"/",
+		"-tls-min-version", "1.3",
+		"-tls-ca-file", pki.caPath,
+		"-tls-cert", pki.clientCrtPath,
+		"-tls-key", pki.clientKeyPath,
+		"-vus", "2", "-duration", "700ms",
+		"-think-min", "10ms", "-think-max", "20ms",
+		"-tty=false", "-capture=false",
+		"-save-to", dir,
+		"-dashboard-port", fmt.Sprint(freePort(t)),
+	))
+	if code != exitOK {
+		t.Fatalf("TLS 1.3 + mTLS run exit %d, want 0:\n%s", code, out)
+	}
+
+	d, jsonPath := readReport(t, dir)
+	if d.TotalVisits == 0 || d.FailedVisits != 0 {
+		t.Fatalf("TLS 1.3 + mTLS visits=%d failed=%d:\n%s", d.TotalVisits, d.FailedVisits, out)
+	}
+	if d.TLS == nil || !d.TLS.MutualTLS || d.TLS.Handshakes == 0 || d.TLS.MinVersionConfigured != "TLS 1.3" || !d.TLS.ExpiryWarning {
+		t.Fatalf("unexpected TLS telemetry in JSON report: %+v\n%s", d.TLS, out)
+	}
+	if !strings.Contains(out, "TLS >= 1.3") || !strings.Contains(out, "mTLS") || !strings.Contains(out, "<30d") {
+		t.Errorf("CLI output missing TLS compliance / <30d warning:\n%s", out)
+	}
+
+	// Verify private key bytes never leak into CLI or report files (S5).
+	base := strings.TrimSuffix(jsonPath, ".json")
+	for label, content := range map[string]string{
+		"cli":  out,
+		"json": mustReadString(t, jsonPath),
+		"html": mustReadString(t, base+".html"),
+		"md":   mustReadString(t, base+".md"),
+	} {
+		if strings.Contains(content, pki.canary) {
+			t.Errorf("S5 violation: client private key material leaked into %s output", label)
+		}
+	}
+
+	// Must fail closed with exit 1 when client private key has 0644 permissions (Unix).
+	if runtime.GOOS != "windows" {
+		badCode, badOut := exitCode(t, exec.Command(bin,
+			"-hit", srv.URL+"/",
+			"-tls-min-version", "1.3",
+			"-tls-ca-file", pki.caPath,
+			"-tls-cert", pki.clientCrtPath,
+			"-tls-key", pki.openKeyPath,
+			"-dry-run", "-tty=false", "-capture=false",
+		))
+		if badCode != exitError {
+			t.Fatalf("0644 -tls-key exited %d, want %d:\n%s", badCode, exitError, badOut)
+		}
+	}
+
+	// Verify -tls-insecure does not exist (S9).
+	insecCode, insecOut := exitCode(t, exec.Command(bin, "-hit", srv.URL+"/", "-tls-insecure", "-dry-run"))
+	if insecCode != exitError {
+		t.Fatalf("-tls-insecure exited %d, want %d:\n%s", insecCode, exitError, insecOut)
+	}
+}
+
+func TestE2E_RateModeAndVUs(t *testing.T) {
+	bin := e2eBinary(t)
+	site := e2eSite(t)
+
+	// 1. Open-model arrival rate mode: -rate 40/s -duration 2s
+	rateDir := t.TempDir()
+	rateCode, rateOut := exitCode(t, exec.Command(bin,
+		"-hit", site.URL+"/",
+		"-rate", "40/s",
+		"-duration", "2s",
+		"-rate-max-workers", "16",
+		"-tty=false", "-capture=false",
+		"-save-to", rateDir,
+		"-dashboard-port", fmt.Sprint(freePort(t)),
+	))
+	if rateCode != exitOK {
+		t.Fatalf("rate mode exit %d, want 0:\n%s", rateCode, rateOut)
+	}
+	dRate, _ := readReport(t, rateDir)
+	if dRate.TotalVisits == 0 || dRate.FailedVisits != 0 {
+		t.Fatalf("rate mode visits=%d failed=%d:\n%s", dRate.TotalVisits, dRate.FailedVisits, rateOut)
+	}
+	if dRate.Rate == nil || dRate.Rate.TargetRPS != 40 || dRate.Rate.Scheduled == 0 || dRate.Rate.Completed == 0 || dRate.Rate.CorrectedP95 <= 0 {
+		t.Fatalf("unexpected RateReport in JSON: %+v\n%s", dRate.Rate, rateOut)
+	}
+	if !strings.Contains(rateOut, "arrival rate:") || !strings.Contains(rateOut, "corrected lat:") {
+		t.Errorf("CLI summary missing arrival-rate / corrected-latency sections:\n%s", rateOut)
+	}
+
+	// 2. Ergonomic -vus 2 -duration 1s
+	vusDir := t.TempDir()
+	vusCode, vusOut := exitCode(t, exec.Command(bin,
+		"-hit", site.URL+"/",
+		"-vus", "2",
+		"-duration", "1s",
+		"-think-min", "10ms", "-think-max", "20ms",
+		"-tty=false", "-capture=false",
+		"-save-to", vusDir,
+		"-dashboard-port", fmt.Sprint(freePort(t)),
+	))
+	if vusCode != exitOK {
+		t.Fatalf("-vus run exit %d, want 0:\n%s", vusCode, vusOut)
+	}
+	dVUs, _ := readReport(t, vusDir)
+	if dVUs.TotalVisits == 0 || dVUs.FailedVisits != 0 {
+		t.Fatalf("-vus visits=%d failed=%d:\n%s", dVUs.TotalVisits, dVUs.FailedVisits, vusOut)
+	}
+	if dVUs.Config.Terrain != 1 || dVUs.Config.Pack != 2 || dVUs.Config.Limit != 2 || dVUs.Config.Ramp != 0 || dVUs.Config.Until != time.Second {
+		t.Fatalf("unexpected -vus/-duration Config: terrain=%d pack=%d limit=%d ramp=%s until=%s",
+			dVUs.Config.Terrain, dVUs.Config.Pack, dVUs.Config.Limit, dVUs.Config.Ramp, dVUs.Config.Until)
+	}
+
+	// 3. Conflict rejection via compiled binary.
+	badCode, _ := exitCode(t, exec.Command(bin, "-hit", site.URL+"/", "-vus", "2", "-terrain", "2", "-dry-run"))
+	if badCode != exitError {
+		t.Fatalf("-vus + -terrain exited %d, want %d", badCode, exitError)
+	}
+}
+
+func TestE2E_ImportSubcommand(t *testing.T) {
+	bin := e2eBinary(t)
+	site := e2eSite(t)
+	synthBearer := syntheticE2EValue(t, "e2e-imp-bearer")
+	dir := t.TempDir()
+
+	// 1. cURL via stdin -> clean stdout YAML, stripped auth.
+	curlCmd := exec.Command(bin, "import", "curl")
+	curlCmd.Stdin = strings.NewReader(fmt.Sprintf("curl -k -H 'Authorization: Bearer %s' %s/a\n", synthBearer, site.URL))
+	var curlStdout, curlStderr bytes.Buffer
+	curlCmd.Stdout = &curlStdout
+	curlCmd.Stderr = &curlStderr
+	if err := curlCmd.Run(); err != nil {
+		t.Fatalf("lemmings import curl failed: %v\nstderr=%s", err, curlStderr.String())
+	}
+	if curlStderr.Len() != 0 {
+		t.Errorf("expected empty stderr on stdout import, got: %q", curlStderr.String())
+	}
+	curlYAML := curlStdout.String()
+	if !strings.Contains(curlYAML, "path: /a") || strings.Contains(curlYAML, synthBearer) {
+		t.Fatalf("invalid or leaky cURL imported YAML:\n%s", curlYAML)
+	}
+
+	// 2. HAR file -> -o file, then verify imported YAML loads cleanly in `lemmings -dry-run`!
+	harPath := writeModeFile(t, dir, "trace.har", fmt.Sprintf(`{"log":{"version":"1.2","entries":[{"request":{"method":"GET","url":"%s/b","headers":[{"name":"Authorization","value":"Bearer %s"}]},"response":{"status":200}}]}}`, site.URL, synthBearer), 0o600)
+	harOutPath := filepath.Join(dir, "har-plan.yaml")
+	harCode, harOut := exitCode(t, exec.Command(bin, "import", "har", "-o", harOutPath, harPath))
+	if harCode != exitOK {
+		t.Fatalf("lemmings import har exit %d:\n%s", harCode, harOut)
+	}
+	harYAML := mustReadString(t, harOutPath)
+	if !strings.Contains(harYAML, "path: /b") || strings.Contains(harYAML, synthBearer) {
+		t.Fatalf("invalid or leaky HAR imported YAML:\n%s", harYAML)
+	}
+
+	// Round-trip: imported plan loads cleanly in `lemmings -plan ... -dry-run`.
+	dryCode, dryOut := exitCode(t, exec.Command(bin, "-hit", site.URL+"/", "-plan", harOutPath, "-dry-run", "-tty=false", "-capture=false"))
+	if dryCode != exitOK {
+		t.Fatalf("imported HAR plan failed -dry-run (exit %d):\n%s", dryCode, dryOut)
+	}
+
+	// 3. OpenAPI via -from/-in/-out flag syntax.
+	oaSpec := fmt.Sprintf(`openapi: "3.0.3"
+info:
+  title: E2E Site
+  version: "1.0"
+servers:
+  - url: %s
+paths:
+  /a:
+    get:
+      operationId: getA
+      responses:
+        "200":
+          description: ok
+`, site.URL)
+	oaInPath := writeModeFile(t, dir, "spec.yaml", oaSpec, 0o600)
+	oaOutPath := filepath.Join(dir, "openapi-plan.yaml")
+	oaCode, oaOut := exitCode(t, exec.Command(bin, "import", "-from", "openapi", "-in", oaInPath, "-out", oaOutPath))
+	if oaCode != exitOK {
+		t.Fatalf("lemmings import openapi exit %d:\n%s", oaCode, oaOut)
+	}
+	oaYAML := mustReadString(t, oaOutPath)
+	if !strings.Contains(oaYAML, "path: /a") {
+		t.Fatalf("unexpected OpenAPI imported YAML:\n%s", oaYAML)
+	}
+}
+
+func TestE2E_MultiTerrainCapacity(t *testing.T) {
+	bin := e2eBinary(t)
+	site := e2eSite(t)
+	dir := t.TempDir()
+
+	code, out := exitCode(t, exec.Command(bin,
+		"capacity",
+		"-hit", site.URL+"/",
+		"-terrain", "2",
+		"-capacity-start", "1",
+		"-capacity-max", "2",
+		"-capacity-level", "1s",
+		"-capacity-cooldown", "0s",
+		"-think-min", "5ms", "-think-max", "10ms",
+		"-p95-budget", "1s",
+		"-max-failure-rate", "0.05",
+		"-capture=false",
+		"-tty=false",
+		"-save-to", dir,
+		"-dashboard-port", fmt.Sprint(freePort(t)),
+	))
+	if code != exitOK {
+		t.Fatalf("multi-terrain capacity exit %d, want 0:\n%s", code, out)
+	}
+
+	d, _ := readReport(t, dir)
+	if d.Capacity == nil {
+		t.Fatalf("expected non-nil Capacity summary:\n%s", out)
+	}
+	if d.Capacity.Options.Terrains != 2 {
+		t.Fatalf("capacity.options.terrains = %d, want 2", d.Capacity.Options.Terrains)
+	}
+	if d.Capacity.RecommendedMax < 2 || d.Capacity.RecommendedPerTerrain < 1 {
+		t.Fatalf("unexpected multi-terrain recommendation: max=%d perTerrain=%d\n%s",
+			d.Capacity.RecommendedMax, d.Capacity.RecommendedPerTerrain, out)
+	}
+	if !strings.Contains(d.Capacity.Verdict, "× 2 terrains") {
+		t.Errorf("capacity verdict missing '× 2 terrains': %q", d.Capacity.Verdict)
+	}
+	for _, lvl := range d.Capacity.Levels {
+		if lvl.Terrains != 2 || lvl.Concurrency != lvl.PerTerrain*2 {
+			t.Errorf("unexpected level terrain math: %+v", lvl)
+		}
+	}
+	if !strings.Contains(out, "× 2 =") {
+		t.Errorf("CLI capacity table missing '× 2 =' multi-terrain formatting:\n%s", out)
 	}
 }
