@@ -18,6 +18,8 @@
     <span class="ver">v{{VERSION}}</span>
     <span id="proto-pill" class="proto-pill proto-http" title="Active protocol">HTTP</span>
     <span id="cap-pill" class="proto-pill proto-capacity" title="Capacity search mode" hidden>CAPACITY</span>
+    <span id="rate-pill" class="proto-pill proto-rate" title="Open-model arrival rate mode" hidden>RATE</span>
+    <span id="mtls-pill" class="proto-pill proto-mtls" title="Mutual TLS active" hidden>mTLS</span>
   </div>
   <div class="target"><span class="label">target</span><a id="target" href="{{HIT}}" rel="noreferrer noopener" target="_blank">{{HIT}}</a></div>
   <div class="clock">
@@ -109,6 +111,89 @@
         </thead>
         <tbody id="cap-levels">
           <tr><td colspan="6" class="muted">waiting for first capacity level…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="card rate-section" id="rate-section" aria-label="Arrival rate and coordinated omission" hidden>
+  <div class="section-head">
+    <h2>arrival rate &amp; coordinated omission <small id="rate-meta"></small></h2>
+    <div class="inline-metrics">
+      <span class="metric-chip" id="rate-target-chip">Target —</span>
+      <span class="metric-chip" id="rate-achieved-chip">Achieved —</span>
+      <span class="metric-chip" id="rate-dropped-chip">Dropped 0</span>
+      <span class="metric-chip" id="rate-workers-chip">Workers —</span>
+    </div>
+  </div>
+  <div class="rate-grid">
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>dispatch metric</th>
+            <th class="num">value</th>
+          </tr>
+        </thead>
+        <tbody id="rate-dispatch-body">
+          <tr><td colspan="2" class="muted">waiting for open-model arrivals…</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>percentile</th>
+            <th class="num">raw service</th>
+            <th class="num">co-corrected</th>
+          </tr>
+        </thead>
+        <tbody id="rate-latency-body">
+          <tr><td colspan="3" class="muted">collecting latency distribution…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="card tls-section" id="tls-section" aria-label="TLS compliance and certificate telemetry" hidden>
+  <div class="section-head">
+    <h2>tls compliance <small id="tls-meta"></small></h2>
+    <div class="inline-metrics">
+      <span class="metric-chip" id="tls-min-chip">Min TLS —</span>
+      <span class="metric-chip good" id="tls-mtls-chip" hidden>mTLS</span>
+      <span class="metric-chip" id="tls-err-chip">Errors 0</span>
+      <span class="metric-chip" id="tls-expiry-chip" hidden>Cert —</span>
+    </div>
+  </div>
+  <div class="tls-grid">
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>certificate &amp; policy</th>
+            <th>value</th>
+          </tr>
+        </thead>
+        <tbody id="tls-cert-body">
+          <tr><td colspan="2" class="muted">waiting for TLS handshake…</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>type</th>
+            <th>negotiated</th>
+            <th class="num">count</th>
+            <th class="num">share</th>
+          </tr>
+        </thead>
+        <tbody id="tls-neg-body">
+          <tr><td colspan="4" class="muted">waiting for TLS handshake…</td></tr>
         </tbody>
       </table>
     </div>

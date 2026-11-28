@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/andreimerlescu/lemmings/v2/internal/discovery"
 	"github.com/andreimerlescu/lemmings/v2/internal/events"
 	"github.com/andreimerlescu/lemmings/v2/internal/forensics"
 	"github.com/andreimerlescu/lemmings/v2/internal/plan"
@@ -1406,6 +1407,199 @@ func TestDashboard_ZeroSecretExposureInConfigAndState(t *testing.T) {
 			t.Fatalf("GET %s status = %d, want 200", ep, w.Code)
 		}
 		checkBody("GET "+ep, w.Body.String())
+	}
+}
+
+func TestDashboard_V21TLSRateMultiTerrainAndZeroSecrets(t *testing.T) {
+	bus := events.NewBus()
+	t.Cleanup(bus.Close)
+
+	fakeCertPath := "/tmp/not-real-dash-cert.pem"
+	fakeKeyPath := "/tmp/not-real-dash-key.pem"
+	fakeCAPath := "/tmp/not-real-dash-ca.pem"
+	fakeGRPCBody := `{"field":"placeholder-grpc-not-real"}`
+	pemHdr := strings.Repeat("-", 5) + "BEGIN " + "PRIVATE KEY" + strings.Repeat("-", 5)
+	pemFtr := strings.Repeat("-", 5) + "END " + "PRIVATE KEY" + strings.Repeat("-", 5)
+
+	cfg := swarm.Config{
+		Hit:            "grpcs://api.example.test:443",
+		Terrain:        4,
+		Pack:           2,
+		Limit:          8,
+		Until:          10 * time.Second,
+		Ramp:           time.Second,
+		Version:        "2.1.0",
+		Protocol:       "grpc",
+		TLSCertFile:    fakeCertPath,
+		TLSKeyFile:     fakeKeyPath,
+		TLSCAFile:      fakeCAPath,
+		TLSMinVersion:  discovery.TLSVersion13,
+		GRPCBody:       fakeGRPCBody,
+		Rate:           150,
+		RateEnd:        300,
+		RateMaxWorkers: 64,
+		CapacityMode:   true,
+		CapacityMax:    16,
+	}
+	rawToken, err := GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := report.New(cfg)
+	rep.Attach(bus)
+	metrics := &swarm.Metrics{}
+	metrics.RateScheduled.Store(400)
+	metrics.RateCompleted.Store(360)
+	metrics.RateDropped.Store(40)
+	metrics.RateActiveWorkers.Store(12)
+	metrics.RatePeakWorkers.Store(48)
+
+	d, err := New(cfg, bus, metrics, rawToken, rep, forensics.NewStore(10, 5))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	expSoon := time.Now().UTC().Add(10 * 24 * time.Hour).Truncate(time.Second)
+	v1 := &swarm.Visit{
+		Sequence:         1,
+		URL:              "grpcs://api.example.test:443",
+		Protocol:         "grpc",
+		Operation:        "pkg.Catalog/Get",
+		StatusCode:       200,
+		Duration:         15 * time.Millisecond,
+		QueueDelay:       120 * time.Millisecond,
+		CorrectedLatency: 135 * time.Millisecond,
+		TLS: &discovery.TLSInfo{
+			Version:      "TLS 1.3",
+			CipherSuite:  "TLS_AES_128_GCM_SHA256",
+			ALPN:         "h2",
+			CertSubject:  "api.example.test",
+			CertIssuer:   "CA " + pemHdr + "\nNOTREAL\n" + pemFtr,
+			CertNotAfter: expSoon,
+			CertDaysLeft: 10,
+			MutualTLS:    true,
+		},
+	}
+	bus.Emit(events.Event{
+		Kind:             events.VisitComplete,
+		LemmingID:        "g-1",
+		Protocol:         v1.Protocol,
+		Operation:        v1.Operation,
+		URL:              v1.URL,
+		StatusCode:       200,
+		Duration:         v1.Duration,
+		QueueDelay:       v1.QueueDelay,
+		CorrectedLatency: v1.CorrectedLatency,
+		TLSVersion:       v1.TLS.Version,
+		TLSCipher:        v1.TLS.CipherSuite,
+		Payload:          v1,
+	})
+	// Multi-terrain capacity events.
+	bus.Emit(events.Event{
+		Kind:        events.CapacityLevel,
+		Concurrency: 24,
+		PerTerrain:  6,
+		Terrains:    4,
+		P95:         45 * time.Millisecond,
+		RPS:         320,
+		FailureRate: 0.001,
+		LevelPassed: true,
+		LevelPhase:  "doubling",
+		Duration:    5 * time.Second,
+	})
+	bus.Emit(events.Event{
+		Kind:        events.CapacityDone,
+		Concurrency: 24,
+		PerTerrain:  6,
+		Terrains:    4,
+		P95:         45 * time.Millisecond,
+		RPS:         320,
+		FailureRate: 0.001,
+	})
+
+	// 1. Check DashboardHTML panels, #config safe metadata, and zero secrets/inline-style/innerHTML.
+	htmlDoc := DashboardHTML(cfg)
+	for _, want := range []string{
+		`"protocol":"grpc"`,
+		`"tls_min_version":"TLS 1.3"`,
+		`"mutual_tls":true`,
+		`"rate_rps":150`,
+		`"rate_end_rps":300`,
+		`"rate_max_workers":64`,
+		`id="rate-pill"`,
+		`id="mtls-pill"`,
+		`id="rate-section"`,
+		`id="tls-section"`,
+	} {
+		if !strings.Contains(htmlDoc, want) {
+			t.Errorf("DashboardHTML missing %q", want)
+		}
+	}
+
+	h := d.Handler()
+	cookie := authCookieFor(t, h, rawToken)
+
+	// 2. Verify /metrics exposes rate counters.
+	mReq := httptest.NewRequest(http.MethodGet, "http://localhost:4000/metrics", nil)
+	mReq.Host = "localhost:4000"
+	mReq.AddCookie(cookie)
+	mw := httptest.NewRecorder()
+	h.ServeHTTP(mw, mReq)
+	if mw.Code != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d", mw.Code)
+	}
+	var mSnap metricsSnapshot
+	if err := json.NewDecoder(mw.Body).Decode(&mSnap); err != nil {
+		t.Fatalf("decode /metrics: %v", err)
+	}
+	if mSnap.RateScheduled != 400 || mSnap.RateCompleted != 360 || mSnap.RateDropped != 40 || mSnap.RateActiveWorkers != 12 || mSnap.RatePeakWorkers != 48 {
+		t.Errorf("rate metricsSnapshot = %+v, want 400/360/40/12/48", mSnap)
+	}
+
+	// 3. Verify /api/state exposes tls, rate, and multi-terrain capacity fields cleanly.
+	sReq := httptest.NewRequest(http.MethodGet, "http://localhost:4000/api/state", nil)
+	sReq.Host = "localhost:4000"
+	sReq.AddCookie(cookie)
+	sw := httptest.NewRecorder()
+	h.ServeHTTP(sw, sReq)
+	if sw.Code != http.StatusOK {
+		t.Fatalf("GET /api/state status = %d", sw.Code)
+	}
+	stateRaw := sw.Body.String()
+	var stateResp struct {
+		Stats    dashboardStats     `json:"stats"`
+		Capacity *CapacitySnapshot  `json:"capacity"`
+		TLS      *report.TLSReport  `json:"tls"`
+		Rate     *report.RateReport `json:"rate"`
+	}
+	if err := json.Unmarshal([]byte(stateRaw), &stateResp); err != nil {
+		t.Fatalf("decode /api/state: %v", err)
+	}
+	if stateResp.TLS == nil || !stateResp.TLS.MutualTLS || !stateResp.TLS.ExpiryWarning || stateResp.TLS.Handshakes != 1 || stateResp.TLS.MinVersionConfigured != "TLS 1.3" {
+		t.Fatalf("unexpected /api/state tls: %+v", stateResp.TLS)
+	}
+	if stateResp.Rate == nil || stateResp.Rate.TargetRPS != 150 || stateResp.Rate.Dropped != 40 || stateResp.Rate.PeakWorkers != 48 || stateResp.Rate.MaxQueueDelay != 120*time.Millisecond || stateResp.Rate.CorrectedP95 == 0 {
+		t.Fatalf("unexpected /api/state rate: %+v", stateResp.Rate)
+	}
+	if stateResp.Capacity == nil || stateResp.Capacity.Terrains != 4 || stateResp.Capacity.BestPerTerrain != 6 || stateResp.Capacity.Best != 24 || len(stateResp.Capacity.Levels) != 1 || stateResp.Capacity.Levels[0].PerTerrain != 6 {
+		t.Fatalf("unexpected /api/state multi-terrain capacity: %+v", stateResp.Capacity)
+	}
+
+	// 4. Verify zero secret/key-path/PEM leakage across all surfaces (S5).
+	forbidden := []string{fakeCertPath, fakeKeyPath, fakeCAPath, fakeGRPCBody, rawToken, pemHdr, "NOTREAL"}
+	for _, surface := range []struct {
+		name string
+		body string
+	}{
+		{"DashboardHTML", htmlDoc},
+		{"/api/state", stateRaw},
+		{"/metrics", mw.Body.String()},
+	} {
+		for _, needle := range forbidden {
+			if strings.Contains(surface.body, needle) {
+				t.Errorf("S5 violation: %s leaked sensitive string %q", surface.name, needle)
+			}
+		}
 	}
 }
 

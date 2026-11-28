@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/andreimerlescu/lemmings/v2/internal/capacity"
+	"github.com/andreimerlescu/lemmings/v2/internal/discovery"
 	"github.com/andreimerlescu/lemmings/v2/internal/protocol"
+	"github.com/andreimerlescu/lemmings/v2/internal/secrets"
 	"github.com/andreimerlescu/lemmings/v2/internal/swarm"
 )
 
@@ -949,5 +951,544 @@ func TestReporter_V21ConcurrentStress(t *testing.T) {
 	}
 	if final.Capacity == nil || final.Capacity.Levels[0].Concurrency == 9999 {
 		t.Fatalf("caller mutation leaked into final Capacity: %+v", final.Capacity)
+	}
+}
+
+func TestTLSReport_TelemetryExpiryWarningBoundsAndZeroSecrets(t *testing.T) {
+	// Classic plain HTTP without TLS config or handshakes must omit Data.TLS.
+	plainRep := New(swarm.Config{Hit: "http://127.0.0.1:8080/", Terrain: 1, Pack: 1, Limit: 1, Until: time.Second})
+	plainRep.RecordVisit(&swarm.Visit{URL: "http://127.0.0.1:8080/", StatusCode: 200, Duration: 5 * time.Millisecond})
+	if got := plainRep.Result().TLS; got != nil {
+		t.Fatalf("plain HTTP run must have nil TLS report, got %+v", got)
+	}
+
+	// Config-only TLS (zero visits) still populates Data.TLS without leaking file paths.
+	fakeCertPath := "/tmp/not-real-example-client-cert-path.crt"
+	fakeKeyPath := "/tmp/not-real-example-client-key-path.pem"
+	fakeCAPath := "/tmp/not-real-example-ca-bundle-path.crt"
+	fakeBearer := "placeholder-bearer-not-real-sentinel"
+	fakeGRPCBody := `{"note":"placeholder-grpc-body-not-real"}`
+	// Construct PEM markers dynamically so source scans never see raw PEM literals.
+	pemHdr := strings.Repeat("-", 5) + "BEGIN " + "PRIVATE KEY" + strings.Repeat("-", 5)
+	pemFtr := strings.Repeat("-", 5) + "END " + "PRIVATE KEY" + strings.Repeat("-", 5)
+	pemBlob := pemHdr + "\nFAKEBODYNOTREAL\n" + pemFtr
+
+	cfgOnlyRep := New(swarm.Config{
+		Hit:           "https://tls.example.test/",
+		TLSCertFile:   fakeCertPath,
+		TLSKeyFile:    fakeKeyPath,
+		TLSCAFile:     fakeCAPath,
+		TLSMinVersion: discovery.TLSVersion13,
+		AuthBearer:    secrets.New(fakeBearer),
+		GRPCBody:      fakeGRPCBody,
+	})
+	cfgTLS := cfgOnlyRep.Result().TLS
+	if cfgTLS == nil {
+		t.Fatal("expected non-nil TLSReport when TLS config flags are set")
+	}
+	if cfgTLS.MinVersionConfigured != "TLS 1.3" || !cfgTLS.MutualTLS || cfgTLS.ExpiryWarning {
+		t.Errorf("unexpected config-only TLSReport: %+v", cfgTLS)
+	}
+
+	// Full TLS telemetry with <30d expiry warning, earliest-expiring cert selection,
+	// handshake errors, XSS/Markdown escaping, and PEM/secret scrubbing.
+	xss := `<script>alert("tls")</script>`
+	mdInject := "cn|pipe\n|injected|"
+	expSoon := time.Now().UTC().Add(12 * 24 * time.Hour).Truncate(time.Second)
+	expLater := time.Now().UTC().Add(90 * 24 * time.Hour).Truncate(time.Second)
+
+	rep := New(swarm.Config{
+		Hit:           "https://tls.example.test/",
+		Version:       "2.1.0",
+		Terrain:       1,
+		Pack:          2,
+		Limit:         2,
+		Until:         time.Second,
+		TLSCertFile:   fakeCertPath,
+		TLSKeyFile:    fakeKeyPath,
+		TLSCAFile:     fakeCAPath,
+		TLSMinVersion: discovery.TLSVersion12,
+		AuthBearer:    secrets.New(fakeBearer),
+		GRPCBody:      fakeGRPCBody,
+	})
+	rep.RecordVisit(&swarm.Visit{
+		URL:        "https://tls.example.test/a",
+		StatusCode: 200,
+		Duration:   15 * time.Millisecond,
+		TLS: &discovery.TLSInfo{
+			Version:      "TLS 1.3",
+			CipherSuite:  "TLS_AES_128_GCM_SHA256",
+			ALPN:         "h2",
+			CertSubject:  "healthy.example.test",
+			CertIssuer:   "Example Root CA",
+			CertNotAfter: expLater,
+			CertDaysLeft: 90,
+			MutualTLS:    true,
+		},
+	})
+	rep.RecordVisit(&swarm.Visit{
+		URL:        "https://tls.example.test/b",
+		StatusCode: 200,
+		Duration:   20 * time.Millisecond,
+		TLS: &discovery.TLSInfo{
+			Version:      "TLS 1.2",
+			CipherSuite:  "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+			ALPN:         "http/1.1",
+			CertSubject:  "expiring-" + xss + "-" + mdInject,
+			CertIssuer:   "Issuer " + pemBlob,
+			CertNotAfter: expSoon,
+			CertDaysLeft: 12,
+			MutualTLS:    true,
+		},
+	})
+	rep.RecordVisit(&swarm.Visit{
+		URL:       "https://tls.example.test/bad",
+		Duration:  5 * time.Millisecond,
+		Failed:    true,
+		ErrorKind: "tls",
+		Error:     errors.New("x509: certificate signed by unknown authority"),
+	})
+
+	data := rep.Result()
+	if data.TLS == nil {
+		t.Fatal("expected non-nil Data.TLS")
+	}
+	tlsRep := data.TLS
+	if tlsRep.MinVersionConfigured != "TLS 1.2" || !tlsRep.MutualTLS {
+		t.Errorf("MinVersionConfigured=%q MutualTLS=%v, want TLS 1.2 / true", tlsRep.MinVersionConfigured, tlsRep.MutualTLS)
+	}
+	if tlsRep.Handshakes != 2 || tlsRep.HandshakeErrors != 1 {
+		t.Errorf("Handshakes=%d HandshakeErrors=%d, want 2/1", tlsRep.Handshakes, tlsRep.HandshakeErrors)
+	}
+	if len(tlsRep.Versions) != 2 || len(tlsRep.Ciphers) != 2 || len(tlsRep.ALPNs) != 2 {
+		t.Errorf("unexpected TLS breakdown lengths: ver=%d cipher=%d alpn=%d", len(tlsRep.Versions), len(tlsRep.Ciphers), len(tlsRep.ALPNs))
+	}
+	if !tlsRep.ExpiryWarning || tlsRep.CertDaysLeft != 12 || !tlsRep.CertNotAfter.Equal(expSoon) {
+		t.Errorf("expected earliest cert (<30d warning): warn=%v days=%d notAfter=%s", tlsRep.ExpiryWarning, tlsRep.CertDaysLeft, tlsRep.CertNotAfter)
+	}
+
+	rendered, err := rep.Render()
+	if err != nil {
+		t.Fatalf("Render TLS report: %v", err)
+	}
+
+	// Verify HTML renders TLS Compliance section, mTLS badge, <30d warning, and escapes XSS.
+	for _, want := range []string{
+		"TLS compliance &amp; certificate telemetry",
+		"mTLS ENABLED",
+		"&lt;30d WARNING",
+		"TLS 1.3",
+		"TLS_AES_128_GCM_SHA256",
+		"h2",
+		"&lt;script&gt;alert(&#34;tls&#34;)&lt;/script&gt;",
+	} {
+		if !strings.Contains(rendered.HTML, want) {
+			t.Errorf("HTML missing expected TLS content %q", want)
+		}
+	}
+	if strings.Contains(rendered.HTML, xss) {
+		t.Fatal("HTML contains unescaped XSS payload in TLS report")
+	}
+
+	// Verify Markdown renders TLS section and escapes pipes/newlines.
+	for _, want := range []string{
+		"## tls compliance & certificate telemetry",
+		"| mutual tls (mtls)  | enabled |",
+		"WARNING: <30d",
+		`cn\|pipe \|injected\|`,
+		"### negotiated tls versions",
+		"### negotiated cipher suites",
+		"### negotiated alpn protocols",
+	} {
+		if !strings.Contains(rendered.Markdown, want) {
+			t.Errorf("Markdown missing expected TLS content %q", want)
+		}
+	}
+
+	// Verify ZERO secrets, file paths, or PEM headers appear in JSON, HTML, or Markdown (S5).
+	forbidden := []string{fakeCertPath, fakeKeyPath, fakeCAPath, fakeBearer, fakeGRPCBody, pemHdr, "FAKEBODYNOTREAL"}
+	for label, doc := range map[string]string{"JSON": string(rendered.JSON), "HTML": rendered.HTML, "Markdown": rendered.Markdown} {
+		for _, needle := range forbidden {
+			if strings.Contains(doc, needle) {
+				t.Errorf("S5 violation: %s output leaked sensitive string %q", label, needle)
+			}
+		}
+	}
+
+	// Verify bounded map caps prevent cardinality blowup (R3).
+	capRep := New(swarm.Config{Hit: "https://tls.example.test/"})
+	for i := range 90 {
+		capRep.RecordVisit(&swarm.Visit{
+			URL:        "https://tls.example.test/",
+			StatusCode: 200,
+			Duration:   time.Millisecond,
+			TLS: &discovery.TLSInfo{
+				Version:     fmt.Sprintf("v-%03d", i),
+				CipherSuite: fmt.Sprintf("c-%03d", i),
+				ALPN:        fmt.Sprintf("a-%03d", i),
+			},
+		})
+	}
+	capTLS := capRep.Result().TLS
+	if len(capTLS.Versions) != maxReportTLSVersions+1 {
+		t.Errorf("Versions len = %d, want %d", len(capTLS.Versions), maxReportTLSVersions+1)
+	}
+	if len(capTLS.Ciphers) != maxReportTLSCiphers+1 {
+		t.Errorf("Ciphers len = %d, want %d", len(capTLS.Ciphers), maxReportTLSCiphers+1)
+	}
+	if len(capTLS.ALPNs) != maxReportTLSALPNs+1 {
+		t.Errorf("ALPNs len = %d, want %d", len(capTLS.ALPNs), maxReportTLSALPNs+1)
+	}
+}
+
+func TestRateReport_CoordinatedOmissionDroppedAndRendering(t *testing.T) {
+	// Non-rate mode must omit Data.Rate.
+	nonRate := New(swarm.Config{Hit: "http://127.0.0.1:8080/", Terrain: 1, Pack: 1, Limit: 1, Until: time.Second})
+	if nonRate.Result().Rate != nil {
+		t.Fatal("non-rate run must have nil Data.Rate")
+	}
+
+	start := time.Now().Add(-2 * time.Second)
+	rep := New(swarm.Config{
+		Hit:            "http://127.0.0.1:8080/",
+		Version:        "2.1.0",
+		Terrain:        1,
+		Pack:           1,
+		Limit:          1,
+		Until:          2 * time.Second,
+		Rate:           200,
+		RateEnd:        400,
+		RateMaxWorkers: 128,
+	})
+	rep.MarkStarted(start)
+
+	// Record 20 completed visits: fast raw service latency (10ms..20ms),
+	// inflated coordinated-omission latency (100ms..300ms), plus queue delay.
+	for i := 1; i <= 20; i++ {
+		raw := time.Duration(10+i/2) * time.Millisecond
+		qd := time.Duration(i*15) * time.Millisecond
+		rep.RecordVisit(&swarm.Visit{
+			URL:              "http://127.0.0.1:8080/",
+			StatusCode:       200,
+			Duration:         raw,
+			QueueDelay:       qd,
+			CorrectedLatency: raw + qd,
+			FinishedAt:       start.Add(time.Duration(i*50) * time.Millisecond),
+		})
+	}
+	// Cancelled visit with huge corrected latency must NOT pollute percentiles.
+	rep.RecordVisit(&swarm.Visit{
+		URL:              "http://127.0.0.1:8080/",
+		Cancelled:        true,
+		Duration:         8 * time.Second,
+		QueueDelay:       9 * time.Second,
+		CorrectedLatency: 17 * time.Second,
+		FinishedAt:       start.Add(1500 * time.Millisecond),
+	})
+
+	var swMetrics swarm.Metrics
+	swMetrics.RateScheduled.Store(500)
+	swMetrics.RateCompleted.Store(450)
+	swMetrics.RateDropped.Store(50)
+	swMetrics.RatePeakWorkers.Store(96)
+	rep.MarkEnded(start.Add(2*time.Second), &swMetrics)
+
+	data := rep.Result()
+	if data.Rate == nil {
+		t.Fatal("expected non-nil Data.Rate in rate mode")
+	}
+	rr := data.Rate
+	if rr.TargetRPS != 200 || rr.EndRPS != 400 || rr.MaxWorkers != 128 {
+		t.Errorf("rate config fields = %+v, want target=200 end=400 maxWorkers=128", rr)
+	}
+	if rr.Scheduled != 500 || rr.Completed != 450 || rr.Dropped != 50 || rr.PeakWorkers != 96 {
+		t.Errorf("rate counters = %+v, want sched=500 comp=450 drop=50 peak=96", rr)
+	}
+	if math.Abs(rr.AchievedRPS-225.0) > 1e-3 {
+		t.Errorf("AchievedRPS = %v, want 225.0", rr.AchievedRPS)
+	}
+	if rr.MaxQueueDelay != 300*time.Millisecond {
+		t.Errorf("MaxQueueDelay = %s, want 300ms", rr.MaxQueueDelay)
+	}
+	if rr.CorrectedP95 <= data.P95 {
+		t.Errorf("expected CorrectedP95 (%s) > raw service P95 (%s)", rr.CorrectedP95, data.P95)
+	}
+	if rr.CorrectedP99 > time.Second {
+		t.Errorf("cancelled 17s visit polluted CorrectedP99: %s", rr.CorrectedP99)
+	}
+
+	rendered, err := rep.Render()
+	if err != nil {
+		t.Fatalf("Render rate report: %v", err)
+	}
+	for _, want := range []string{
+		"Open-model arrival rate &amp; coordinated omission",
+		"raw service latency",
+		"coordinated-omission corrected",
+		"max queue delay",
+		"300 ms",
+		"50",
+		"96 / 128",
+	} {
+		if !strings.Contains(rendered.HTML, want) {
+			t.Errorf("HTML missing expected rate content %q", want)
+		}
+	}
+	for _, want := range []string{
+		"## open-model arrival rate & coordinated omission",
+		"| target rate     | 200.0 req/s → 400.0 req/s |",
+		"| dispatches      | 500 scheduled · 450 completed · 50 dropped |",
+		"| max queue delay | 300 ms |",
+		"| percentile | raw service latency | coordinated-omission corrected |",
+	} {
+		if !strings.Contains(rendered.Markdown, want) {
+			t.Errorf("Markdown missing expected rate content %q", want)
+		}
+	}
+
+	var decoded Data
+	if err := json.Unmarshal(rendered.JSON, &decoded); err != nil {
+		t.Fatalf("unmarshal rate JSON: %v", err)
+	}
+	if decoded.Rate == nil || decoded.Rate.Dropped != 50 || decoded.Rate.CorrectedP95 != rr.CorrectedP95 {
+		t.Fatalf("JSON round-trip lost RateReport fields: %+v", decoded.Rate)
+	}
+}
+
+func TestGRPCWorkload_SetCloneAndRendering(t *testing.T) {
+	xss := `<script>alert("grpc")</script>`
+	rep := New(swarm.Config{
+		Hit:      "grpcs://api.example.test:443",
+		Protocol: protocol.GRPC,
+		Version:  "2.1.0",
+		Terrain:  1,
+		Pack:     1,
+		Limit:    1,
+		Until:    time.Second,
+	})
+	wl := &protocol.GRPCWorkload{
+		Services: []string{"pkg.CatalogService", "pkg.HealthService", "svc-" + xss},
+		Kept: []protocol.GRPCMethodSpec{
+			{FullMethod: "pkg.CatalogService/ListItems", Service: "pkg.CatalogService", Method: "ListItems"},
+			{FullMethod: "pkg.HealthService/Check", Service: "pkg.HealthService", Method: "Check"},
+		},
+		Skipped: []protocol.GRPCMethodSpec{
+			{FullMethod: "pkg.CatalogService/DeleteAll", Service: "pkg.CatalogService", Method: "DeleteAll", Reason: "write method"},
+		},
+	}
+	rep.SetGRPCWorkload(wl)
+	// Mutating caller's slices after SetGRPCWorkload must not affect Reporter (C2/R1).
+	wl.Services[0] = "MUTATED"
+	wl.Kept = wl.Kept[:0]
+
+	rep.RecordVisit(&swarm.Visit{
+		URL:        "grpcs://api.example.test:443",
+		Protocol:   protocol.GRPC,
+		Operation:  "pkg.CatalogService/ListItems",
+		GRPCCode:   "OK",
+		StatusCode: 200,
+		BytesIn:    128,
+		Duration:   12 * time.Millisecond,
+	})
+
+	data := rep.Result()
+	if data.Protocol == nil {
+		t.Fatal("expected non-nil Protocol report for gRPC")
+	}
+	pr := data.Protocol
+	if pr.Name != protocol.GRPC || pr.Transport != "tls" {
+		t.Errorf("Protocol name/transport = %q/%q, want grpc/tls", pr.Name, pr.Transport)
+	}
+	if len(pr.GRPCServices) != 3 || pr.GRPCServices[0] != "pkg.CatalogService" {
+		t.Fatalf("SetGRPCWorkload did not isolate GRPCServices: %+v", pr.GRPCServices)
+	}
+	if pr.GRPCMethodsKept != 2 || pr.GRPCMethodsSkipped != 1 {
+		t.Errorf("GRPC methods kept/skipped = %d/%d, want 2/1", pr.GRPCMethodsKept, pr.GRPCMethodsSkipped)
+	}
+
+	rendered, err := rep.Render()
+	if err != nil {
+		t.Fatalf("Render gRPC report: %v", err)
+	}
+	for _, want := range []string{
+		"Reflected gRPC services",
+		"pkg.CatalogService",
+		"2 kept · 1 skipped",
+		"&lt;script&gt;alert(&#34;grpc&#34;)&lt;/script&gt;",
+	} {
+		if !strings.Contains(rendered.HTML, want) {
+			t.Errorf("HTML missing expected gRPC content %q", want)
+		}
+	}
+	if strings.Contains(rendered.HTML, xss) {
+		t.Fatal("HTML leaked unescaped XSS in gRPC service name")
+	}
+	for _, want := range []string{
+		"| grpc methods | 2 kept, 1 skipped |",
+		"**Reflected gRPC services (3):**",
+		"`pkg.CatalogService`",
+	} {
+		if !strings.Contains(rendered.Markdown, want) {
+			t.Errorf("Markdown missing expected gRPC content %q", want)
+		}
+	}
+
+	rep.SetGRPCWorkload(nil)
+	cleared := rep.Result().Protocol
+	if cleared == nil || len(cleared.GRPCServices) != 0 || cleared.GRPCMethodsKept != 0 {
+		t.Errorf("SetGRPCWorkload(nil) did not clear gRPC metadata: %+v", cleared)
+	}
+}
+
+func TestCapacityReport_MultiTerrainHTMLAndMarkdownRendering(t *testing.T) {
+	multiRep := New(swarm.Config{Hit: "http://127.0.0.1:8080/", Terrain: 4, Pack: 1, Limit: 1, Until: time.Second, Version: "2.1.0"})
+	multiRep.SetCapacity(&capacity.Summary{
+		Options: capacity.Options{
+			Start:          1,
+			Max:            16,
+			Terrains:       4,
+			TargetP95:      200 * time.Millisecond,
+			MaxFailureRate: 0.01,
+		},
+		Best: capacity.LevelResult{
+			Concurrency: 24,
+			PerTerrain:  6,
+			Terrains:    4,
+			Visits:      600,
+			P50:         20 * time.Millisecond,
+			P95:         80 * time.Millisecond,
+			P99:         110 * time.Millisecond,
+			RPS:         300.0,
+			Passed:      true,
+			Phase:       capacity.PhaseConfirm,
+		},
+		Peak: capacity.LevelResult{
+			Concurrency: 16,
+			PerTerrain:  4,
+			Terrains:    4,
+			RPS:         340.0,
+			Passed:      true,
+		},
+		Levels: []capacity.LevelResult{
+			{Concurrency: 4, PerTerrain: 1, Terrains: 4, Visits: 100, P50: 10 * time.Millisecond, P95: 30 * time.Millisecond, P99: 40 * time.Millisecond, RPS: 80, Passed: true, Phase: capacity.PhaseDoubling},
+			{Concurrency: 24, PerTerrain: 6, Terrains: 4, Visits: 600, P50: 20 * time.Millisecond, P95: 80 * time.Millisecond, P99: 110 * time.Millisecond, RPS: 300, Passed: true, Phase: capacity.PhaseConfirm},
+		},
+		AtMax:                 true,
+		RecommendedMax:        24,
+		RecommendedPerTerrain: 6,
+		Verdict:               "Your host can handle 6 lemmings/terrain × 4 terrains = 24 total concurrent lemmings.",
+	})
+
+	renderedMulti, err := multiRep.Render()
+	if err != nil {
+		t.Fatalf("Render multi-terrain capacity: %v", err)
+	}
+	for _, want := range []string{"6 × 4 = 24", "4 × 4 = 16", "1 × 4 = 4", "16 × 4 = 64"} {
+		if !strings.Contains(renderedMulti.HTML, want) {
+			t.Errorf("multi-terrain HTML missing %q", want)
+		}
+		if !strings.Contains(renderedMulti.Markdown, want) {
+			t.Errorf("multi-terrain Markdown missing %q", want)
+		}
+	}
+
+	// Single-terrain (Terrains == 1) must preserve the classic single-number display.
+	singleRep := New(swarm.Config{Hit: "http://127.0.0.1:8080/", Terrain: 1, Pack: 1, Limit: 1, Until: time.Second, Version: "2.1.0"})
+	singleRep.SetCapacity(&capacity.Summary{
+		Options:               capacity.Options{Start: 1, Max: 16, Terrains: 1},
+		Best:                  capacity.LevelResult{Concurrency: 8, PerTerrain: 8, Terrains: 1, Visits: 100, P95: 40 * time.Millisecond, RPS: 100, Passed: true, Phase: capacity.PhaseConfirm},
+		Peak:                  capacity.LevelResult{Concurrency: 8, PerTerrain: 8, Terrains: 1, RPS: 100, Passed: true},
+		Levels:                []capacity.LevelResult{{Concurrency: 8, PerTerrain: 8, Terrains: 1, Visits: 100, P95: 40 * time.Millisecond, RPS: 100, Passed: true, Phase: capacity.PhaseConfirm}},
+		RecommendedMax:        8,
+		RecommendedPerTerrain: 8,
+		Verdict:               "Your host can handle 8 concurrent lemmings.",
+	})
+	renderedSingle, err := singleRep.Render()
+	if err != nil {
+		t.Fatalf("Render single-terrain capacity: %v", err)
+	}
+	if strings.Contains(renderedSingle.Markdown, "8 × 1 =") || strings.Contains(renderedSingle.HTML, "8 × 1 =") {
+		t.Error("single-terrain capacity rendering must not show '8 × 1 =' multiplication format")
+	}
+	if !strings.Contains(renderedSingle.HTML, "Recommended max: <strong>8</strong> concurrent lemmings") {
+		t.Error("single-terrain HTML recommended max changed unexpectedly")
+	}
+	if !strings.Contains(renderedSingle.Markdown, "| recommended max | 8 concurrent lemmings |") {
+		t.Errorf("single-terrain Markdown recommended max changed unexpectedly")
+	}
+}
+
+func TestV21_TLSRateAndGRPCConcurrentRace(t *testing.T) {
+	rep := New(swarm.Config{
+		Hit:           "grpcs://api.example.test:443",
+		Protocol:      protocol.GRPC,
+		TLSMinVersion: discovery.TLSVersion13,
+		Rate:          100,
+		RateEnd:       200,
+		Until:         time.Second,
+		Version:       "2.1.0",
+	})
+	exp := time.Now().UTC().Add(15 * 24 * time.Hour).Truncate(time.Second)
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for w := range 6 {
+		wg.Go(func() {
+			<-start
+			for i := range 30 {
+				rep.RecordVisit(&swarm.Visit{
+					URL:              "grpcs://api.example.test:443",
+					Protocol:         protocol.GRPC,
+					Operation:        fmt.Sprintf("pkg.Svc/M%d", i%5),
+					StatusCode:       200,
+					Duration:         10 * time.Millisecond,
+					QueueDelay:       time.Duration(i+1) * time.Millisecond,
+					CorrectedLatency: time.Duration(11+i) * time.Millisecond,
+					TLS: &discovery.TLSInfo{
+						Version:      "TLS 1.3",
+						CipherSuite:  "TLS_AES_128_GCM_SHA256",
+						ALPN:         "h2",
+						CertSubject:  "api.example.test",
+						CertIssuer:   "Example CA",
+						CertNotAfter: exp,
+						CertDaysLeft: 15,
+						MutualTLS:    true,
+					},
+				})
+				if i%10 == 0 {
+					wl := &protocol.GRPCWorkload{
+						Services: []string{fmt.Sprintf("pkg.Svc%d", w)},
+						Kept:     []protocol.GRPCMethodSpec{{FullMethod: "pkg.Svc/Get"}},
+					}
+					rep.SetGRPCWorkload(wl)
+					wl.Services[0] = "MUTATED"
+				}
+			}
+		})
+	}
+	for range 3 {
+		wg.Go(func() {
+			<-start
+			for range 15 {
+				_ = rep.Live(5, 5)
+				_ = rep.Result()
+				if _, err := rep.Render(); err != nil {
+					t.Errorf("concurrent Render failed: %v", err)
+				}
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	final := rep.Result()
+	if final.TLS == nil || final.TLS.Handshakes != 180 || !final.TLS.ExpiryWarning {
+		t.Fatalf("unexpected concurrent TLS result: %+v", final.TLS)
+	}
+	if final.Rate == nil || final.Rate.MaxQueueDelay != 30*time.Millisecond || final.Rate.CorrectedP95 == 0 {
+		t.Fatalf("unexpected concurrent Rate result: %+v", final.Rate)
+	}
+	if final.Protocol == nil || len(final.Protocol.GRPCServices) != 1 || final.Protocol.GRPCServices[0] == "MUTATED" {
+		t.Fatalf("unexpected concurrent gRPC Protocol result: %+v", final.Protocol)
 	}
 }

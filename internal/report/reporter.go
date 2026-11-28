@@ -156,6 +156,8 @@ type Data struct {
 	Capacity     *capacity.Summary `json:"capacity,omitempty"`
 	Protocol     *ProtocolReport   `json:"protocol,omitempty"`
 	LoadBalancer *LBReport         `json:"load_balancer,omitempty"`
+	TLS          *TLSReport        `json:"tls,omitempty"`
+	Rate         *RateReport       `json:"rate,omitempty"`
 }
 
 // GatesFailed reports whether any CI gate failed.
@@ -283,19 +285,22 @@ type PlanStepReport struct {
 // ProtocolReport summarizes non-HTTP protocol metadata, streaming counters, and
 // per-operation telemetry.
 type ProtocolReport struct {
-	Name            string                    `json:"name"`
-	Transport       string                    `json:"transport,omitempty"`
-	ServerName      string                    `json:"server_name,omitempty"`
-	ServerVersion   string                    `json:"server_version,omitempty"`
-	ProtocolVersion string                    `json:"protocol_version,omitempty"`
-	DiscoveredTools []string                  `json:"discovered_tools,omitempty"`
-	SkippedTools    []protocol.MCPSkippedTool `json:"skipped_tools,omitempty"`
-	Operations      []OperationReport         `json:"operations,omitempty"`
-	WSFramesSent    int64                     `json:"ws_frames_sent,omitempty"`
-	WSFramesRecv    int64                     `json:"ws_frames_recv,omitempty"`
-	SSEEvents       int64                     `json:"sse_events,omitempty"`
-	TTFEP50         time.Duration             `json:"ttfe_p50_ns,omitempty"`
-	TTFEP95         time.Duration             `json:"ttfe_p95_ns,omitempty"`
+	Name               string                    `json:"name"`
+	Transport          string                    `json:"transport,omitempty"`
+	ServerName         string                    `json:"server_name,omitempty"`
+	ServerVersion      string                    `json:"server_version,omitempty"`
+	ProtocolVersion    string                    `json:"protocol_version,omitempty"`
+	DiscoveredTools    []string                  `json:"discovered_tools,omitempty"`
+	SkippedTools       []protocol.MCPSkippedTool `json:"skipped_tools,omitempty"`
+	GRPCServices       []string                  `json:"grpc_services,omitempty"`
+	GRPCMethodsKept    int                       `json:"grpc_methods_kept,omitempty"`
+	GRPCMethodsSkipped int                       `json:"grpc_methods_skipped,omitempty"`
+	Operations         []OperationReport         `json:"operations,omitempty"`
+	WSFramesSent       int64                     `json:"ws_frames_sent,omitempty"`
+	WSFramesRecv       int64                     `json:"ws_frames_recv,omitempty"`
+	SSEEvents          int64                     `json:"sse_events,omitempty"`
+	TTFEP50            time.Duration             `json:"ttfe_p50_ns,omitempty"`
+	TTFEP95            time.Duration             `json:"ttfe_p95_ns,omitempty"`
 }
 
 // OperationReport summarizes volume, failures (FailRate in [0,1]), and latency
@@ -398,6 +403,8 @@ type LiveStats struct {
 	Operations     []OperationLiveRow `json:"operations,omitempty"`
 	BackendSkew    float64            `json:"backend_skew,omitempty"`
 	JainFairness   float64            `json:"jain_fairness,omitempty"`
+	TLS            *TLSReport         `json:"tls,omitempty"`
+	Rate           *RateReport        `json:"rate,omitempty"`
 }
 
 // NotableLife is one lemming highlighted in the final report.
@@ -671,6 +678,25 @@ type Reporter struct {
 	observedProtocol string
 	capacity         *capacity.Summary
 	mcpWorkload      *protocol.MCPWorkload
+	grpcWorkload     *protocol.GRPCWorkload
+
+	tlsHandshakes      int64
+	tlsHandshakeErrors int64
+	tlsMutual          bool
+	tlsVersions        map[string]int64
+	tlsCiphers         map[string]int64
+	tlsALPNs           map[string]int64
+	tlsCertSubject     string
+	tlsCertIssuer      string
+	tlsCertNotAfter    time.Time
+	tlsCertDaysLeft    int
+
+	correctedLatency LatencySeries
+	maxQueueDelay    time.Duration
+	rateScheduled    int64
+	rateCompleted    int64
+	rateDropped      int64
+	ratePeakWorkers  int64
 
 	started, completed, dropped int64
 }
@@ -689,25 +715,32 @@ func New(cfg swarm.Config) *Reporter {
 	}
 	mcpWorkload := cloneMCPWorkload(cfg.MCPWorkload)
 	cfgCopy.MCPWorkload = nil
+	grpcWorkload := cloneGRPCWorkload(cfg.GRPCWorkload)
+	cfgCopy.GRPCWorkload = nil
 
 	r := &Reporter{
-		cfg:            cfgCopy,
-		byPath:         make(map[string]*pathStats),
-		byOp:           make(map[string]*opStats),
-		byBackend:      make(map[string]*backendStats),
-		startedAt:      time.Now(),
-		latency:        newSeries(exactGlobalSamples),
-		assetLatency:   newSeries(exactGlobalSamples),
-		ttfe:           newSeries(exactGlobalSamples),
-		assetsByClass:  make(map[string]*assetClassStats),
-		personas:       make(map[string]*personaStats),
-		timeline:       NewTimeline(),
-		queuedLemmings: make(map[string]struct{}),
-		statusCodes:    make(map[int]int64),
-		errorKinds:     make(map[string]int64),
-		failedChecks:   make(map[string]int64),
-		exitReasons:    make(map[string]int64),
-		mcpWorkload:    mcpWorkload,
+		cfg:              cfgCopy,
+		byPath:           make(map[string]*pathStats),
+		byOp:             make(map[string]*opStats),
+		byBackend:        make(map[string]*backendStats),
+		startedAt:        time.Now(),
+		latency:          newSeries(exactGlobalSamples),
+		correctedLatency: newSeries(exactGlobalSamples),
+		assetLatency:     newSeries(exactGlobalSamples),
+		ttfe:             newSeries(exactGlobalSamples),
+		assetsByClass:    make(map[string]*assetClassStats),
+		personas:         make(map[string]*personaStats),
+		timeline:         NewTimeline(),
+		queuedLemmings:   make(map[string]struct{}),
+		statusCodes:      make(map[int]int64),
+		errorKinds:       make(map[string]int64),
+		failedChecks:     make(map[string]int64),
+		exitReasons:      make(map[string]int64),
+		tlsVersions:      make(map[string]int64),
+		tlsCiphers:       make(map[string]int64),
+		tlsALPNs:         make(map[string]int64),
+		mcpWorkload:      mcpWorkload,
+		grpcWorkload:     grpcWorkload,
 	}
 	if cfgCopy.Plan != nil {
 		for _, p := range cfgCopy.Plan.Plans {
@@ -907,7 +940,7 @@ func (r *Reporter) MarkStarted(at time.Time) {
 	r.startedAt = at
 }
 
-// MarkEnded records run completion and swarm-level lemming counters.
+// MarkEnded records run completion and swarm-level lemming and arrival-rate counters.
 func (r *Reporter) MarkEnded(at time.Time, m *swarm.Metrics) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -916,6 +949,10 @@ func (r *Reporter) MarkEnded(at time.Time, m *swarm.Metrics) {
 		r.started = m.LemmingsStarted.Load()
 		r.completed = m.LemmingsCompleted.Load()
 		r.dropped = m.DroppedLogs.Load()
+		r.rateScheduled = m.RateScheduled.Load()
+		r.rateCompleted = m.RateCompleted.Load()
+		r.rateDropped = m.RateDropped.Load()
+		r.ratePeakWorkers = m.RatePeakWorkers.Load()
 	}
 }
 
@@ -1037,6 +1074,9 @@ func (r *Reporter) recordVisitLocked(v *swarm.Visit, finished time.Time) {
 	if v.SSEEvents > 0 {
 		r.sseEvents += v.SSEEvents
 	}
+	if v.TLS != nil {
+		r.recordTLSLocked(v.TLS)
+	}
 	proto := strings.ToLower(strings.TrimSpace(v.Protocol))
 	if proto != "" && proto != protocol.Auto && proto != protocol.HTTP && r.observedProtocol == "" {
 		r.observedProtocol = proto
@@ -1099,6 +1139,12 @@ func (r *Reporter) recordVisitLocked(v *swarm.Visit, finished time.Time) {
 		if v.TTFE > 0 {
 			r.ttfe.Add(v.TTFE)
 		}
+		if v.CorrectedLatency > 0 {
+			r.correctedLatency.Add(v.CorrectedLatency)
+		}
+		if v.QueueDelay > r.maxQueueDelay {
+			r.maxQueueDelay = v.QueueDelay
+		}
 		if v.Error != nil {
 			ps.errors++
 		}
@@ -1138,10 +1184,15 @@ func (r *Reporter) recordVisitLocked(v *swarm.Visit, finished time.Time) {
 			r.failed++
 			bucket.Failed++
 		}
-		if v.ErrorKind != "" {
-			r.errorKinds[v.ErrorKind]++
-		} else if v.Error != nil {
-			r.errorKinds[swarm.ErrorKind(v.Error)]++
+		errKind := v.ErrorKind
+		if errKind == "" && v.Error != nil {
+			errKind = swarm.ErrorKind(v.Error)
+		}
+		if errKind != "" {
+			r.errorKinds[errKind]++
+			if errKind == "tls" {
+				r.tlsHandshakeErrors++
+			}
 		}
 		for _, c := range v.Page.Checks {
 			if !c.Passed {
@@ -1525,6 +1576,8 @@ func (r *Reporter) Live(points, paths int) LiveStats {
 		Concert:   r.buildConcertReportLocked(),
 		Scouts:    r.buildScoutReportLocked(),
 		Plan:      r.buildPlanReportLocked(true),
+		TLS:       r.buildTLSReportLocked(),
+		Rate:      r.buildRateReportLocked(time.Since(r.startedAt), true),
 	}
 	if completed := r.visits - r.cancelled; completed > 0 {
 		s.FailureRate = float64(r.failed) / float64(completed)
@@ -1758,6 +1811,8 @@ func (r *Reporter) buildReportDataLocked() Data {
 	data.Capacity = cloneCapacitySummary(r.capacity)
 	data.Protocol = r.buildProtocolReportLocked()
 	data.LoadBalancer = r.buildLBReportLocked()
+	data.TLS = r.buildTLSReportLocked()
+	data.Rate = r.buildRateReportLocked(data.Duration, false)
 
 	data.Gates, data.Verdict = r.evaluateGates(data)
 	return data
@@ -1834,7 +1889,7 @@ func computeBackendFairness(backends []*backendStats) (totalHits int64, jain flo
 }
 
 func (r *Reporter) buildProtocolReportLocked() *ProtocolReport {
-	if !r.cfg.IsNonHTTP() && len(r.byOp) == 0 && r.wsFramesSent == 0 && r.wsFramesRecv == 0 && r.sseEvents == 0 && r.mcpWorkload == nil {
+	if !r.cfg.IsNonHTTP() && len(r.byOp) == 0 && r.wsFramesSent == 0 && r.wsFramesRecv == 0 && r.sseEvents == 0 && r.mcpWorkload == nil && r.grpcWorkload == nil {
 		return nil
 	}
 	name := strings.ToLower(strings.TrimSpace(r.cfg.Protocol))
@@ -1844,6 +1899,8 @@ func (r *Reporter) buildProtocolReportLocked() *ProtocolReport {
 			name = r.observedProtocol
 		case r.mcpWorkload != nil:
 			name = protocol.MCP
+		case r.grpcWorkload != nil:
+			name = protocol.GRPC
 		case r.wsFramesSent > 0 || r.wsFramesRecv > 0:
 			name = protocol.WS
 		case r.sseEvents > 0 || r.ttfe.hist.count > 0:
@@ -1870,6 +1927,18 @@ func (r *Reporter) buildProtocolReportLocked() *ProtocolReport {
 		case strings.HasPrefix(lower, "http://"), strings.HasPrefix(lower, "https://"):
 			transport = protocol.HTTP
 		}
+	} else if name == protocol.GRPC {
+		target := r.cfg.Hit
+		if len(r.cfg.Targets) > 0 {
+			target = r.cfg.Targets[0]
+		}
+		lower := strings.ToLower(strings.TrimSpace(target))
+		switch {
+		case strings.HasPrefix(lower, "grpcs://"):
+			transport = "tls"
+		case strings.HasPrefix(lower, "grpc://"), r.cfg.GRPCPlaintext:
+			transport = "plaintext"
+		}
 	}
 
 	pr := &ProtocolReport{
@@ -1885,6 +1954,11 @@ func (r *Reporter) buildProtocolReportLocked() *ProtocolReport {
 		pr.ProtocolVersion = r.mcpWorkload.Server.ProtocolVersion
 		pr.DiscoveredTools = slices.Clone(r.mcpWorkload.Discovered)
 		pr.SkippedTools = slices.Clone(r.mcpWorkload.Skipped)
+	}
+	if r.grpcWorkload != nil {
+		pr.GRPCServices = slices.Clone(r.grpcWorkload.Services)
+		pr.GRPCMethodsKept = len(r.grpcWorkload.Kept)
+		pr.GRPCMethodsSkipped = len(r.grpcWorkload.Skipped)
 	}
 	if r.ttfe.hist.count > 0 {
 		pr.TTFEP50 = r.ttfe.Quantile(50)
@@ -2396,7 +2470,9 @@ var templateFuncs = map[string]any{
 	"atoi":         func(s string) int { n, _ := strconv.Atoi(s); return n },
 	"sparkline":    Sparkline,
 	"add":          func(a, b int) int { return a + b },
+	"mul":          func(a, b int) int { return a * b },
 	"round":        RoundDuration,
+	"utc":          func(t time.Time) string { return t.UTC().Format("2006-01-02 15:04 UTC") },
 	"lang":         func(s string) string { tag, _, _ := strings.Cut(s, ","); return tag },
 	"shortID":      func(id string) string { return discovery.Clip(id, 8) },
 	"rescueLine":   RescueLine,

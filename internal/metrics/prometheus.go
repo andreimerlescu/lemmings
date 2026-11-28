@@ -5,6 +5,7 @@ package metrics
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log"
 	"math"
@@ -32,7 +33,20 @@ const (
 	overflowLabel                = "[other]"
 )
 
-// PrometheusObserver exposes 32 lemmings_* metrics on a loopback /metrics endpoint.
+// knownTLSCiphers is populated once at package init from Go's stdlib cipher
+// suite tables and is strictly read-only thereafter (C2/R3).
+var knownTLSCiphers = func() map[string]struct{} {
+	m := make(map[string]struct{}, 32)
+	for _, cs := range tls.CipherSuites() {
+		m[cs.Name] = struct{}{}
+	}
+	for _, cs := range tls.InsecureCipherSuites() {
+		m[cs.Name] = struct{}{}
+	}
+	return m
+}()
+
+// PrometheusObserver exposes 36 lemmings_* metrics on a loopback /metrics endpoint.
 type PrometheusObserver struct {
 	cfg      swarm.Config
 	registry *prometheus.Registry
@@ -82,7 +96,7 @@ type PrometheusObserver struct {
 	planLemmings      *prometheus.CounterVec
 	rogueLemmings     prometheus.Counter
 
-	// v2.1 capacity, protocol, streaming, and load-balancer metrics.
+	// v2.1 capacity, protocol, streaming, load-balancer, rate, and TLS metrics.
 	capacityCurrentConcurrency prometheus.Gauge
 	capacityConfirmedMax       prometheus.Gauge
 	capacityLevelP95Seconds    prometheus.Gauge
@@ -91,6 +105,10 @@ type PrometheusObserver struct {
 	wsFrames                   *prometheus.CounterVec
 	sseEvents                  prometheus.Counter
 	lbBackendRequests          *prometheus.CounterVec
+	rateTargetRPS              prometheus.Gauge
+	rateDropped                prometheus.Counter
+	latencyCorrected           prometheus.Histogram
+	tlsHandshakes              *prometheus.CounterVec
 }
 
 // NewPrometheusObserver creates a PrometheusObserver backed by an isolated registry.
@@ -247,6 +265,26 @@ func NewPrometheusObserver(cfg swarm.Config) *PrometheusObserver {
 		Name: "lemmings_lb_backend_requests_total",
 		Help: "Total requests routed to each observed load-balancer backend.",
 	}, []string{"backend"})
+	o.rateTargetRPS = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "lemmings_rate_target_rps",
+		Help: "Configured open-model arrival rate target in requests per second.",
+	})
+	if cfg.IsRateMode() {
+		o.rateTargetRPS.Set(nonNegativeFloat(cfg.Rate))
+	}
+	o.rateDropped = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "lemmings_rate_dropped_total",
+		Help: "Total open-model arrival dispatches dropped due to worker pool saturation.",
+	})
+	o.latencyCorrected = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Name:    "lemmings_latency_corrected_seconds",
+		Help:    "Coordinated-omission-corrected latency distribution in seconds.",
+		Buckets: prometheus.DefBuckets,
+	})
+	o.tlsHandshakes = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "lemmings_tls_handshakes_total",
+		Help: "Total observed TLS handshakes by negotiated protocol version and cipher suite.",
+	}, []string{"version", "cipher"})
 
 	reg.MustRegister(
 		o.alive, o.completed, o.failed, o.visits, o.failedVisits, o.cancelledVisits,
@@ -258,6 +296,7 @@ func NewPrometheusObserver(cfg swarm.Config) *PrometheusObserver {
 		o.capacityCurrentConcurrency, o.capacityConfirmedMax,
 		o.capacityLevelP95Seconds, o.capacityLevelRPS,
 		o.protocolOperations, o.wsFrames, o.sseEvents, o.lbBackendRequests,
+		o.rateTargetRPS, o.rateDropped, o.latencyCorrected, o.tlsHandshakes,
 	)
 	return o
 }
@@ -290,6 +329,7 @@ func (o *PrometheusObserver) Attach(ctx context.Context, bus *events.Bus) error 
 
 	o.unsub = bus.Subscribe(events.Filter(
 		o.handleEvent,
+		events.SwarmStarted, events.SwarmDone,
 		events.LemmingBorn, events.LemmingDied, events.LemmingFailed,
 		events.VisitComplete, events.VisitError,
 		events.AssetComplete, events.AssetError,
@@ -379,6 +419,9 @@ func (o *PrometheusObserver) Detach() error {
 }
 
 func (o *PrometheusObserver) handleEvent(e events.Event) {
+	if e.RateDropped > 0 {
+		o.rateDropped.Add(float64(e.RateDropped))
+	}
 	switch e.Kind {
 	case events.LemmingBorn:
 		o.alive.Inc()
@@ -480,6 +523,12 @@ func (o *PrometheusObserver) recordVisit(e events.Event) {
 			o.lbBackendRequests.With(prometheus.Labels{"backend": backend}).Inc()
 		}
 	}
+	if strings.TrimSpace(e.TLSVersion) != "" {
+		o.tlsHandshakes.With(prometheus.Labels{
+			"version": boundTLSVersion(e.TLSVersion),
+			"cipher":  boundTLSCipher(e.TLSCipher),
+		}).Inc()
+	}
 	if e.Cancelled {
 		o.cancelledVisits.Inc()
 		return
@@ -505,6 +554,9 @@ func (o *PrometheusObserver) recordVisit(e events.Event) {
 			label := o.urlLabel(e.URL)
 			o.visitDuration.With(prometheus.Labels{"url": label}).Observe(e.Duration.Seconds())
 		}
+	}
+	if e.CorrectedLatency > 0 {
+		o.latencyCorrected.Observe(e.CorrectedLatency.Seconds())
 	}
 }
 
@@ -568,9 +620,39 @@ func boundProtocol(proto string) string {
 		return "ws"
 	case "sse":
 		return "sse"
+	case "grpc":
+		return "grpc"
 	default:
 		return "other"
 	}
+}
+
+func boundTLSVersion(version string) string {
+	switch strings.TrimSpace(version) {
+	case "TLS 1.3":
+		return "TLS 1.3"
+	case "TLS 1.2":
+		return "TLS 1.2"
+	case "TLS 1.1":
+		return "TLS 1.1"
+	case "TLS 1.0":
+		return "TLS 1.0"
+	case "SSL 3.0":
+		return "SSL 3.0"
+	default:
+		return "other"
+	}
+}
+
+func boundTLSCipher(cipher string) string {
+	c := strings.TrimSpace(cipher)
+	if c == "" {
+		return "unknown"
+	}
+	if _, ok := knownTLSCiphers[c]; ok {
+		return c
+	}
+	return "other"
 }
 
 func nonNegativeFloat(v float64) float64 {

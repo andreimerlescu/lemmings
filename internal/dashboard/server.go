@@ -116,6 +116,11 @@ type metricsSnapshot struct {
 	WSFramesSent      int64  `json:"ws_frames_sent"`
 	WSFramesRecv      int64  `json:"ws_frames_recv"`
 	SSEEvents         int64  `json:"sse_events"`
+	RateScheduled     int64  `json:"rate_scheduled,omitempty"`
+	RateCompleted     int64  `json:"rate_completed,omitempty"`
+	RateDropped       int64  `json:"rate_dropped,omitempty"`
+	RateActiveWorkers int64  `json:"rate_active_workers,omitempty"`
+	RatePeakWorkers   int64  `json:"rate_peak_workers,omitempty"`
 	ElapsedSecs       int64  `json:"elapsed_secs"`
 }
 
@@ -125,6 +130,8 @@ type dashboardStats struct {
 	Terrains     []terrainTile             `json:"terrains,omitempty"`
 	Forensics    *forensics.Stats          `json:"forensics,omitempty"`
 	Capacity     *CapacitySnapshot         `json:"capacity,omitempty"`
+	TLS          *report.TLSReport         `json:"tls,omitempty"`
+	Rate         *report.RateReport        `json:"rate,omitempty"`
 	Backends     []report.BackendLiveRow   `json:"backends,omitempty"`
 	Operations   []report.OperationLiveRow `json:"operations,omitempty"`
 	BackendSkew  float64                   `json:"backend_skew,omitempty"`
@@ -405,10 +412,12 @@ func (d *Dashboard) handleState(w http.ResponseWriter, _ *http.Request) {
 		Feed       []feedItem          `json:"feed"`
 		Stats      dashboardStats      `json:"stats"`
 		Capacity   *CapacitySnapshot   `json:"capacity,omitempty"`
+		TLS        *report.TLSReport   `json:"tls,omitempty"`
+		Rate       *report.RateReport  `json:"rate,omitempty"`
 		Artifacts  []forensics.Summary `json:"artifacts,omitempty"`
 		Forensics  forensics.Stats     `json:"forensics"`
 		ReviewMode bool                `json:"review_mode"`
-	}{t, phase, stage, feed, stats, stats.Capacity, summaries, fStats, d.cfg.ReviewMode})
+	}{t, phase, stage, feed, stats, stats.Capacity, stats.TLS, stats.Rate, summaries, fStats, d.cfg.ReviewMode})
 }
 
 func (d *Dashboard) handleLemming(w http.ResponseWriter, r *http.Request) {
@@ -628,9 +637,10 @@ func (d *Dashboard) stats1s() dashboardStats {
 		live := d.stats.Live(liveTimelinePoints, livePaths)
 		livePtr = &live
 	}
+	elapsed := d.elapsed()
 	phase, capSnap := d.obs.phaseAndCapacity()
 	s := dashboardStats{
-		Metrics:  d.snapshot(int64(d.elapsed().Seconds()), livePtr),
+		Metrics:  d.snapshot(int64(elapsed.Seconds()), livePtr),
 		Live:     livePtr,
 		Terrains: d.obs.terrainTiles(),
 		Phase:    phase,
@@ -640,8 +650,32 @@ func (d *Dashboard) stats1s() dashboardStats {
 		s.Operations = livePtr.Operations
 		s.BackendSkew = livePtr.BackendSkew
 		s.JainFairness = livePtr.JainFairness
+		s.TLS = livePtr.TLS
+	}
+	if d.cfg.IsRateMode() || (livePtr != nil && livePtr.Rate != nil) {
+		var rr report.RateReport
+		if livePtr != nil && livePtr.Rate != nil {
+			rr = *livePtr.Rate
+		} else {
+			rr = report.RateReport{
+				TargetRPS:  d.cfg.Rate,
+				EndRPS:     d.cfg.RateEnd,
+				MaxWorkers: d.cfg.RateMaxWorkers,
+			}
+		}
+		rr.Scheduled = max(rr.Scheduled, d.metrics.RateScheduled.Load())
+		rr.Completed = max(rr.Completed, d.metrics.RateCompleted.Load())
+		rr.Dropped = max(rr.Dropped, d.metrics.RateDropped.Load())
+		rr.PeakWorkers = max(rr.PeakWorkers, d.metrics.RatePeakWorkers.Load())
+		if secs := elapsed.Seconds(); secs > 0 && rr.Completed > 0 {
+			rr.AchievedRPS = finiteFloat(float64(rr.Completed) / secs)
+		}
+		s.Rate = &rr
 	}
 	if d.cfg.CapacityMode || len(capSnap.Levels) > 0 || capSnap.Done {
+		if capSnap.Terrains == 0 && d.cfg.CapacityMode && d.cfg.Terrain > 1 {
+			capSnap.Terrains = int(d.cfg.Terrain)
+		}
 		s.Capacity = &capSnap
 	}
 	if s.Phase == "ramping" && d.metrics.TerrainsOnline.Load() >= d.cfg.Terrain {
@@ -689,6 +723,11 @@ func (d *Dashboard) snapshot(elapsedSecs int64, live *report.LiveStats) metricsS
 		WSFramesSent:      d.metrics.WSFramesSent.Load(),
 		WSFramesRecv:      d.metrics.WSFramesRecv.Load(),
 		SSEEvents:         d.metrics.SSEEvents.Load(),
+		RateScheduled:     d.metrics.RateScheduled.Load(),
+		RateCompleted:     d.metrics.RateCompleted.Load(),
+		RateDropped:       d.metrics.RateDropped.Load(),
+		RateActiveWorkers: d.metrics.RateActiveWorkers.Load(),
+		RatePeakWorkers:   d.metrics.RatePeakWorkers.Load(),
 		ElapsedSecs:       elapsedSecs,
 	}
 	if live != nil {
@@ -705,6 +744,12 @@ func (d *Dashboard) snapshot(elapsedSecs int64, live *report.LiveStats) metricsS
 			snap.PlanPassed = max(snap.PlanPassed, live.Plan.PlanPassed)
 			snap.PlanFailed = max(snap.PlanFailed, live.Plan.PlanFailed)
 			snap.RogueLemmings = max(snap.RogueLemmings, live.Plan.RogueLemmings)
+		}
+		if live.Rate != nil {
+			snap.RateScheduled = max(snap.RateScheduled, live.Rate.Scheduled)
+			snap.RateCompleted = max(snap.RateCompleted, live.Rate.Completed)
+			snap.RateDropped = max(snap.RateDropped, live.Rate.Dropped)
+			snap.RatePeakWorkers = max(snap.RatePeakWorkers, live.Rate.PeakWorkers)
 		}
 	}
 	return snap
@@ -846,6 +891,11 @@ type dashboardConfig struct {
 	CapacityMax     int      `json:"capacity_max,omitempty"`
 	TargetStrategy  string   `json:"target_strategy,omitempty"`
 	ConnMode        string   `json:"conn_mode,omitempty"`
+	TLSMinVersion   string   `json:"tls_min_version,omitempty"`
+	MutualTLS       bool     `json:"mutual_tls,omitempty"`
+	RateRPS         float64  `json:"rate_rps,omitempty"`
+	RateEndRPS      float64  `json:"rate_end_rps,omitempty"`
+	RateMaxWorkers  int      `json:"rate_max_workers,omitempty"`
 }
 
 func safeDisplayTarget(raw string) string {
@@ -872,8 +922,21 @@ func normalizeDisplayProtocol(raw string) string {
 		return "ws"
 	case "sse":
 		return "sse"
+	case "grpc":
+		return "grpc"
 	default:
 		return "http"
+	}
+}
+
+func allowTLSMinVersion(raw string) string {
+	switch strings.TrimSpace(raw) {
+	case discovery.TLSVersion12, "TLS 1.2":
+		return "TLS 1.2"
+	case discovery.TLSVersion13, "TLS 1.3":
+		return "TLS 1.3"
+	default:
+		return ""
 	}
 }
 
@@ -921,6 +984,17 @@ func DashboardHTML(cfg swarm.Config) string {
 		CapacityMode:   cfg.CapacityMode,
 		TargetStrategy: allowTargetStrategy(cfg.TargetStrategy),
 		ConnMode:       allowConnMode(cfg.ConnMode),
+		TLSMinVersion:  allowTLSMinVersion(cfg.TLSMinVersion),
+		MutualTLS:      cfg.TLSCertFile != "",
+	}
+	if cfg.IsRateMode() {
+		c.RateRPS = finiteFloat(cfg.Rate)
+		if cfg.RateEnd > 0 {
+			c.RateEndRPS = finiteFloat(cfg.RateEnd)
+		}
+		if cfg.RateMaxWorkers > 0 {
+			c.RateMaxWorkers = cfg.RateMaxWorkers
+		}
 	}
 	if cfg.CapacityMode && cfg.CapacityMax > 0 {
 		c.CapacityMax = cfg.CapacityMax
