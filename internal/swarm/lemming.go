@@ -337,6 +337,14 @@ type LifeLog struct {
 	Streamed           bool
 }
 
+// perLemmingFeedKey scopes cached per-lemming feeder rows by both plan name
+// and feeder name so multi-plan suites with colliding feeder names never
+// cross-contaminate rows across plans.
+type perLemmingFeedKey struct {
+	planName   string
+	feederName string
+}
+
 // Lemming is a stateful navigating HTTP agent with its own cookie jar and persona.
 type Lemming struct {
 	identity     Identity
@@ -358,22 +366,22 @@ type Lemming struct {
 
 	// Multi-target and multi-protocol single-owner state (owned exclusively by
 	// the Lemming.Run goroutine and closed in defer l.closeClients()).
-	targetCounter  *atomic.Int64
-	localTargetSeq int64
-	vars           *plan.VarStore
-	sharedVars     map[string]string            // read-only setup vars; immutable after publication (R1/C2)
-	feeds          map[string]map[string]string // per-lemming feeder row copies for current iteration
-	iterNum        int
-	mcpClient      *protocol.MCPClient
-	mcpTarget      string
-	wsClient       *protocol.WSClient
-	wsTarget       string
-	rpcWSClient    *protocol.JSONRPCClient
-	sseClient      *protocol.SSEClient
-	lastEventID    string
-	grpcClient     *protocol.GRPCClient
-	grpcTarget     string
-	grpcSeq        int64
+	targetCounter   *atomic.Int64
+	localTargetSeq  int64
+	vars            *plan.VarStore
+	sharedVars      map[string]string                       // read-only setup vars; immutable after publication (R1/C2)
+	feeds           map[string]map[string]string            // active feeder rows for current plan & iteration
+	perLemmingFeeds map[perLemmingFeedKey]map[string]string // per-lemming row cache scoped by (planName, feederName)
+	iterNum         int
+	mcpClient       *protocol.MCPClient
+	mcpTarget       string
+	wsClient        *protocol.WSClient
+	wsTarget        string
+	rpcWSClient     *protocol.JSONRPCClient
+	sseClient       *protocol.SSEClient
+	lastEventID     string
+	grpcClients     map[string]*protocol.GRPCClient // bounded by max(len(l.targets()), 1), closed in closeGRPC()
+	grpcSeq         int64
 }
 
 // NewLemming constructs a Lemming. client carries the lemming's private cookie jar
@@ -625,32 +633,47 @@ func (l *Lemming) seedSharedVars() {
 
 func (l *Lemming) bindFeeders(firstIter bool) error {
 	if l.assignedPlan == nil || len(l.assignedPlan.LoadedFeeders) == 0 {
+		l.feeds = nil
 		return nil
 	}
+	planName := l.assignedPlan.Name
 	names := make([]string, 0, len(l.assignedPlan.LoadedFeeders))
 	for name := range l.assignedPlan.LoadedFeeders {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	if l.feeds == nil {
-		l.feeds = make(map[string]map[string]string, len(names))
-	}
+	feeds := make(map[string]map[string]string, len(names))
 	for _, name := range names {
 		f := l.assignedPlan.LoadedFeeders[name]
 		if f == nil {
 			continue
 		}
-		if !firstIter && f.Mode() == plan.FeederModePerLemming {
-			if _, ok := l.feeds[name]; ok {
-				continue
+		if f.Mode() == plan.FeederModePerLemming {
+			key := perLemmingFeedKey{planName: planName, feederName: name}
+			if !firstIter {
+				if cached, ok := l.perLemmingFeeds[key]; ok {
+					feeds[name] = cached
+					continue
+				}
 			}
+			row, err := f.Next(l.identity.Number, l.rng)
+			if err != nil {
+				return err
+			}
+			if l.perLemmingFeeds == nil {
+				l.perLemmingFeeds = make(map[perLemmingFeedKey]map[string]string)
+			}
+			l.perLemmingFeeds[key] = row
+			feeds[name] = row
+			continue
 		}
 		row, err := f.Next(l.identity.Number, l.rng)
 		if err != nil {
 			return err
 		}
-		l.feeds[name] = row
+		feeds[name] = row
 	}
+	l.feeds = feeds
 	return nil
 }
 

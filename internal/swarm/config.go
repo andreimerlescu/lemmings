@@ -451,6 +451,9 @@ func (c *Config) Validate() error {
 		if cloned.MinVersion < tls.VersionTLS12 {
 			cloned.MinVersion = tls.VersionTLS12
 		}
+		if cloned.MinVersion == tls.VersionTLS12 && len(cloned.CipherSuites) == 0 {
+			cloned.CipherSuites = discovery.MinTLSConfig().CipherSuites
+		}
 		c.TLSConfig = cloned
 	}
 

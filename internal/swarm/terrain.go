@@ -206,8 +206,9 @@ func (t *Terrain) newClient() (*http.Client, *InspectingJar, error) {
 // NewHTTPTransport builds a hardened *http.Transport for connMode
 // (ConnModeReuse, ConnModeFresh, or ConnModeHTTP1) wired through
 // discovery.SafeDialContext and a cloned, verified *tls.Config.
-// InsecureSkipVerify is always forced false and MinVersion is clamped to at
-// least TLS 1.2 (S9).
+// InsecureSkipVerify is always forced false, MinVersion is clamped to at
+// least TLS 1.2, and modern AEAD CipherSuites are defaulted for TLS 1.2
+// when unset (S9).
 func NewHTTPTransport(connMode string, tlsCfg *tls.Config) *http.Transport {
 	mode := ConnModeReuse
 	if strings.TrimSpace(connMode) != "" {
@@ -219,6 +220,9 @@ func NewHTTPTransport(connMode string, tlsCfg *tls.Config) *http.Transport {
 		clientTLS.InsecureSkipVerify = false
 		if clientTLS.MinVersion < tls.VersionTLS12 {
 			clientTLS.MinVersion = tls.VersionTLS12
+		}
+		if clientTLS.MinVersion == tls.VersionTLS12 && len(clientTLS.CipherSuites) == 0 {
+			clientTLS.CipherSuites = discovery.MinTLSConfig().CipherSuites
 		}
 	}
 	tr := &http.Transport{

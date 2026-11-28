@@ -258,15 +258,20 @@ func (s *Swarm) runRateWorker(ctx, windowCtx context.Context, workerIdx int, job
 		jobStart := time.Now()
 		queueDelay := max(jobStart.Sub(job.scheduledAt), 0)
 
+		var executed bool
 		if s.cfg.Plan != nil && len(s.cfg.Plan.Plans) > 0 && ident.Role != RoleRogue {
-			s.executeRatePlanJob(ctx, lem, &ll, appendVisit, job, queueDelay)
+			executed = s.executeRatePlanJob(ctx, lem, &ll, appendVisit, job, queueDelay)
 		} else {
-			s.executeRateSingleJob(ctx, lem, &ll, appendVisit, job, queueDelay)
+			executed = s.executeRateSingleJob(ctx, lem, &ll, appendVisit, job, queueDelay)
 		}
 
 		s.metrics.RateActiveWorkers.Add(-1)
-		s.metrics.RateCompleted.Add(1)
-		completedAny = true
+		if executed {
+			s.metrics.RateCompleted.Add(1)
+			completedAny = true
+		} else {
+			s.metrics.RateDropped.Add(1)
+		}
 	}
 
 	if ctx.Err() != nil {
@@ -276,13 +281,21 @@ func (s *Swarm) runRateWorker(ctx, windowCtx context.Context, workerIdx int, job
 	ll.DiedAt = time.Now()
 	ll.Duration = ll.DiedAt.Sub(ll.BornAt)
 	ll.FinalCookieNames = lem.finalCookieNames()
-	if ll.Role == RolePlan && completedAny && ll.Error == nil && ll.FailedVisits == 0 && ll.CancelledVisits == 0 && ll.ExitReason != ExitCancelled {
+	if ll.Role == RolePlan &&
+		completedAny &&
+		ll.TotalVisits > 0 &&
+		ll.Error == nil &&
+		ll.FailedVisits == 0 &&
+		ll.CancelledVisits == 0 &&
+		ll.ExitReason != ExitCancelled &&
+		ll.ExitReason != ExitFeederExhausted &&
+		ll.ExitReason != ExitPlanFailed {
 		ll.PlanPassed = true
 	}
 
 	s.metrics.LemmingsAlive.Add(-1)
 	s.metrics.LemmingsCompleted.Add(1)
-	if completedAny {
+	if completedAny || ll.Error != nil {
 		s.metrics.recordDeath(&ll)
 	}
 	s.SendLifeLog(ll)
@@ -309,11 +322,11 @@ func (s *Swarm) executeRateSingleJob(
 	appendVisit func(Visit),
 	job rateJob,
 	queueDelay time.Duration,
-) {
+) bool {
 	lem.assignedPlan = nil
 	target, _, _, ok := lem.next(ll.TotalVisits)
 	if !ok {
-		return
+		return false
 	}
 	visit, links, rawBody, headers, contentType := lem.hitStep(ctx, target, nil, 0)
 	stampCoordinatedOmission(&visit, job.scheduledAt, queueDelay)
@@ -323,6 +336,7 @@ func (s *Swarm) executeRateSingleJob(
 		lem.submitForensics(ll, &visit, nil, rawBody, headers, contentType)
 	}
 	appendVisit(visit)
+	return true
 }
 
 func (s *Swarm) executeRatePlanJob(
@@ -332,10 +346,10 @@ func (s *Swarm) executeRatePlanJob(
 	appendVisit func(Visit),
 	job rateJob,
 	queueDelay time.Duration,
-) {
+) bool {
 	p := s.cfg.Plan.Pick(job.seq)
 	if p == nil {
-		return
+		return false
 	}
 	lem.assignedPlan = p
 	lem.identity.PlanName = p.Name
@@ -345,6 +359,8 @@ func (s *Swarm) executeRatePlanJob(
 	if len(s.setupVars) > 0 {
 		lem.sharedVars = s.setupVars[p.Name]
 		lem.seedSharedVars()
+	} else {
+		lem.sharedVars = nil
 	}
 	if err := lem.bindFeeders(lem.iterNum == 1); err != nil {
 		if errors.Is(err, plan.ErrFeederExhausted) {
@@ -353,10 +369,11 @@ func (s *Swarm) executeRatePlanJob(
 			ll.Error = err
 			ll.ExitReason = ExitPlanFailed
 		}
-		return
+		return false
 	}
 
 	firstStep := true
+	executed := false
 	for i := range p.Items {
 		if ctx.Err() != nil {
 			break
@@ -369,6 +386,7 @@ func (s *Swarm) executeRatePlanJob(
 			appendVisit(visit)
 			continue
 		}
+		executed = true
 		if firstStep {
 			stampCoordinatedOmission(&visit, job.scheduledAt, queueDelay)
 			firstStep = false
@@ -394,6 +412,7 @@ func (s *Swarm) executeRatePlanJob(
 			}
 		}
 	}
+	return executed
 }
 
 func stampCoordinatedOmission(v *Visit, scheduledAt time.Time, queueDelay time.Duration) {

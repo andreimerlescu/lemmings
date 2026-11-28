@@ -1845,3 +1845,314 @@ plan:
 		t.Errorf("gRPC TLS VisitComplete events = %d, want 6", tlsEvents)
 	}
 }
+
+type countingListener struct {
+	net.Listener
+	accepts atomic.Int64
+}
+
+func (l *countingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == nil {
+		l.accepts.Add(1)
+	}
+	return c, err
+}
+
+func startCountingSwarmTestGRPCServer(
+	t *testing.T,
+	backend string,
+) (addr string, tcpAccepts *atomic.Int64, reflectCalls *atomic.Int64, methodHits *sync.Map) {
+	t.Helper()
+
+	catalogFile := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("swarmdemo/rr_catalog.proto"),
+		Package: proto.String("swarmdemo"),
+		Syntax:  proto.String("proto3"),
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name: proto.String("ItemReq"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{
+						Name:     proto.String("id"),
+						Number:   proto.Int32(1),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						JsonName: proto.String("id"),
+					},
+				},
+			},
+			{
+				Name: proto.String("ItemResp"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{
+						Name:     proto.String("id"),
+						Number:   proto.Int32(1),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						JsonName: proto.String("id"),
+					},
+					{
+						Name:     proto.String("value"),
+						Number:   proto.Int32(2),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						JsonName: proto.String("value"),
+					},
+				},
+			},
+		},
+		Service: []*descriptorpb.ServiceDescriptorProto{
+			{
+				Name: proto.String("Catalog"),
+				Method: []*descriptorpb.MethodDescriptorProto{
+					{
+						Name:       proto.String("GetItem"),
+						InputType:  proto.String(".swarmdemo.ItemReq"),
+						OutputType: proto.String(".swarmdemo.ItemResp"),
+					},
+				},
+			},
+		},
+	}
+
+	files, err := protodesc.NewFiles(&descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{catalogFile},
+	})
+	if err != nil {
+		t.Fatalf("protodesc.NewFiles: %v", err)
+	}
+	reqDesc := mustFindMessage(t, files, "swarmdemo.ItemReq")
+	respDesc := mustFindMessage(t, files, "swarmdemo.ItemResp")
+
+	hits := &sync.Map{}
+	incHit := func(op string) {
+		v, _ := hits.LoadOrStore(op, new(atomic.Int64))
+		v.(*atomic.Int64).Add(1)
+	}
+	reflCount := &atomic.Int64{}
+
+	unaryHandler := func(_ any, ctx context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+		incHit("GetItem")
+		req := dynamicpb.NewMessage(reqDesc)
+		if err := dec(req); err != nil {
+			return nil, err
+		}
+		_ = grpc.SetHeader(ctx, metadata.Pairs("x-served-by", backend))
+		id := req.Get(reqDesc.Fields().ByName("id")).String()
+		resp := dynamicpb.NewMessage(respDesc)
+		resp.Set(respDesc.Fields().ByName("id"), protoreflect.ValueOfString(id))
+		resp.Set(respDesc.Fields().ByName("value"), protoreflect.ValueOfString(backend+":"+id))
+		return resp, nil
+	}
+
+	svcDesc := grpc.ServiceDesc{
+		ServiceName: "swarmdemo.Catalog",
+		HandlerType: (*swarmCatalogIface)(nil),
+		Methods: []grpc.MethodDesc{
+			{MethodName: "GetItem", Handler: unaryHandler},
+		},
+		Metadata: "swarmdemo/rr_catalog.proto",
+	}
+
+	srv := grpc.NewServer(grpc.StreamInterceptor(func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if strings.Contains(info.FullMethod, "ServerReflection") {
+			reflCount.Add(1)
+		}
+		return handler(srv, ss)
+	}))
+	srv.RegisterService(&svcDesc, &swarmCatalogImpl{})
+
+	reflOpts := reflection.ServerOptions{
+		Services:           srv,
+		DescriptorResolver: swarmGRPCResolver{primary: files},
+	}
+	grpc_reflection_v1.RegisterServerReflectionServer(srv, reflection.NewServerV1(reflOpts))
+	grpc_reflection_v1alpha.RegisterServerReflectionServer(srv, reflection.NewServer(reflOpts))
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	ln := &countingListener{Listener: rawLn}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_ = srv.Serve(ln)
+	})
+	t.Cleanup(func() {
+		srv.Stop()
+		wg.Wait()
+	})
+	return ln.Addr().String(), &ln.accepts, reflCount, hits
+}
+
+func TestSwarm_GRPC_MultiTargetRoundRobin_ReusesClientsAndReflection(t *testing.T) {
+	addrA, acceptsA, reflA, hitsA := startCountingSwarmTestGRPCServer(t, "grpc-rr-a")
+	addrB, acceptsB, reflB, hitsB := startCountingSwarmTestGRPCServer(t, "grpc-rr-b")
+
+	targetA := "grpc://" + addrA
+	targetB := "grpc://" + addrB
+
+	sink := &sliceLifeSink{}
+	cfg := DefaultConfig()
+	cfg.Hit = targetA + "," + targetB
+	cfg.TargetStrategy = TargetStrategyRoundRobin
+	cfg.GRPCPlaintext = true
+	cfg.GRPCMethod = "swarmdemo.Catalog/GetItem" // explicit method -> GRPCWorkload == nil -> lazy per-client reflection
+	cfg.GRPCBody = `{"id":"rr-1"}`
+	cfg.LBHeaders = []string{"X-Served-By"}
+	cfg.Terrain = 1
+	cfg.Pack = 1
+	cfg.Limit = 1
+	cfg.MaxPages = 6
+	cfg.Until = 5 * time.Second
+
+	sw, err := New(t.Context(), cfg, Options{LifeSink: sink})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if sw.GRPCWorkload() != nil {
+		t.Fatalf("expected nil GRPCWorkload when explicit -grpc-method is set")
+	}
+	if err := sw.Run(t.Context()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if sw.Metrics().TotalVisits.Load() != 6 || sw.Metrics().FailedVisits.Load() != 0 {
+		t.Fatalf("TotalVisits=%d FailedVisits=%d, want 6 and 0",
+			sw.Metrics().TotalVisits.Load(), sw.Metrics().FailedVisits.Load())
+	}
+
+	gotA, _ := hitsA.Load("GetItem")
+	gotB, _ := hitsB.Load("GetItem")
+	if gotA == nil || gotB == nil || gotA.(*atomic.Int64).Load() != 3 || gotB.(*atomic.Int64).Load() != 3 {
+		t.Fatalf("GetItem hits: A=%v B=%v, want 3 and 3", gotA, gotB)
+	}
+	if acceptsA.Load() != 1 || acceptsB.Load() != 1 {
+		t.Errorf("TCP accepts: A=%d B=%d, want 1 and 1 (connections must be reused across round-robin calls)",
+			acceptsA.Load(), acceptsB.Load())
+	}
+	if reflA.Load() != 1 || reflB.Load() != 1 {
+		t.Errorf("ServerReflection calls: A=%d B=%d, want 1 and 1 (reflection registry must be reused per target)",
+			reflA.Load(), reflB.Load())
+	}
+
+	backends := map[string]int{}
+	for _, ll := range sink.snapshot() {
+		for _, v := range ll.Visits {
+			backends[v.Backend]++
+		}
+	}
+	if backends["grpc-rr-a"] != 3 || backends["grpc-rr-b"] != 3 {
+		t.Errorf("visit backends = %v, want grpc-rr-a:3 grpc-rr-b:3", backends)
+	}
+
+	// Verify per-lemming cache reuse, R3 bound by len(l.targets()), and closeGRPC cleanup.
+	lemCfg := DefaultConfig()
+	lemCfg.Hit = targetA + "," + targetB
+	lemCfg.Targets = []string{targetA, targetB}
+	lemCfg.GRPCPlaintext = true
+	lem := NewLemming(1, 0, 0, lemCfg, nil, nil, nil, nil, nil, nil)
+	defer lem.closeClients()
+
+	cA1, err := lem.ensureGRPCClient(targetA)
+	if err != nil {
+		t.Fatalf("ensureGRPCClient(A): %v", err)
+	}
+	cB1, err := lem.ensureGRPCClient(targetB)
+	if err != nil {
+		t.Fatalf("ensureGRPCClient(B): %v", err)
+	}
+	cA2, err := lem.ensureGRPCClient(targetA)
+	if err != nil {
+		t.Fatalf("ensureGRPCClient(A second): %v", err)
+	}
+	cB2, err := lem.ensureGRPCClient(targetB)
+	if err != nil {
+		t.Fatalf("ensureGRPCClient(B second): %v", err)
+	}
+	if cA1 != cA2 || cB1 != cB2 {
+		t.Errorf("expected cached GRPCClient reuse for both targets")
+	}
+	if len(lem.grpcClients) != 2 {
+		t.Errorf("len(grpcClients) = %d, want 2", len(lem.grpcClients))
+	}
+
+	// Inserting a target beyond len(l.targets()) enforces the R3 cache bound.
+	if _, err := lem.ensureGRPCClient("grpc://127.0.0.1:59999"); err != nil {
+		t.Fatalf("ensureGRPCClient(3rd): %v", err)
+	}
+	if len(lem.grpcClients) > len(lem.targets()) {
+		t.Errorf("grpcClients exceeded R3 bound: len=%d > targets=%d", len(lem.grpcClients), len(lem.targets()))
+	}
+
+	lem.closeGRPC()
+	if len(lem.grpcClients) != 0 || lem.grpcClients != nil {
+		t.Errorf("closeGRPC did not clear grpcClients cache: %v", lem.grpcClients)
+	}
+}
+
+func TestInterpolateStep_GRPCMetadataRejectsWhitespace(t *testing.T) {
+	t.Parallel()
+
+	badKeys := []struct {
+		name string
+		val  string
+	}{
+		{"embedded ASCII space", "x-bad key"},
+		{"embedded tab", "x-bad\tkey"},
+		{"unicode non-breaking space", "x-bad\u00a0key"},
+		{"leading space", " x-lead"},
+		{"trailing space", "x-trail "},
+		{"empty key", ""},
+		{"whitespace-only key", "   "},
+		{"pseudo header", ":authority"},
+		{"host override", "Host"},
+		{"CRLF injection", "x-bad\r\nkey"},
+	}
+
+	for _, tc := range badKeys {
+		t.Run(tc.name, func(t *testing.T) {
+			lem := NewLemming(1, 0, 0, DefaultConfig(), nil, nil, nil, nil, nil, nil)
+			evalCtx := lem.evalContext(1)
+			evalCtx.Feeds = map[string]map[string]string{
+				"src": {"md_key": tc.val},
+			}
+			step := &plan.PlanItem{
+				Name:       "grpc-md",
+				GRPCMethod: "swarmdemo.Catalog/GetItem",
+				GRPCMetadata: []plan.PlanHeader{
+					{Key: "{{feed.src.md_key}}", Value: "ok-val"},
+				},
+			}
+			if _, err := lem.interpolateStep(step, evalCtx); err == nil {
+				t.Errorf("interpolateStep accepted invalid grpc-metadata key %q, want error", tc.val)
+			}
+		})
+	}
+
+	t.Run("accepts valid interpolated metadata key and value", func(t *testing.T) {
+		lem := NewLemming(1, 0, 0, DefaultConfig(), nil, nil, nil, nil, nil, nil)
+		if err := lem.vars.Set("md_key", "x-trace-id"); err != nil {
+			t.Fatalf("vars.Set key: %v", err)
+		}
+		if err := lem.vars.Set("md_val", "trace-42"); err != nil {
+			t.Fatalf("vars.Set val: %v", err)
+		}
+		step := &plan.PlanItem{
+			Name:       "grpc-md-ok",
+			GRPCMethod: "swarmdemo.Catalog/GetItem",
+			GRPCMetadata: []plan.PlanHeader{
+				{Key: "{{md_key}}", Value: "{{md_val}}"},
+			},
+		}
+		out, err := lem.interpolateStep(step, lem.evalContext(1))
+		if err != nil {
+			t.Fatalf("interpolateStep unexpected error: %v", err)
+		}
+		if len(out.GRPCMetadata) != 1 || out.GRPCMetadata[0].Key != "x-trace-id" || out.GRPCMetadata[0].Value != "trace-42" {
+			t.Errorf("GRPCMetadata = %+v, want [{Key:x-trace-id Value:trace-42}]", out.GRPCMetadata)
+		}
+	})
+}

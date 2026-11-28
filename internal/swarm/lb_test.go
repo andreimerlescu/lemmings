@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -572,12 +573,35 @@ func TestNewHTTPTransport_TLSConfigHardeningAndMTLSTelemetry(t *testing.T) {
 		if tr.TLSClientConfig.MinVersion != tls.VersionTLS12 {
 			t.Errorf("MinVersion = %x, want TLS 1.2", tr.TLSClientConfig.MinVersion)
 		}
+		if wantSuites := discovery.MinTLSConfig().CipherSuites; !slices.Equal(tr.TLSClientConfig.CipherSuites, wantSuites) {
+			t.Errorf("TLS 1.2 CipherSuites = %v, want MinTLSConfig suites %v", tr.TLSClientConfig.CipherSuites, wantSuites)
+		}
 		if tr.TLSClientConfig.ServerName != "edge.example.test" {
 			t.Errorf("ServerName = %q, want edge.example.test", tr.TLSClientConfig.ServerName)
 		}
+
+		// Caller-supplied TLS 1.2 config with explicit CipherSuites preserves them.
+		customSuites := []uint16{tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384}
+		trCustom := NewHTTPTransport(ConnModeReuse, &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			CipherSuites: customSuites,
+		})
+		if !slices.Equal(trCustom.TLSClientConfig.CipherSuites, customSuites) {
+			t.Errorf("custom CipherSuites = %v, want %v", trCustom.TLSClientConfig.CipherSuites, customSuites)
+		}
+
+		// Caller-supplied TLS 1.3 config keeps CipherSuites empty.
+		tr13 := NewHTTPTransport(ConnModeReuse, &tls.Config{MinVersion: tls.VersionTLS13})
+		if len(tr13.TLSClientConfig.CipherSuites) != 0 {
+			t.Errorf("TLS 1.3 CipherSuites = %v, want empty", tr13.TLSClientConfig.CipherSuites)
+		}
+
 		trNil := NewHTTPTransport(ConnModeHTTP1, nil)
 		if trNil.TLSClientConfig == nil || trNil.TLSClientConfig.MinVersion != tls.VersionTLS12 {
 			t.Errorf("nil tlsCfg should default to MinTLSConfig, got %+v", trNil.TLSClientConfig)
+		}
+		if wantSuites := discovery.MinTLSConfig().CipherSuites; !slices.Equal(trNil.TLSClientConfig.CipherSuites, wantSuites) {
+			t.Errorf("nil tlsCfg CipherSuites = %v, want MinTLSConfig suites %v", trNil.TLSClientConfig.CipherSuites, wantSuites)
 		}
 	})
 

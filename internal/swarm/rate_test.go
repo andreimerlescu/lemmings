@@ -8,13 +8,17 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/andreimerlescu/lemmings/v2/internal/discovery"
 	"github.com/andreimerlescu/lemmings/v2/internal/events"
 	"github.com/andreimerlescu/lemmings/v2/internal/plan"
 )
@@ -165,6 +169,9 @@ func TestConfig_Validate_RateAndTLS(t *testing.T) {
 		if c.TLSConfig.MinVersion != tls.VersionTLS12 {
 			t.Errorf("MinVersion = %x, want TLS 1.2 (%x)", c.TLSConfig.MinVersion, tls.VersionTLS12)
 		}
+		if wantSuites := discovery.MinTLSConfig().CipherSuites; !slices.Equal(c.TLSConfig.CipherSuites, wantSuites) {
+			t.Errorf("TLS 1.2 CipherSuites = %v, want MinTLSConfig suites %v", c.TLSConfig.CipherSuites, wantSuites)
+		}
 		if c.TLSConfig.ServerName != "api.example.test" {
 			t.Errorf("ServerName = %q, want api.example.test", c.TLSConfig.ServerName)
 		}
@@ -176,6 +183,30 @@ func TestConfig_Validate_RateAndTLS(t *testing.T) {
 		callerTLS.ServerName = "mutated.example.test"
 		if c.TLSConfig.ServerName != "api.example.test" {
 			t.Errorf("caller mutation leaked into c.TLSConfig: %q", c.TLSConfig.ServerName)
+		}
+
+		// Explicit TLS 1.2 CipherSuites provided by caller are preserved.
+		customSuites := []uint16{tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384}
+		cCustom := base()
+		cCustom.TLSConfig = &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			CipherSuites: customSuites,
+		}
+		if err := cCustom.Validate(); err != nil {
+			t.Fatalf("Validate(custom suites): %v", err)
+		}
+		if !slices.Equal(cCustom.TLSConfig.CipherSuites, customSuites) {
+			t.Errorf("custom CipherSuites = %v, want %v", cCustom.TLSConfig.CipherSuites, customSuites)
+		}
+
+		// TLS 1.3 configs do not populate TLS 1.2 CipherSuites.
+		cTLS13 := base()
+		cTLS13.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS13}
+		if err := cTLS13.Validate(); err != nil {
+			t.Fatalf("Validate(TLS 1.3): %v", err)
+		}
+		if len(cTLS13.TLSConfig.CipherSuites) != 0 {
+			t.Errorf("TLS 1.3 CipherSuites = %v, want empty", cTLS13.TLSConfig.CipherSuites)
 		}
 	})
 
@@ -654,4 +685,370 @@ teardown:
 			t.Errorf("FailedVisits = %d, want 0", sw.Metrics().FailedVisits.Load())
 		}
 	})
+}
+
+func TestRateMode_FeederExhaustionAndPlanPassedContract(t *testing.T) {
+	t.Run("exhausted unique feeder counts dropped arrivals and never marks PlanPassed", func(t *testing.T) {
+		var (
+			mu     sync.Mutex
+			emails []string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			emails = append(emails, r.URL.Query().Get("email"))
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"ok":true}`)
+		}))
+		defer srv.Close()
+
+		dir := t.TempDir()
+		csvPath := filepath.Join(dir, "users.csv")
+		if err := os.WriteFile(csvPath, []byte("email\na@example.test\nb@example.test\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		planPath := filepath.Join(dir, "unique.yaml")
+		planYAML := `
+name: unique-rate
+feeders:
+  - name: users
+    file: users.csv
+    mode: unique
+plan:
+  - name: register
+    path: /register?email={{feed.users.email}}
+    want-status: 200
+`
+		if err := os.WriteFile(planPath, []byte(planYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		sink := &sliceLifeSink{}
+		cfg := DefaultConfig()
+		cfg.Hit = srv.URL + "/"
+		cfg.PlanFile = planPath
+		cfg.RogueRate = 0
+		cfg.Rate = 500
+		cfg.RateMaxWorkers = 4
+		cfg.MaxPages = 10
+		cfg.Until = 5 * time.Second
+
+		sw, err := New(t.Context(), cfg, Options{
+			LifeSink: sink,
+			Pool:     &discovery.URLPool{Origin: srv.URL, URLs: []string{srv.URL + "/"}},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := sw.Run(t.Context()); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+
+		m := sw.Metrics()
+		sched := m.RateScheduled.Load()
+		comp := m.RateCompleted.Load()
+		dropped := m.RateDropped.Load()
+
+		if sched != 10 {
+			t.Errorf("RateScheduled = %d, want 10", sched)
+		}
+		if comp != 2 {
+			t.Errorf("RateCompleted = %d, want 2 (only jobs that executed requests)", comp)
+		}
+		if dropped != 8 {
+			t.Errorf("RateDropped = %d, want 8 (exhausted feeder arrivals must count as dropped)", dropped)
+		}
+		if comp+dropped != sched {
+			t.Errorf("conservation violated: completed(%d) + dropped(%d) != scheduled(%d)", comp, dropped, sched)
+		}
+		if got := m.TotalVisits.Load(); got != 2 {
+			t.Errorf("TotalVisits = %d, want 2", got)
+		}
+		if got := m.FailedVisits.Load(); got != 0 {
+			t.Errorf("FailedVisits = %d, want 0", got)
+		}
+		if got := m.PlanLemmingsFailed.Load(); got != 0 {
+			t.Errorf("PlanLemmingsFailed = %d, want 0 (ExitFeederExhausted is not a failure)", got)
+		}
+
+		mu.Lock()
+		gotEmails := slices.Clone(emails)
+		mu.Unlock()
+		slices.Sort(gotEmails)
+		if !slices.Equal(gotEmails, []string{"a@example.test", "b@example.test"}) {
+			t.Errorf("emails = %v, want [a@example.test b@example.test]", gotEmails)
+		}
+
+		for _, ll := range sink.snapshot() {
+			if ll.TotalVisits == 0 && ll.PlanPassed {
+				t.Errorf("zero-visit worker #%d (exit=%q) must never have PlanPassed=true", ll.Identity.Number, ll.ExitReason)
+			}
+			if ll.ExitReason == ExitFeederExhausted && ll.PlanPassed {
+				t.Errorf("exhausted worker #%d (visits=%d) must have PlanPassed=false", ll.Identity.Number, ll.TotalVisits)
+			}
+		}
+	})
+
+	t.Run("zero-visit exhausted worker records RateDropped and PlanPassed=false", func(t *testing.T) {
+		var hits atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		dir := t.TempDir()
+		csvPath := filepath.Join(dir, "one.csv")
+		if err := os.WriteFile(csvPath, []byte("email\nonly@example.test\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		planPath := filepath.Join(dir, "one.yaml")
+		planYAML := `
+name: pre-exhausted-rate
+feeders:
+  - name: users
+    file: one.csv
+    mode: unique
+plan:
+  - name: register
+    path: /register?email={{feed.users.email}}
+    want-status: 200
+`
+		if err := os.WriteFile(planPath, []byte(planYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		suite, err := plan.LoadSuite(planPath, srv.URL+"/", 10)
+		if err != nil {
+			t.Fatalf("LoadSuite: %v", err)
+		}
+		// Exhaust the single unique row before starting the rate worker so every
+		// arrival fails bindFeeders with plan.ErrFeederExhausted.
+		if _, err := suite.Plans[0].LoadedFeeders["users"].Next(1, nil); err != nil {
+			t.Fatalf("pre-exhaust Next: %v", err)
+		}
+
+		sink := &sliceLifeSink{}
+		cfg := DefaultConfig()
+		cfg.Hit = srv.URL + "/"
+		cfg.Plan = suite
+		cfg.RogueRate = 0
+		cfg.Rate = 500
+		cfg.RateMaxWorkers = 1
+		cfg.MaxPages = 3
+		cfg.Until = 5 * time.Second
+
+		sw, err := New(t.Context(), cfg, Options{
+			LifeSink: sink,
+			Pool:     &discovery.URLPool{Origin: srv.URL, URLs: []string{srv.URL + "/"}},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := sw.Run(t.Context()); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+
+		m := sw.Metrics()
+		if hits.Load() != 0 {
+			t.Errorf("server hits = %d, want 0", hits.Load())
+		}
+		if m.RateScheduled.Load() != 3 || m.RateCompleted.Load() != 0 || m.RateDropped.Load() != 3 {
+			t.Errorf("rate counters: sched=%d comp=%d dropped=%d, want 3/0/3",
+				m.RateScheduled.Load(), m.RateCompleted.Load(), m.RateDropped.Load())
+		}
+		if m.PlanLemmingsPassed.Load() != 0 || m.PlanLemmingsFailed.Load() != 0 {
+			t.Errorf("PlanLemmingsPassed=%d PlanLemmingsFailed=%d, want 0 and 0",
+				m.PlanLemmingsPassed.Load(), m.PlanLemmingsFailed.Load())
+		}
+		logs := sink.snapshot()
+		if len(logs) != 1 {
+			t.Fatalf("expected 1 LifeLog, got %d", len(logs))
+		}
+		ll := logs[0]
+		if ll.TotalVisits != 0 || ll.ExitReason != ExitFeederExhausted || ll.PlanPassed {
+			t.Errorf("zero-visit exhausted LifeLog: visits=%d exit=%q passed=%v, want 0/%q/false",
+				ll.TotalVisits, ll.ExitReason, ll.PlanPassed, ExitFeederExhausted)
+		}
+	})
+
+	t.Run("all-skipped plan job counts as dropped and never marks PlanPassed", func(t *testing.T) {
+		var hits atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		yamlDoc := `
+name: skipped-only
+plan:
+  - name: never-runs
+    path: /never
+    if: "lemming_num == 0"
+`
+		plans, err := plan.ParsePlanYAML(strings.NewReader(yamlDoc), "skipped-only", srv.URL, 10)
+		if err != nil {
+			t.Fatalf("ParsePlanYAML: %v", err)
+		}
+		suite, err := plan.NewSuite(plans)
+		if err != nil {
+			t.Fatalf("NewSuite: %v", err)
+		}
+
+		sink := &sliceLifeSink{}
+		cfg := DefaultConfig()
+		cfg.Hit = srv.URL + "/"
+		cfg.Plan = suite
+		cfg.RogueRate = 0
+		cfg.Rate = 500
+		cfg.RateMaxWorkers = 2
+		cfg.MaxPages = 4
+		cfg.Until = 5 * time.Second
+
+		sw, err := New(t.Context(), cfg, Options{
+			LifeSink: sink,
+			Pool:     &discovery.URLPool{Origin: srv.URL, URLs: []string{srv.URL + "/"}},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := sw.Run(t.Context()); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+
+		m := sw.Metrics()
+		if hits.Load() != 0 {
+			t.Errorf("server hits = %d, want 0", hits.Load())
+		}
+		if m.RateScheduled.Load() != 4 || m.RateCompleted.Load() != 0 || m.RateDropped.Load() != 4 {
+			t.Errorf("rate counters: sched=%d comp=%d dropped=%d, want 4/0/4",
+				m.RateScheduled.Load(), m.RateCompleted.Load(), m.RateDropped.Load())
+		}
+		if m.PlanLemmingsPassed.Load() != 0 {
+			t.Errorf("PlanLemmingsPassed = %d, want 0", m.PlanLemmingsPassed.Load())
+		}
+		for _, ll := range sink.snapshot() {
+			if ll.PlanPassed {
+				t.Errorf("worker #%d with 0 visits must not have PlanPassed=true", ll.Identity.Number)
+			}
+		}
+	})
+}
+
+func TestRateMode_MultiPlanPerLemmingFeederIsolation(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		seenA []string
+		seenB []string
+		seenC int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		switch r.URL.Path {
+		case "/plan-a":
+			seenA = append(seenA, r.URL.Query().Get("user"))
+		case "/plan-b":
+			seenB = append(seenB, r.URL.Query().Get("user"))
+		case "/plan-c":
+			seenC++
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"ok":true}`)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "users_a.csv"), []byte("email\nalpha1@a.test\nalpha2@a.test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "users_b.csv"), []byte("email\nbeta1@b.test\nbeta2@b.test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Multi-plan YAML suite: plan-a and plan-b both define a per-lemming
+	// feeder named "users" pointing at different CSV files; plan-c has no feeders.
+	suitePath := filepath.Join(dir, "multi.yaml")
+	suiteYAML := `
+plans:
+  - name: plan-a
+    weight: 1
+    feeders:
+      - name: users
+        file: users_a.csv
+        mode: per-lemming
+    plan:
+      - name: hit-a
+        path: /plan-a?user={{feed.users.email}}
+        want-status: 200
+  - name: plan-b
+    weight: 1
+    feeders:
+      - name: users
+        file: users_b.csv
+        mode: per-lemming
+    plan:
+      - name: hit-b
+        path: /plan-b?user={{feed.users.email}}
+        want-status: 200
+  - name: plan-c
+    weight: 1
+    plan:
+      - name: hit-c
+        path: /plan-c?n={{lemming_num}}
+        want-status: 200
+`
+	if err := os.WriteFile(suitePath, []byte(suiteYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.Hit = srv.URL + "/"
+	cfg.PlanFile = suitePath
+	cfg.RogueRate = 0
+	cfg.Rate = 500
+	cfg.RateMaxWorkers = 1 // single worker switches across plan-a -> plan-b -> plan-c repeatedly
+	cfg.MaxPages = 9       // exact 3 jobs per plan
+	cfg.Until = 5 * time.Second
+
+	sw, err := New(t.Context(), cfg, Options{
+		Pool: &discovery.URLPool{Origin: srv.URL, URLs: []string{srv.URL + "/"}},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := sw.Run(t.Context()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	m := sw.Metrics()
+	if m.RateScheduled.Load() != 9 || m.RateCompleted.Load() != 9 || m.RateDropped.Load() != 0 {
+		t.Errorf("rate counters: sched=%d comp=%d dropped=%d, want 9/9/0",
+			m.RateScheduled.Load(), m.RateCompleted.Load(), m.RateDropped.Load())
+	}
+	if m.FailedVisits.Load() != 0 || m.PlanLemmingsPassed.Load() != 1 {
+		t.Errorf("FailedVisits=%d PlanLemmingsPassed=%d, want 0 and 1",
+			m.FailedVisits.Load(), m.PlanLemmingsPassed.Load())
+	}
+
+	mu.Lock()
+	gotA := slices.Clone(seenA)
+	gotB := slices.Clone(seenB)
+	gotC := seenC
+	mu.Unlock()
+
+	if len(gotA) != 3 || len(gotB) != 3 || gotC != 3 {
+		t.Fatalf("plan hit counts: A=%d B=%d C=%d, want 3/3/3", len(gotA), len(gotB), gotC)
+	}
+	for i, email := range gotA {
+		if email != "alpha1@a.test" {
+			t.Errorf("plan-a hit[%d] got user=%q, want alpha1@a.test (cross-plan feeder contamination)", i, email)
+		}
+	}
+	for i, email := range gotB {
+		if email != "beta1@b.test" {
+			t.Errorf("plan-b hit[%d] got user=%q, want beta1@b.test (cross-plan feeder contamination)", i, email)
+		}
+	}
 }

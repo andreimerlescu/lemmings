@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/andreimerlescu/lemmings/v2/internal/discovery"
 	"github.com/andreimerlescu/lemmings/v2/internal/plan"
@@ -172,10 +173,21 @@ func (l *Lemming) closeClients() {
 }
 
 func (l *Lemming) closeGRPC() {
-	if l.grpcClient != nil {
-		_ = l.grpcClient.Close()
-		l.grpcClient = nil
-		l.grpcTarget = ""
+	for target, client := range l.grpcClients {
+		if client != nil {
+			_ = client.Close()
+		}
+		delete(l.grpcClients, target)
+	}
+	l.grpcClients = nil
+}
+
+func (l *Lemming) closeGRPCTarget(targetURL string) {
+	if client, ok := l.grpcClients[targetURL]; ok {
+		if client != nil {
+			_ = client.Close()
+		}
+		delete(l.grpcClients, targetURL)
 	}
 }
 
@@ -376,7 +388,13 @@ func (l *Lemming) interpolateStep(step *plan.PlanItem, evalCtx *plan.EvalContext
 			if strings.ContainsAny(k, "\r\n\x00") || strings.ContainsAny(v, "\r\n\x00") {
 				return nil, fmt.Errorf("interpolated grpc-metadata %q contains forbidden control characters", k)
 			}
-			if strings.HasPrefix(strings.TrimSpace(k), ":") || strings.EqualFold(strings.TrimSpace(k), "host") {
+			if strings.TrimSpace(k) == "" {
+				return nil, fmt.Errorf("interpolated grpc-metadata[%d] key must not be empty", i)
+			}
+			if strings.IndexFunc(k, unicode.IsSpace) >= 0 {
+				return nil, fmt.Errorf("interpolated grpc-metadata[%d] key %q contains forbidden whitespace", i, k)
+			}
+			if strings.HasPrefix(k, ":") || strings.EqualFold(k, "host") {
 				return nil, fmt.Errorf("interpolated grpc-metadata key %q is forbidden", k)
 			}
 			mds[i] = plan.PlanHeader{Key: k, Value: v}
@@ -945,12 +963,9 @@ func (l *Lemming) hitSSE(ctx context.Context, targetURL string, step *plan.PlanI
 	return visit, nil, out.Body, out.Headers, out.ContentType
 }
 
-func (l *Lemming) ensureGRPCClient(targetURL string) error {
-	if l.grpcClient != nil && l.grpcTarget == targetURL {
-		return nil
-	}
-	if l.grpcClient != nil {
-		l.closeGRPC()
+func (l *Lemming) ensureGRPCClient(targetURL string) (*protocol.GRPCClient, error) {
+	if client, ok := l.grpcClients[targetURL]; ok && client != nil {
+		return client, nil
 	}
 	var reg *protoregistry.Files
 	if l.cfg.GRPCWorkload != nil {
@@ -963,11 +978,19 @@ func (l *Lemming) ensureGRPCClient(targetURL string) error {
 		Registry:  reg,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	l.grpcClient = client
-	l.grpcTarget = targetURL
-	return nil
+	maxClients := max(len(l.targets()), 1)
+	if l.grpcClients == nil {
+		l.grpcClients = make(map[string]*protocol.GRPCClient, maxClients)
+	}
+	if len(l.grpcClients) >= maxClients {
+		// Defensive R3 bound: never cache more gRPC clients than configured targets.
+		l.closeGRPC()
+		l.grpcClients = make(map[string]*protocol.GRPCClient, maxClients)
+	}
+	l.grpcClients[targetURL] = client
+	return client, nil
 }
 
 func grpcExtraMetadata(step *plan.PlanItem) []secrets.Header {
@@ -978,7 +1001,7 @@ func grpcExtraMetadata(step *plan.PlanItem) []secrets.Header {
 	appendPairs := func(pairs []plan.PlanHeader) {
 		for _, h := range pairs {
 			key := strings.TrimSpace(h.Key)
-			if key == "" || strings.EqualFold(key, "Host") || strings.HasPrefix(key, ":") {
+			if key == "" || strings.IndexFunc(key, unicode.IsSpace) >= 0 || strings.EqualFold(key, "Host") || strings.HasPrefix(key, ":") {
 				continue
 			}
 			meta = append(meta, secrets.Header{
@@ -1063,7 +1086,8 @@ func (l *Lemming) executeGRPC(ctx context.Context, targetURL string, step *plan.
 	}
 	visit.Operation = "grpc:" + strings.TrimPrefix(fullMethod, "/")
 
-	if err := l.ensureGRPCClient(targetURL); err != nil {
+	client, err := l.ensureGRPCClient(targetURL)
+	if err != nil {
 		visit.Error = err
 		visit.ErrorKind = ErrorKind(err)
 		visit.Failed = true
@@ -1073,9 +1097,9 @@ func (l *Lemming) executeGRPC(ctx context.Context, targetURL string, step *plan.
 		return visit, nil, nil, nil, ""
 	}
 
-	out := l.grpcClient.Call(ctx, fullMethod, jsonBody, grpcExtraMetadata(step))
+	out := client.Call(ctx, fullMethod, jsonBody, grpcExtraMetadata(step))
 	if errors.Is(out.Err, protocol.ErrClientClosed) {
-		l.closeGRPC()
+		l.closeGRPCTarget(targetURL)
 	}
 
 	applyOutcomeToVisit(&visit, out, start, ctx)
