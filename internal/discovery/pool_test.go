@@ -2,6 +2,7 @@ package discovery
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -769,5 +770,53 @@ func TestBuildURLPool_NormalNonConcertHydratesParallelWithChecksums(t *testing.T
 		if got := pool.Checksums[u]; got != want {
 			t.Errorf("checksum mismatch for %s: got %q, want %q", u, got, want)
 		}
+	}
+}
+
+func TestBuildURLPool_CustomCAHTTPS(t *testing.T) {
+	now := time.Now().UTC()
+	pki := newTestPKI(t, "Pool Custom CA", "localhost", "pool-client", now.Add(-time.Hour), now.Add(24*time.Hour))
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/sitemap.xml", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprintf(w, `<urlset><url><loc>https://%[1]s/</loc></url><url><loc>https://%[1]s/docs</loc></url></urlset>`, r.Host)
+	})
+	mux.HandleFunc("/{$}", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "<html><body>https home</body></html>")
+	})
+	mux.HandleFunc("/docs", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "<html><body>https docs</body></html>")
+	})
+
+	srv := newUnstartedTLSServer(t, &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		MinVersion:   tls.VersionTLS12,
+	}, mux.ServeHTTP)
+
+	// Without custom CA, BuildURLPool must fail closed against the self-signed CA.
+	if _, err := BuildURLPool(context.Background(), srv.URL+"/", BuildOptions{}); err == nil {
+		t.Fatal("BuildURLPool without custom CA succeeded against self-signed HTTPS server, want error")
+	}
+
+	// With custom CA via BuildOptions.TLSConfig, discovery succeeds and computes checksums.
+	clientTLS, err := BuildTLSConfig(TLSOptions{CAFile: pki.caCertPath})
+	if err != nil {
+		t.Fatalf("BuildTLSConfig: %v", err)
+	}
+	pool, err := BuildURLPool(context.Background(), srv.URL+"/", BuildOptions{TLSConfig: clientTLS})
+	if err != nil {
+		t.Fatalf("BuildURLPool with custom CA: %v", err)
+	}
+	if len(pool.URLs) != 2 {
+		t.Fatalf("expected 2 HTTPS URLs, got %d: %v", len(pool.URLs), pool.URLs)
+	}
+	wantHome := SHA512Hex([]byte("<html><body>https home</body></html>"))
+	wantDocs := SHA512Hex([]byte("<html><body>https docs</body></html>"))
+	if got := pool.Checksums[srv.URL+"/"]; got != wantHome {
+		t.Errorf("home checksum = %q, want %q", got, wantHome)
+	}
+	if got := pool.Checksums[srv.URL+"/docs"]; got != wantDocs {
+		t.Errorf("docs checksum = %q, want %q", got, wantDocs)
 	}
 }

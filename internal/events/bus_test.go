@@ -378,13 +378,76 @@ func TestEvent_CapacityAndProtocolFieldsAndLogPayloadClear(t *testing.T) {
 		t.Fatalf("json.Unmarshal zero event: %v", err)
 	}
 	for _, k := range []string{
-		"protocol", "operation", "backend", "frames_sent", "frames_recv",
-		"sse_events", "concurrency", "rps", "p95_ns", "failure_rate",
-		"level_passed", "level_phase",
+		"protocol", "operation", "backend", "tls_version", "tls_cipher",
+		"frames_sent", "frames_recv", "sse_events",
+		"queue_delay_ns", "corrected_latency_ns", "rate_dropped",
+		"concurrency", "per_terrain", "terrains", "rps", "p95_ns",
+		"failure_rate", "level_passed", "level_phase",
 	} {
 		if _, exists := emptyMap[k]; exists {
 			t.Errorf("zero-valued JSON key %q should be omitted, got %#v", k, emptyMap[k])
 		}
+	}
+}
+
+func TestEvent_TLSOpenLoopAndMultiTerrainFieldsJSON(t *testing.T) {
+	log := NewLog(4)
+	ev := Event{
+		Kind:             VisitComplete,
+		TLSVersion:       "TLS 1.3",
+		TLSCipher:        "TLS_AES_128_GCM_SHA256",
+		QueueDelay:       12 * time.Millisecond,
+		CorrectedLatency: 45 * time.Millisecond,
+		RateDropped:      9,
+		PerTerrain:       8,
+		Terrains:         4,
+		Payload:          "must-be-cleared",
+	}
+	log.Record(ev)
+
+	snap := log.Snapshot()
+	if len(snap) != 1 {
+		t.Fatalf("len(snap) = %d, want 1", len(snap))
+	}
+	if snap[0].Payload != nil {
+		t.Fatalf("Payload = %#v, want nil", snap[0].Payload)
+	}
+
+	raw, err := json.Marshal(snap[0])
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("json.Unmarshal map: %v", err)
+	}
+	wantJSON := map[string]any{
+		"tls_version":          "TLS 1.3",
+		"tls_cipher":           "TLS_AES_128_GCM_SHA256",
+		"queue_delay_ns":       float64(12 * time.Millisecond),
+		"corrected_latency_ns": float64(45 * time.Millisecond),
+		"rate_dropped":         float64(9),
+		"per_terrain":          float64(8),
+		"terrains":             float64(4),
+	}
+	for k, want := range wantJSON {
+		if m[k] != want {
+			t.Errorf("JSON key %q = %#v, want %#v", k, m[k], want)
+		}
+	}
+
+	var decoded Event
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal Event: %v", err)
+	}
+	if decoded.TLSVersion != "TLS 1.3" ||
+		decoded.TLSCipher != "TLS_AES_128_GCM_SHA256" ||
+		decoded.QueueDelay != 12*time.Millisecond ||
+		decoded.CorrectedLatency != 45*time.Millisecond ||
+		decoded.RateDropped != 9 ||
+		decoded.PerTerrain != 8 ||
+		decoded.Terrains != 4 {
+		t.Errorf("round-trip Event mismatch: %+v", decoded)
 	}
 }
 
