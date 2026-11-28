@@ -393,7 +393,7 @@ Evaluate dotted JSON paths (`LookupJSONPath`) against any JSON response body (HT
 3. **Fail-closed expansion:** If any referenced `${ENV_VAR}` is unset, Lemmings exits `1` immediately naming the missing variable (never printing values).
 4. **Zero secret persistence (`SEC-10`):** `with-cookies`, `with-headers`, `with-body`, `body`, `mcp-args`, `rpc-params`, `ws-send`, and `VarStore` are excluded from JSON/HTML/Markdown reports, JSONL trace files, and Admin Portal APIs (`json:"-"`). For target-wide API tokens and headers, prefer `-auth-bearer-file` (`0600`) or `-header-file` (`0600`).
 5. **Safe Error Forensics for mutating & non-HTTP steps:** Failed **non-GET** HTTP steps, steps carrying a request body, and non-HTTP protocol steps automatically capture **HTTP-only forensics** and skip headless CDP replay.
-6. **Real-Browser Scouts (`-scouts N`):** Scouts automatically replay a GET-only HTTP `-plan` suite; if any plan contains a non-GET or non-HTTP step (`Suite.HasNonGET()`), Scouts automatically fall back to browsing the indexed `URLPool`.
+6. **Real-Browser Scouts (`-scouts N`):** Scouts automatically replay a GET-only HTTP `-plan` suite; non-HTTP plans (`Suite.HasNonHTTP()`) skip browser Scouts outright, while HTTP plans containing non-GET steps (`Suite.HasNonGET()`) fall back to browsing the indexed `URLPool`.
 
 ---
 

@@ -163,7 +163,7 @@ plan:
 2. **Runtime `{{var}}` safety (`S9`):** Single-pass left-to-right expansion (`\{{` literal escape); CR/LF/NUL rejected; `path` templates forbid leading `{{`, `//`, `\`, or templated authority and are re-checked with `discovery.SameOrigin` at runtime. `VarStore` is redacted across all outputs (`[VarStore redacted]`).
 3. **Strict schema hygiene:** Unique plan names (`1..100` plans per suite; `1..999` steps unless `-max-plan-items` raised); never combine `plan:` and `plans:`, `with-body:` and `body:`, `name` and `key`, `value` and `is`, `absent: true` with value matchers, `exists: false` with positive `want-json` matchers, or more than one of `header`/`json`/`regex` on an `extract:` item.
 4. **MCP read-only safety:** Auto-discovery skips mutating/destructive tools by default (`destructiveHint`, `readOnlyHint: false`, mutating verb names). Never pass `-mcp-allow-writes` against production; pass only required env var names via `-mcp-env` for `stdio` servers.
-5. **Forensics & Scouts:** Non-GET HTTP steps, body-bearing steps, and non-HTTP protocol steps capture HTTP-only forensics (skipping CDP replay); `-scouts` falls back to `URLPool` if any plan contains non-GET or non-HTTP steps.
+5. **Forensics & Scouts:** Non-GET HTTP steps, body-bearing steps, and non-HTTP protocol steps capture HTTP-only forensics (skipping CDP replay); non-HTTP runs/plans (`HasNonHTTP()`) skip browser Scouts outright, while HTTP plans containing non-GET steps fall back to `URLPool`.
 
 ---
 
