@@ -1053,3 +1053,438 @@ func TestSummary_JSONContract(t *testing.T) {
 		t.Errorf("JSON round-trip mismatch:\ngot:  %+v\nwant: %+v", out, in)
 	}
 }
+
+func TestOptions_TerrainsDefaultsAndValidation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("DefaultOptions sets Terrains to 1", func(t *testing.T) {
+		opts := capacity.DefaultOptions()
+		if capacity.DefaultTerrains != 1 {
+			t.Errorf("DefaultTerrains = %d, want 1", capacity.DefaultTerrains)
+		}
+		if opts.Terrains != capacity.DefaultTerrains {
+			t.Errorf("DefaultOptions().Terrains = %d, want %d", opts.Terrains, capacity.DefaultTerrains)
+		}
+		if err := opts.Validate(); err != nil {
+			t.Fatalf("DefaultOptions().Validate() unexpected error: %v", err)
+		}
+	})
+
+	t.Run("zero Terrains defaults to 1", func(t *testing.T) {
+		var o capacity.Options
+		if err := o.Validate(); err != nil {
+			t.Fatalf("Options{}.Validate() error = %v", err)
+		}
+		if o.Terrains != 1 {
+			t.Errorf("Terrains = %d, want 1", o.Terrains)
+		}
+	})
+
+	invalid := []struct {
+		name string
+		opts capacity.Options
+	}{
+		{name: "negative terrains", opts: capacity.Options{Start: 1, Max: 16, Terrains: -1}},
+		{name: "large negative terrains", opts: capacity.Options{Start: 1, Max: 16, Terrains: -100}},
+		{name: "terrains above 1000", opts: capacity.Options{Start: 1, Max: 10, Terrains: 1001}},
+		{name: "terrains MaxInt", opts: capacity.Options{Start: 1, Max: 1, Terrains: math.MaxInt}},
+		{name: "max times terrains exceeds 100000 at max terrains", opts: capacity.Options{Start: 1, Max: 101, Terrains: 1000}},
+		{name: "max times terrains exceeds 100000 non-divisor", opts: capacity.Options{Start: 1, Max: 33334, Terrains: 3}},
+		{name: "max 100000 with 2 terrains exceeds cap", opts: capacity.Options{Start: 1, Max: 100000, Terrains: 2}},
+		{name: "default max 1024 with 1000 terrains exceeds cap", opts: capacity.Options{Start: 1, Terrains: 1000}},
+		{name: "max MaxInt with multiple terrains guarded from overflow", opts: capacity.Options{Start: 1, Max: math.MaxInt, Terrains: 2}},
+	}
+
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			o := tc.opts
+			before := o
+			if err := o.Validate(); err == nil {
+				t.Fatalf("Validate(%+v) = nil, want error", tc.opts)
+			}
+			if o != before {
+				t.Errorf("failed Validate mutated options: got %+v, want %+v", o, before)
+			}
+		})
+	}
+
+	valid := []struct {
+		name string
+		opts capacity.Options
+	}{
+		{name: "exact cap 100x1000", opts: capacity.Options{Start: 1, Max: 100, Terrains: 1000, LevelDuration: time.Second}},
+		{name: "under cap 33333x3", opts: capacity.Options{Start: 1, Max: 33333, Terrains: 3, LevelDuration: time.Second}},
+		{name: "multi terrain 16x4", opts: capacity.Options{Start: 1, Max: 16, Terrains: 4, LevelDuration: time.Second}},
+	}
+
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			o := tc.opts
+			if err := o.Validate(); err != nil {
+				t.Fatalf("Validate(%+v) unexpected error: %v", tc.opts, err)
+			}
+		})
+	}
+}
+
+func TestSearch_MultiTerrain(t *testing.T) {
+	t.Parallel()
+
+	t.Run("doubling clawback and confirm pass", func(t *testing.T) {
+		opts := capacity.Options{
+			Start:          1,
+			Max:            16,
+			Terrains:       4,
+			Precision:      1,
+			LevelDuration:  time.Second,
+			Cooldown:       0,
+			Confirm:        true,
+			TargetP95:      2 * time.Second,
+			MaxFailureRate: 0.01,
+		}
+
+		// Host passes up to 24 total concurrent lemmings (6 per terrain across 4 terrains),
+		// with throughput peaking earlier at 8 total concurrent (2 per terrain).
+		var observed []capacity.LevelResult
+		summary, err := capacity.Search(t.Context(), opts, hostModel(24, 8), func(lvl capacity.LevelResult) {
+			observed = append(observed, lvl)
+		})
+		if err != nil {
+			t.Fatalf("Search() unexpected error: %v", err)
+		}
+
+		// Doubling: perTerrain [1, 2, 4, 8] -> total [4, 8, 16, 32] (32 fails)
+		// Narrowing: perTerrain [6 (pass), 7 (fail)] -> total [24, 28]
+		// Confirm: perTerrain [6 (pass)] -> total [24]
+		wantTotal := []int{4, 8, 16, 32, 24, 28, 24}
+		wantPerTerrain := []int{1, 2, 4, 8, 6, 7, 6}
+		wantPhases := []string{
+			capacity.PhaseDoubling, capacity.PhaseDoubling, capacity.PhaseDoubling, capacity.PhaseDoubling,
+			capacity.PhaseNarrowing, capacity.PhaseNarrowing,
+			capacity.PhaseConfirm,
+		}
+
+		gotTotal := make([]int, len(summary.Levels))
+		gotPerTerrain := make([]int, len(summary.Levels))
+		gotPhases := make([]string, len(summary.Levels))
+		for i, lvl := range summary.Levels {
+			gotTotal[i] = lvl.Concurrency
+			gotPerTerrain[i] = lvl.PerTerrain
+			gotPhases[i] = lvl.Phase
+			if lvl.Terrains != 4 {
+				t.Errorf("level[%d].Terrains = %d, want 4", i, lvl.Terrains)
+			}
+			if lvl.Concurrency != lvl.PerTerrain*lvl.Terrains {
+				t.Errorf("level[%d] Concurrency (%d) != PerTerrain (%d) * Terrains (%d)",
+					i, lvl.Concurrency, lvl.PerTerrain, lvl.Terrains)
+			}
+		}
+		if !slices.Equal(gotTotal, wantTotal) {
+			t.Fatalf("total concurrency sequence = %v, want %v", gotTotal, wantTotal)
+		}
+		if !slices.Equal(gotPerTerrain, wantPerTerrain) {
+			t.Fatalf("per-terrain sequence = %v, want %v", gotPerTerrain, wantPerTerrain)
+		}
+		if !slices.Equal(gotPhases, wantPhases) {
+			t.Fatalf("phases = %v, want %v", gotPhases, wantPhases)
+		}
+		if !slices.Equal(observed, summary.Levels) {
+			t.Fatalf("onLevel observed %+v, want %+v", observed, summary.Levels)
+		}
+
+		if summary.Best.PerTerrain != 6 || summary.Best.Terrains != 4 || summary.Best.Concurrency != 24 {
+			t.Errorf("Best = {PerTerrain:%d Terrains:%d Concurrency:%d}, want {6 4 24}",
+				summary.Best.PerTerrain, summary.Best.Terrains, summary.Best.Concurrency)
+		}
+		if summary.Best.Phase != capacity.PhaseConfirm {
+			t.Errorf("Best.Phase = %q, want %q", summary.Best.Phase, capacity.PhaseConfirm)
+		}
+		if summary.RecommendedPerTerrain != 6 || summary.RecommendedMax != 24 {
+			t.Errorf("RecommendedPerTerrain=%d RecommendedMax=%d, want 6/24",
+				summary.RecommendedPerTerrain, summary.RecommendedMax)
+		}
+		if summary.Peak.PerTerrain != 2 || summary.Peak.Terrains != 4 || summary.Peak.Concurrency != 8 {
+			t.Errorf("Peak = {PerTerrain:%d Terrains:%d Concurrency:%d}, want {2 4 8}",
+				summary.Peak.PerTerrain, summary.Peak.Terrains, summary.Peak.Concurrency)
+		}
+		if summary.AtMax || summary.FellBack || summary.Interrupted {
+			t.Errorf("unexpected flags: AtMax=%v FellBack=%v Interrupted=%v",
+				summary.AtMax, summary.FellBack, summary.Interrupted)
+		}
+
+		wantVerdict := "Your host can handle 6 lemmings/terrain × 4 terrains = 24 total concurrent lemmings (p95 500ms, 0.20% errors, 840.0 req/s). Throughput peaked earlier at 8 concurrent (1000.0 req/s)."
+		if summary.Verdict != wantVerdict {
+			t.Errorf("Verdict =\n  %q\nwant:\n  %q", summary.Verdict, wantVerdict)
+		}
+	})
+
+	t.Run("confirmation fallback drops to highest prior passing per-terrain level", func(t *testing.T) {
+		opts := capacity.Options{
+			Start:          1,
+			Max:            16,
+			Terrains:       4,
+			Precision:      1,
+			LevelDuration:  time.Second,
+			Cooldown:       0,
+			Confirm:        true,
+			TargetP95:      2 * time.Second,
+			MaxFailureRate: 0.01,
+		}
+
+		base := hostModel(24, 24)
+		flaky := func(ctx context.Context, c int, phase string) (capacity.LevelResult, error) {
+			if phase == capacity.PhaseConfirm && c == 24 {
+				return capacity.LevelResult{
+					Concurrency: c,
+					Visits:      400,
+					Errors:      20,
+					FailureRate: 0.05,
+					P95:         3 * time.Second,
+					RPS:         400,
+				}, nil
+			}
+			return base(ctx, c, phase)
+		}
+
+		summary, err := capacity.Search(t.Context(), opts, flaky, nil)
+		if err != nil {
+			t.Fatalf("Search() unexpected error: %v", err)
+		}
+		if !summary.FellBack {
+			t.Error("FellBack = false, want true")
+		}
+		if summary.Unconfirmed != 24 {
+			t.Errorf("Unconfirmed = %d, want 24", summary.Unconfirmed)
+		}
+		if summary.AtMax {
+			t.Error("AtMax = true, want false")
+		}
+		if summary.Best.PerTerrain != 4 || summary.Best.Terrains != 4 || summary.Best.Concurrency != 16 {
+			t.Errorf("Best = {PerTerrain:%d Terrains:%d Concurrency:%d}, want {4 4 16}",
+				summary.Best.PerTerrain, summary.Best.Terrains, summary.Best.Concurrency)
+		}
+		if summary.RecommendedPerTerrain != 4 || summary.RecommendedMax != 16 {
+			t.Errorf("RecommendedPerTerrain=%d RecommendedMax=%d, want 4/16",
+				summary.RecommendedPerTerrain, summary.RecommendedMax)
+		}
+
+		wantVerdict := "Your host can handle 4 lemmings/terrain × 4 terrains = 16 total concurrent lemmings (p95 500ms, 0.20% errors, 920.0 req/s). Fell back from unconfirmed 24."
+		if summary.Verdict != wantVerdict {
+			t.Errorf("Verdict =\n  %q\nwant:\n  %q", summary.Verdict, wantVerdict)
+		}
+	})
+
+	t.Run("at-max ceiling reports total max times terrains", func(t *testing.T) {
+		opts := capacity.Options{
+			Start:          1,
+			Max:            16,
+			Terrains:       4,
+			Precision:      1,
+			LevelDuration:  time.Second,
+			Cooldown:       0,
+			Confirm:        true,
+			TargetP95:      2 * time.Second,
+			MaxFailureRate: 0.01,
+		}
+
+		summary, err := capacity.Search(t.Context(), opts, hostModel(100, 64), nil)
+		if err != nil {
+			t.Fatalf("Search() unexpected error: %v", err)
+		}
+		wantTotal := []int{4, 8, 16, 32, 64, 64}
+		gotTotal := make([]int, len(summary.Levels))
+		for i, lvl := range summary.Levels {
+			gotTotal[i] = lvl.Concurrency
+		}
+		if !slices.Equal(gotTotal, wantTotal) {
+			t.Fatalf("total sequence = %v, want %v", gotTotal, wantTotal)
+		}
+		if !summary.AtMax || summary.FellBack {
+			t.Errorf("AtMax=%v FellBack=%v, want true/false", summary.AtMax, summary.FellBack)
+		}
+		if summary.RecommendedPerTerrain != 16 || summary.RecommendedMax != 64 {
+			t.Errorf("RecommendedPerTerrain=%d RecommendedMax=%d, want 16/64",
+				summary.RecommendedPerTerrain, summary.RecommendedMax)
+		}
+
+		wantVerdict := "Your host can handle 16 lemmings/terrain × 4 terrains = 64 total concurrent lemmings (p95 500ms, 0.20% errors, 1000.0 req/s). Reached configured ceiling (64); true capacity may be higher."
+		if summary.Verdict != wantVerdict {
+			t.Errorf("Verdict =\n  %q\nwant:\n  %q", summary.Verdict, wantVerdict)
+		}
+	})
+
+	t.Run("start fails produces multi-terrain zero-passing verdict", func(t *testing.T) {
+		opts := capacity.Options{
+			Start:          1,
+			Max:            16,
+			Terrains:       4,
+			Precision:      1,
+			LevelDuration:  time.Second,
+			Cooldown:       0,
+			Confirm:        true,
+			TargetP95:      2 * time.Second,
+			MaxFailureRate: 0.01,
+		}
+
+		summary, err := capacity.Search(t.Context(), opts, hostModel(0, 1), nil)
+		if err != nil {
+			t.Fatalf("Search() unexpected error: %v", err)
+		}
+		if len(summary.Levels) != 1 {
+			t.Fatalf("len(Levels) = %d, want 1", len(summary.Levels))
+		}
+		lvl := summary.Levels[0]
+		if lvl.PerTerrain != 1 || lvl.Terrains != 4 || lvl.Concurrency != 4 {
+			t.Errorf("Levels[0] = {PerTerrain:%d Terrains:%d Concurrency:%d}, want {1 4 4}",
+				lvl.PerTerrain, lvl.Terrains, lvl.Concurrency)
+		}
+		if summary.RecommendedPerTerrain != 0 || summary.RecommendedMax != 0 {
+			t.Errorf("RecommendedPerTerrain=%d RecommendedMax=%d, want 0/0",
+				summary.RecommendedPerTerrain, summary.RecommendedMax)
+		}
+
+		wantVerdict := "Even 1 lemming(s)/terrain × 4 terrains (4 total) missed the SLO target (p95 <= 2s, errors <= 1.00%)."
+		if summary.Verdict != wantVerdict {
+			t.Errorf("Verdict =\n  %q\nwant:\n  %q", summary.Verdict, wantVerdict)
+		}
+	})
+
+	t.Run("precision stops narrowing per terrain", func(t *testing.T) {
+		opts := capacity.Options{
+			Start:          1,
+			Max:            16,
+			Terrains:       4,
+			Precision:      2,
+			LevelDuration:  time.Second,
+			Cooldown:       0,
+			Confirm:        false,
+			TargetP95:      2 * time.Second,
+			MaxFailureRate: 0.01,
+		}
+
+		summary, err := capacity.Search(t.Context(), opts, hostModel(24, 24), nil)
+		if err != nil {
+			t.Fatalf("Search() unexpected error: %v", err)
+		}
+		wantPerTerrain := []int{1, 2, 4, 8, 6}
+		wantTotal := []int{4, 8, 16, 32, 24}
+		gotPerTerrain := make([]int, len(summary.Levels))
+		gotTotal := make([]int, len(summary.Levels))
+		for i, lvl := range summary.Levels {
+			gotPerTerrain[i] = lvl.PerTerrain
+			gotTotal[i] = lvl.Concurrency
+		}
+		if !slices.Equal(gotPerTerrain, wantPerTerrain) || !slices.Equal(gotTotal, wantTotal) {
+			t.Fatalf("got perTerrain=%v total=%v, want %v / %v", gotPerTerrain, gotTotal, wantPerTerrain, wantTotal)
+		}
+		if summary.RecommendedPerTerrain != 6 || summary.RecommendedMax != 24 {
+			t.Errorf("RecommendedPerTerrain=%d RecommendedMax=%d, want 6/24",
+				summary.RecommendedPerTerrain, summary.RecommendedMax)
+		}
+	})
+
+	t.Run("interrupted mid-search preserves multi-terrain best and verdict", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		opts := capacity.Options{
+			Start:          1,
+			Max:            16,
+			Terrains:       4,
+			Precision:      1,
+			LevelDuration:  time.Second,
+			Cooldown:       0,
+			Confirm:        true,
+			TargetP95:      2 * time.Second,
+			MaxFailureRate: 0.01,
+		}
+
+		base := hostModel(64, 8)
+		run := func(rctx context.Context, c int, phase string) (capacity.LevelResult, error) {
+			if c == 16 {
+				cancel()
+				return capacity.LevelResult{}, rctx.Err()
+			}
+			return base(rctx, c, phase)
+		}
+
+		summary, err := capacity.Search(ctx, opts, run, nil)
+		if err != nil {
+			t.Fatalf("Search() unexpected error: %v", err)
+		}
+		if !summary.Interrupted {
+			t.Error("Interrupted = false, want true")
+		}
+		if summary.RecommendedPerTerrain != 2 || summary.RecommendedMax != 8 {
+			t.Errorf("RecommendedPerTerrain=%d RecommendedMax=%d, want 2/8",
+				summary.RecommendedPerTerrain, summary.RecommendedMax)
+		}
+		wantVerdict := "Your host can handle 2 lemmings/terrain × 4 terrains = 8 total concurrent lemmings (p95 500ms, 0.20% errors, 1000.0 req/s). Search was interrupted; result reflects the highest level completed."
+		if summary.Verdict != wantVerdict {
+			t.Errorf("Verdict =\n  %q\nwant:\n  %q", summary.Verdict, wantVerdict)
+		}
+	})
+}
+
+func TestSummary_MultiTerrainJSONContract(t *testing.T) {
+	t.Parallel()
+
+	in := capacity.Summary{
+		Options: capacity.Options{
+			Start:          1,
+			Max:            16,
+			Terrains:       4,
+			Precision:      1,
+			LevelDuration:  time.Second,
+			Confirm:        true,
+			TargetP95:      2 * time.Second,
+			MaxFailureRate: 0.01,
+		},
+		Best: capacity.LevelResult{
+			Concurrency: 24,
+			PerTerrain:  6,
+			Terrains:    4,
+			Visits:      2400,
+			P95:         500 * time.Millisecond,
+			RPS:         840,
+			Passed:      true,
+			Phase:       capacity.PhaseConfirm,
+		},
+		Peak: capacity.LevelResult{
+			Concurrency: 8,
+			PerTerrain:  2,
+			Terrains:    4,
+			Visits:      800,
+			RPS:         1000,
+			Passed:      true,
+			Phase:       capacity.PhaseDoubling,
+		},
+		Levels: []capacity.LevelResult{
+			{Concurrency: 4, PerTerrain: 1, Terrains: 4, Visits: 400, Passed: true, Phase: capacity.PhaseDoubling},
+			{Concurrency: 24, PerTerrain: 6, Terrains: 4, Visits: 2400, Passed: true, Phase: capacity.PhaseConfirm},
+		},
+		RecommendedMax:        24,
+		RecommendedPerTerrain: 6,
+		Verdict:               "Your host can handle 6 lemmings/terrain × 4 terrains = 24 total concurrent lemmings (p95 500ms, 0.00% errors, 840.0 req/s).",
+	}
+
+	raw, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("json.Marshal(Summary) error = %v", err)
+	}
+	for _, key := range []string{`"terrains"`, `"per_terrain"`, `"recommended_per_terrain"`} {
+		if !strings.Contains(string(raw), key) {
+			t.Errorf("marshaled Summary missing JSON key %s:\n%s", key, raw)
+		}
+	}
+
+	var out capacity.Summary
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("json.Unmarshal(Summary) error = %v", err)
+	}
+	if out.Options != in.Options || out.Best != in.Best || out.Peak != in.Peak ||
+		out.RecommendedMax != in.RecommendedMax || out.RecommendedPerTerrain != in.RecommendedPerTerrain ||
+		out.Verdict != in.Verdict || !slices.Equal(out.Levels, in.Levels) {
+		t.Errorf("multi-terrain JSON round-trip mismatch:\ngot:  %+v\nwant: %+v", out, in)
+	}
+}

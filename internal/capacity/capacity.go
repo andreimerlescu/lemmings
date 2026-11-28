@@ -21,11 +21,13 @@ const (
 	// PhaseConfirm is the confirmation re-run phase for the winning concurrency.
 	PhaseConfirm = "confirm"
 
-	// DefaultStart is the default starting concurrency level.
+	// DefaultStart is the default starting per-terrain concurrency level.
 	DefaultStart = 1
-	// DefaultMax is the default maximum concurrency ceiling.
+	// DefaultMax is the default maximum per-terrain concurrency ceiling.
 	DefaultMax = 1024
-	// DefaultPrecision is the default binary-search stopping precision.
+	// DefaultTerrains is the default number of concurrent terrains.
+	DefaultTerrains = 1
+	// DefaultPrecision is the default binary-search stopping precision per terrain.
 	DefaultPrecision = 1
 	// DefaultLevelDuration is the default probe duration per concurrency level.
 	DefaultLevelDuration = 20 * time.Second
@@ -37,18 +39,26 @@ const (
 	DefaultMaxFailureRate = 0.01
 )
 
-const maxConcurrencyLimit = 100000
+const (
+	maxConcurrencyLimit = 100000
+	maxTerrainsLimit    = 1000
+)
 
 // Options configures a capacity search run.
 //
+// Start, Max, and Precision specify per-terrain concurrency bounds; when
+// Terrains > 1 each probe runs perTerrain*Terrains total concurrent lemmings,
+// capped so Max*Terrains never exceeds 100,000.
+//
 // Use DefaultOptions to start from production defaults (including Confirm
-// enabled). Validate fills zero values for Start, Max, Precision, and
-// LevelDuration, while preserving zero values for Cooldown (no pause),
-// TargetP95 (no latency gate), MaxFailureRate (0% errors allowed), and
-// Confirm (false unless explicitly enabled).
+// enabled and Terrains set to 1). Validate fills zero values for Start, Max,
+// Terrains, Precision, and LevelDuration, while preserving zero values for
+// Cooldown (no pause), TargetP95 (no latency gate), MaxFailureRate (0% errors
+// allowed), and Confirm (false unless explicitly enabled).
 type Options struct {
 	Start           int           `json:"start"`
 	Max             int           `json:"max"`
+	Terrains        int           `json:"terrains,omitempty"`
 	Precision       int           `json:"precision"`
 	LevelDuration   time.Duration `json:"level_duration_ns"`
 	Cooldown        time.Duration `json:"cooldown_ns"`
@@ -61,8 +71,13 @@ type Options struct {
 
 // LevelResult records the observed metrics and SLO verdict of a single
 // concurrency probe level. All fields are scalar values safe to copy.
+//
+// Concurrency is always the total concurrent lemmings across all terrains
+// (PerTerrain * Terrains).
 type LevelResult struct {
 	Concurrency  int           `json:"concurrency"`
+	PerTerrain   int           `json:"per_terrain,omitempty"`
+	Terrains     int           `json:"terrains,omitempty"`
 	Visits       int64         `json:"visits"`
 	Errors       int64         `json:"errors"`
 	FailureRate  float64       `json:"failure_rate"`
@@ -82,26 +97,30 @@ type LevelResult struct {
 // completed probe level, the highest confirmed (or passing) level in Best,
 // the highest-throughput level in Peak, and a human-readable Verdict.
 //
-// Callers own the returned Summary and its Levels slice.
+// RecommendedMax reports the winning total concurrency (Best.Concurrency), and
+// RecommendedPerTerrain reports the winning per-terrain concurrency
+// (Best.PerTerrain). Callers own the returned Summary and its Levels slice.
 type Summary struct {
-	Options        Options       `json:"options"`
-	Best           LevelResult   `json:"best"`
-	Peak           LevelResult   `json:"peak"`
-	Levels         []LevelResult `json:"levels"`
-	AtMax          bool          `json:"at_max"`
-	FellBack       bool          `json:"fell_back"`
-	Unconfirmed    int           `json:"unconfirmed,omitempty"`
-	Interrupted    bool          `json:"interrupted,omitempty"`
-	RecommendedMax int           `json:"recommended_max"`
-	Verdict        string        `json:"verdict"`
+	Options               Options       `json:"options"`
+	Best                  LevelResult   `json:"best"`
+	Peak                  LevelResult   `json:"peak"`
+	Levels                []LevelResult `json:"levels"`
+	AtMax                 bool          `json:"at_max"`
+	FellBack              bool          `json:"fell_back"`
+	Unconfirmed           int           `json:"unconfirmed,omitempty"`
+	Interrupted           bool          `json:"interrupted,omitempty"`
+	RecommendedMax        int           `json:"recommended_max"`
+	RecommendedPerTerrain int           `json:"recommended_per_terrain,omitempty"`
+	Verdict               string        `json:"verdict"`
 }
 
 // DefaultOptions returns Options populated with production defaults, including
-// confirmation re-runs enabled.
+// confirmation re-runs enabled and Terrains set to DefaultTerrains (1).
 func DefaultOptions() Options {
 	return Options{
 		Start:          DefaultStart,
 		Max:            DefaultMax,
+		Terrains:       DefaultTerrains,
 		Precision:      DefaultPrecision,
 		LevelDuration:  DefaultLevelDuration,
 		Cooldown:       DefaultCooldown,
@@ -113,10 +132,11 @@ func DefaultOptions() Options {
 
 // Validate normalizes omitted zero defaults on o and rejects invalid settings.
 //
-// Zero values are defaulted for Start, Max, Precision, and LevelDuration.
-// Cooldown, TargetP95, MaxFailureRate, and Confirm are preserved as provided
-// because zero/false are valid explicit configurations. On error, o is left
-// unmodified.
+// Zero values are defaulted for Start, Max, Terrains, Precision, and
+// LevelDuration. Terrains must be in [1, 1000] and Max*Terrains must not exceed
+// 100,000. Cooldown, TargetP95, MaxFailureRate, and Confirm are preserved as
+// provided because zero/false are valid explicit configurations. On error, o is
+// left unmodified.
 func (o *Options) Validate() error {
 	if o == nil {
 		return errors.New("capacity: options must not be nil")
@@ -128,6 +148,9 @@ func (o *Options) Validate() error {
 	}
 	if v.Max == 0 {
 		v.Max = DefaultMax
+	}
+	if v.Terrains == 0 {
+		v.Terrains = DefaultTerrains
 	}
 	if v.Precision == 0 {
 		v.Precision = DefaultPrecision
@@ -144,6 +167,14 @@ func (o *Options) Validate() error {
 	}
 	if v.Max > maxConcurrencyLimit {
 		return fmt.Errorf("capacity: max (%d) exceeds limit %d", v.Max, maxConcurrencyLimit)
+	}
+	if v.Terrains < 1 || v.Terrains > maxTerrainsLimit {
+		return fmt.Errorf("capacity: terrains must be in [1, %d], got %d", maxTerrainsLimit, v.Terrains)
+	}
+	// Check Max*Terrains <= maxConcurrencyLimit via division to avoid int overflow.
+	if v.Max > maxConcurrencyLimit/v.Terrains {
+		return fmt.Errorf("capacity: max (%d) * terrains (%d) = %d exceeds total concurrency limit %d",
+			v.Max, v.Terrains, int64(v.Max)*int64(v.Terrains), maxConcurrencyLimit)
 	}
 	if v.Precision < 1 {
 		return fmt.Errorf("capacity: precision must be >= 1, got %d", v.Precision)
@@ -207,6 +238,11 @@ func EvaluateSLO(l LevelResult, opts Options) (bool, string) {
 // three phases: exponential doubling (PhaseDoubling), binary-search narrowing
 // (PhaseNarrowing), and an optional confirmation re-run (PhaseConfirm).
 //
+// All three phases search over per-terrain concurrency (opts.Start..opts.Max
+// with stopping threshold opts.Precision). For each probe, Search invokes
+// run(ctx, perTerrain*opts.Terrains, phase) and stamps PerTerrain, Terrains,
+// and Concurrency (total concurrent lemmings) onto the resulting LevelResult.
+//
 // Search runs synchronously without spawning goroutines and invokes run and
 // onLevel sequentially; concurrent calls to Search with independent callbacks
 // are safe.
@@ -235,10 +271,12 @@ func Search(
 	summary := Summary{
 		Options: opts,
 	}
+	// passed maps per-terrain concurrency to its most recent passing LevelResult.
 	passed := make(map[int]LevelResult)
 	ranAny := false
 
-	probe := func(concurrency int, phase string) (LevelResult, bool, error) {
+	probe := func(perTerrain int, phase string) (LevelResult, bool, error) {
+		totalConcurrency := perTerrain * opts.Terrains
 		if ctx.Err() != nil {
 			summary.Interrupted = true
 			return LevelResult{}, false, nil
@@ -251,16 +289,18 @@ func Search(
 		}
 
 		ranAny = true
-		lvl, err := run(ctx, concurrency, phase)
+		lvl, err := run(ctx, totalConcurrency, phase)
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				summary.Interrupted = true
 				return LevelResult{}, false, nil
 			}
-			return LevelResult{}, false, fmt.Errorf("capacity: level %d (%s): %w", concurrency, phase, err)
+			return LevelResult{}, false, fmt.Errorf("capacity: level %d (%s): %w", totalConcurrency, phase, err)
 		}
 
-		lvl.Concurrency = concurrency
+		lvl.PerTerrain = perTerrain
+		lvl.Terrains = opts.Terrains
+		lvl.Concurrency = totalConcurrency
 		lvl.Phase = phase
 		lvl.Passed, lvl.Reason = EvaluateSLO(lvl, opts)
 
@@ -269,7 +309,7 @@ func Search(
 			summary.Peak = lvl
 		}
 		if lvl.Passed {
-			passed[lvl.Concurrency] = lvl
+			passed[perTerrain] = lvl
 		}
 		if onLevel != nil {
 			onLevel(lvl)
@@ -277,7 +317,7 @@ func Search(
 		return lvl, true, nil
 	}
 
-	// Phase 1: exponential doubling from Start up to Max.
+	// Phase 1: exponential doubling per terrain from Start up to Max.
 	lo := 0
 	hi := 0
 	n := opts.Start
@@ -306,7 +346,7 @@ func Search(
 	}
 
 	// Phase 2: binary-search narrowing between highest passing (lo) and lowest
-	// failing (hi) concurrency. Only runs when Start itself passed (lo > 0).
+	// failing (hi) per-terrain concurrency. Only runs when Start itself passed (lo > 0).
 	for lo > 0 && hi > 0 && hi-lo > opts.Precision {
 		mid := lo + (hi-lo)/2
 		lvl, ok, err := probe(mid, PhaseNarrowing)
@@ -323,7 +363,7 @@ func Search(
 		}
 	}
 
-	// Phase 3: optional confirmation re-run of the winning concurrency level.
+	// Phase 3: optional confirmation re-run of the winning per-terrain level.
 	if opts.Confirm && lo > opts.Start {
 		if ctx.Err() != nil {
 			summary.Interrupted = true
@@ -337,7 +377,7 @@ func Search(
 			}
 			if !lvl.Passed {
 				summary.FellBack = true
-				summary.Unconfirmed = lo
+				summary.Unconfirmed = lvl.Concurrency
 				summary.AtMax = false
 				delete(passed, lo)
 			}
@@ -364,14 +404,15 @@ func waitCooldown(ctx context.Context, d time.Duration) bool {
 }
 
 func finalize(summary Summary, passed map[int]LevelResult) Summary {
-	bestConcurrency := 0
-	for c, lvl := range passed {
-		if c > bestConcurrency {
-			bestConcurrency = c
+	bestPerTerrain := 0
+	for pt, lvl := range passed {
+		if pt > bestPerTerrain {
+			bestPerTerrain = pt
 			summary.Best = lvl
 		}
 	}
 	summary.RecommendedMax = summary.Best.Concurrency
+	summary.RecommendedPerTerrain = summary.Best.PerTerrain
 	summary.Verdict = buildVerdict(summary)
 	return summary
 }
@@ -386,8 +427,13 @@ func buildVerdict(s Summary) string {
 			targetP95 = formatDuration(s.Options.TargetP95)
 		}
 		var b strings.Builder
-		fmt.Fprintf(&b, "Even %d concurrent lemming(s) missed the SLO target (p95 <= %s, errors <= %.2f%%).",
-			s.Options.Start, targetP95, s.Options.MaxFailureRate*100)
+		if s.Options.Terrains > 1 {
+			fmt.Fprintf(&b, "Even %d lemming(s)/terrain × %d terrains (%d total) missed the SLO target (p95 <= %s, errors <= %.2f%%).",
+				s.Options.Start, s.Options.Terrains, s.Options.Start*s.Options.Terrains, targetP95, s.Options.MaxFailureRate*100)
+		} else {
+			fmt.Fprintf(&b, "Even %d concurrent lemming(s) missed the SLO target (p95 <= %s, errors <= %.2f%%).",
+				s.Options.Start, targetP95, s.Options.MaxFailureRate*100)
+		}
 		if s.Options.PlanPassGate {
 			fmt.Fprintf(&b, " Plan pass gate: >= %.2f%%.", s.Options.MinPlanPassRate*100)
 		}
@@ -398,13 +444,22 @@ func buildVerdict(s Summary) string {
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "Your host can handle %d concurrent lemmings (p95 %s, %.2f%% errors, %.1f req/s).",
-		s.Best.Concurrency, formatDuration(s.Best.P95), s.Best.FailureRate*100, s.Best.RPS)
+	if s.Options.Terrains > 1 {
+		fmt.Fprintf(&b, "Your host can handle %d lemmings/terrain × %d terrains = %d total concurrent lemmings (p95 %s, %.2f%% errors, %.1f req/s).",
+			s.Best.PerTerrain, s.Options.Terrains, s.Best.Concurrency, formatDuration(s.Best.P95), s.Best.FailureRate*100, s.Best.RPS)
+	} else {
+		fmt.Fprintf(&b, "Your host can handle %d concurrent lemmings (p95 %s, %.2f%% errors, %.1f req/s).",
+			s.Best.Concurrency, formatDuration(s.Best.P95), s.Best.FailureRate*100, s.Best.RPS)
+	}
 	if s.FellBack {
 		fmt.Fprintf(&b, " Fell back from unconfirmed %d.", s.Unconfirmed)
 	}
 	if s.AtMax {
-		fmt.Fprintf(&b, " Reached configured ceiling (%d); true capacity may be higher.", s.Options.Max)
+		ceiling := s.Options.Max
+		if s.Options.Terrains > 1 {
+			ceiling = s.Options.Max * s.Options.Terrains
+		}
+		fmt.Fprintf(&b, " Reached configured ceiling (%d); true capacity may be higher.", ceiling)
 	}
 	if s.Peak.Concurrency > 0 && s.Peak.Concurrency < s.Best.Concurrency {
 		fmt.Fprintf(&b, " Throughput peaked earlier at %d concurrent (%.1f req/s).", s.Peak.Concurrency, s.Peak.RPS)
