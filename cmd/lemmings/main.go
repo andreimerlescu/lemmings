@@ -127,6 +127,23 @@ const (
 	argCapacityCooldown                    = "capacity-cooldown"
 	argCapacityConfirm                     = "capacity-confirm"
 
+	// v2.1 TLS/mTLS, gRPC, open-model arrival rate, and ergonomic alias flags.
+	// Zero -tls-insecure flag (S9); private key is loaded from a 0600 file only (S4/S8).
+	argTLSCert         = "tls-cert"
+	argTLSKey          = "tls-key"
+	argTLSCAFile       = "tls-ca-file"
+	argTLSMinVersion   = "tls-min-version"
+	argTLSServerName   = "tls-server-name"
+	argGRPCMethod      = "grpc-method"
+	argGRPCBody        = "grpc-body"
+	argGRPCPlaintext   = "grpc-plaintext"
+	argGRPCAllowWrites = "grpc-allow-writes"
+	argRate            = "rate"
+	argRateRamp        = "rate-ramp"
+	argRateMaxWorkers  = "rate-max-workers"
+	argVUs             = "vus"
+	argDuration        = "duration"
+
 	// Defaults.
 	defaultHit             = "http://localhost:8080/"
 	defaultTerrain         = int64(50)
@@ -185,12 +202,12 @@ var assureHitSchemeOrEmpty = func(value any) error {
 	}
 	first := strings.TrimSpace(strings.Split(s, ",")[0])
 	lower := strings.ToLower(first)
-	for _, prefix := range []string{"http://", "https://", "ws://", "wss://", "stdio://"} {
+	for _, prefix := range []string{"http://", "https://", "ws://", "wss://", "grpc://", "grpcs://", "stdio://"} {
 		if strings.HasPrefix(lower, prefix) {
 			return nil
 		}
 	}
-	return errors.New("target URL must start with http://, https://, ws://, wss://, or stdio://")
+	return errors.New("target URL must start with http://, https://, ws://, wss://, grpc://, grpcs://, or stdio://")
 }
 
 var assureDurationNonNegative = func(value any) error {
@@ -206,9 +223,19 @@ var assureDurationNonNegative = func(value any) error {
 
 type explicitFlags struct {
 	hit      bool
+	terrain  bool
+	pack     bool
+	limit    bool
+	until    bool
+	ramp     bool
 	thinkMin bool
 	thinkMax bool
 	capture  bool
+	vus      bool
+	duration bool
+	rate     bool
+	rateRamp bool
+	capacity bool
 }
 
 var boolFlagNames = map[string]bool{
@@ -236,6 +263,8 @@ var boolFlagNames = map[string]bool{
 	argColor:                    true,
 	argMCPAllowWrites:           true,
 	argMCPIncludeResources:      true,
+	argGRPCPlaintext:            true,
+	argGRPCAllowWrites:          true,
 	argCapacity:                 true,
 	aliasCapacity:               true,
 	argCapacityConfirm:          true,
@@ -269,12 +298,32 @@ func scanExplicitFlags(args []string) explicitFlags {
 		switch name {
 		case argHit, aliasHit:
 			ef.hit = true
+		case argTerrain, aliasTerrain:
+			ef.terrain = true
+		case argPack, aliasPack:
+			ef.pack = true
+		case argLimit, aliasLimit:
+			ef.limit = true
+		case argUntil, aliasUntil:
+			ef.until = true
+		case argRamp, aliasRamp:
+			ef.ramp = true
 		case argThinkMin, aliasThinkMin:
 			ef.thinkMin = true
 		case argThinkMax, aliasThinkMax:
 			ef.thinkMax = true
 		case argCapture:
 			ef.capture = true
+		case argVUs:
+			ef.vus = true
+		case argDuration:
+			ef.duration = true
+		case argRate:
+			ef.rate = true
+		case argRateRamp:
+			ef.rateRamp = true
+		case argCapacity, aliasCapacity:
+			ef.capacity = true
 		}
 		if !hasEq && !boolFlagNames[name] {
 			i++ // skip flag value token
@@ -350,6 +399,9 @@ func run() int {
 	if len(os.Args) > 1 && os.Args[1] == "compare" {
 		return runCompare(os.Args[2:], os.Stdout, os.Stderr)
 	}
+	if len(os.Args) > 1 && os.Args[1] == "import" {
+		return runImport(os.Args[2:], os.Stdin, os.Stdout, os.Stderr)
+	}
 	os.Args = normalizeSubcommandArgs(os.Args)
 	explicit := scanExplicitFlags(os.Args[1:])
 
@@ -379,22 +431,33 @@ func run() int {
 		return exitError
 	}
 
-	// Dry-run validates config, probes Chromium/CDP, indexes origin (or discovers MCP), prints plan, and exits.
+	// Dry-run validates config, probes Chromium/CDP, indexes origin (or discovers MCP/gRPC), prints plan, and exits.
 	if cfg.DryRun {
 		defer func() { _ = capturer.Close() }()
 		var (
-			pool     *discovery.URLPool
-			workload *protocol.MCPWorkload
+			pool         *discovery.URLPool
+			mcpWorkload  *protocol.MCPWorkload
+			grpcWorkload *protocol.GRPCWorkload
 		)
 		if cfg.IsNonHTTP() {
 			pool = staticPoolFromTargets(cfg)
 			if cfg.Protocol == protocol.MCP && cfg.Plan == nil {
-				workload, err = discoverMCPOnce(ctx, cfg, ui.PrintProgress)
+				mcpWorkload, err = discoverMCPOnce(ctx, cfg, ui.PrintProgress)
 				if err != nil {
-					if workload != nil {
-						ui.PrintMCPDiscovery(workload)
+					if mcpWorkload != nil {
+						ui.PrintMCPDiscovery(mcpWorkload)
 					}
 					fmt.Fprintf(os.Stderr, "dry-run mcp discovery error: %v\n", err)
+					return exitError
+				}
+			}
+			if cfg.Protocol == protocol.GRPC && cfg.Plan == nil && strings.TrimSpace(cfg.GRPCMethod) == "" {
+				grpcWorkload, err = discoverGRPCOnce(ctx, cfg, ui.PrintProgress)
+				if err != nil {
+					if grpcWorkload != nil {
+						ui.PrintGRPCDiscovery(grpcWorkload)
+					}
+					fmt.Fprintf(os.Stderr, "dry-run grpc discovery error: %v\n", err)
 					return exitError
 				}
 			}
@@ -402,6 +465,7 @@ func run() int {
 			pool, err = discovery.BuildURLPool(ctx, firstTargetURL(cfg), discovery.BuildOptions{
 				Crawl:      cfg.Crawl,
 				CrawlDepth: cfg.CrawlDepth,
+				TLSConfig:  cfg.TLSConfig,
 				OnProgress: ui.PrintProgress,
 			})
 			if err != nil {
@@ -409,7 +473,7 @@ func run() int {
 				return exitError
 			}
 		}
-		ui.PrintDryRunWithMCP(cfg, pool, browserStatus, workload)
+		ui.PrintDryRunWithWorkloads(cfg, pool, browserStatus, mcpWorkload, grpcWorkload)
 		return exitOK
 	}
 
@@ -466,6 +530,10 @@ func run() int {
 	if w := sw.MCPWorkload(); w != nil {
 		rep.SetMCPWorkload(w)
 		ui.PrintMCPDiscovery(w)
+	}
+	if w := sw.GRPCWorkload(); w != nil {
+		rep.SetGRPCWorkload(w)
+		ui.PrintGRPCDiscovery(w)
 	}
 
 	rep.Attach(bus)
@@ -662,7 +730,7 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 func loadConfig(explicit explicitFlags) (swarm.Config, bool, error) {
 	figs := figtree.Grow()
 
-	figs.NewString(argHit, defaultHit, "Origin URL (or comma-separated pool: http(s)://, ws(s)://, or stdio://)").
+	figs.NewString(argHit, defaultHit, "Origin URL (or comma-separated pool: http(s)://, ws(s)://, grpc(s)://, or stdio://)").
 		WithAlias(argHit, aliasHit).
 		WithValidator(argHit, assureHitSchemeOrEmpty)
 
@@ -846,10 +914,10 @@ func loadConfig(explicit explicitFlags) (swarm.Config, bool, error) {
 		WithAlias(argMetricsURLLabel, aliasMetricsURLLabel).
 		WithValidator(argMetricsURLLabel, assureStringInSet("full", "path", "none"))
 
-	// v2.1 multi-protocol, load-balancer, auth-file, and capacity flags (S4: never raw secret flags).
-	figs.NewString(argProtocol, protocol.Auto, "Target protocol: auto, http, mcp, jsonrpc, ws, or sse").
+	// v2.1 multi-protocol, load-balancer, auth-file, TLS/mTLS, gRPC, arrival-rate, and capacity flags (S4: never raw secret flags).
+	figs.NewString(argProtocol, protocol.Auto, "Target protocol: auto, http, mcp, jsonrpc, ws, sse, or grpc").
 		WithAlias(argProtocol, aliasProtocol).
-		WithValidator(argProtocol, assureStringInSet(protocol.Auto, protocol.HTTP, protocol.MCP, protocol.JSONRPC, protocol.WS, protocol.SSE))
+		WithValidator(argProtocol, assureStringInSet(protocol.Auto, protocol.HTTP, protocol.MCP, protocol.JSONRPC, protocol.WS, protocol.SSE, protocol.GRPC))
 
 	figs.NewString(argTargetStrategy, swarm.TargetStrategyRoundRobin, "Multi-target selection strategy: round-robin, random, or sticky-lemming").
 		WithAlias(argTargetStrategy, aliasTargetStrategy).
@@ -890,6 +958,33 @@ func loadConfig(explicit explicitFlags) (swarm.Config, bool, error) {
 
 	figs.NewDuration(argSSEDuration, 0, "Maximum duration to hold an SSE stream per visit (0 disables)").
 		WithValidator(argSSEDuration, assureDurationNonNegative)
+
+	// Strict TLS 1.2/1.3 & mTLS flags (zero -tls-insecure flag by design; S4/S8/S9).
+	figs.NewString(argTLSCert, "", "Path to client certificate PEM file for mutual TLS (requires -tls-key)")
+	figs.NewString(argTLSKey, "", "Path to mode-0600 client private key PEM file for mutual TLS (requires -tls-cert)")
+	figs.NewString(argTLSCAFile, "", "Path to custom PEM CA bundle appended to system roots")
+	figs.NewString(argTLSMinVersion, "", "Minimum TLS protocol version enforced on outbound handshakes: 1.2 (default) or 1.3").
+		WithValidator(argTLSMinVersion, assureStringInSet("", discovery.TLSVersion12, discovery.TLSVersion13))
+	figs.NewString(argTLSServerName, "", "Override TLS SNI and server certificate hostname verification")
+
+	// Native gRPC flags (Server Reflection v1/v1alpha; grpcs:// TLS default).
+	figs.NewString(argGRPCMethod, "", "gRPC RPC method in pkg.Service/Method format for quick -protocol grpc runs")
+	figs.NewString(argGRPCBody, "", "JSON request payload for quick -grpc-method runs (defaults to {})")
+	figs.NewBool(argGRPCPlaintext, false, "Explicit opt-in required to dial plaintext grpc:// targets (default fails closed; prefer grpcs://)")
+	figs.NewBool(argGRPCAllowWrites, false, "Include non-read-only unary gRPC methods during reflection auto-discovery")
+
+	// Open-model arrival-rate pacing flags.
+	figs.NewString(argRate, "", "Open-model constant arrival rate (e.g. 200/s, 120/m, 3600/h, or 50; cannot combine with -rate-ramp)")
+	figs.NewString(argRateRamp, "", "Open-model linear arrival-rate ramp <start>:<end> over -until/-duration (e.g. 50/s:500/s)")
+	figs.NewInt(argRateMaxWorkers, 0, "Worker pool cap for open-model arrival-rate mode (0=auto, 1..32768)").
+		WithValidator(argRateMaxWorkers, figtree.AssureIntInRange(0, 32768))
+
+	// Ergonomic shorthand aliases for closed-loop VUs and duration.
+	figs.NewInt64(argVUs, 0, "Virtual users shorthand: maps to -terrain 1 -pack N -limit N -ramp 0s (1..100000)").
+		WithValidator(argVUs, figtree.AssureInt64InRange(0, 100_000))
+	figs.NewDuration(argDuration, 0, "Alias for -until (lifespan or open-model arrival window duration; < 24h)").
+		WithValidator(argDuration, assureDurationNonNegative).
+		WithValidator(argDuration, figtree.AssureDurationLessThan(24*time.Hour))
 
 	figs.NewBool(argCapacity, false, "Enable automated host capacity search mode (equivalent to 'lemmings capacity')").
 		WithAlias(argCapacity, aliasCapacity)
@@ -1039,6 +1134,11 @@ func loadConfig(explicit explicitFlags) (swarm.Config, bool, error) {
 		LBHeaders:                parseCSVList(*figs.String(argLBHeader)),
 		AuthBearer:               authBearer,
 		ExtraHeaders:             extraHeaders,
+		TLSCertFile:              *figs.String(argTLSCert),
+		TLSKeyFile:               *figs.String(argTLSKey),
+		TLSCAFile:                *figs.String(argTLSCAFile),
+		TLSMinVersion:            *figs.String(argTLSMinVersion),
+		TLSServerName:            *figs.String(argTLSServerName),
 		Protocol:                 *figs.String(argProtocol),
 		MCPTransport:             *figs.String(argMCPTransport),
 		MCPCmd:                   mcpCmd,
@@ -1053,6 +1153,11 @@ func loadConfig(explicit explicitFlags) (swarm.Config, bool, error) {
 		WSExpect:                 *figs.String(argWSExpect),
 		SSEMaxEvents:             *figs.Int(argSSEMaxEvents),
 		SSEDuration:              *figs.Duration(argSSEDuration),
+		GRPCMethod:               *figs.String(argGRPCMethod),
+		GRPCBody:                 *figs.String(argGRPCBody),
+		GRPCPlaintext:            *figs.Bool(argGRPCPlaintext),
+		GRPCAllowWrites:          *figs.Bool(argGRPCAllowWrites),
+		RateMaxWorkers:           *figs.Int(argRateMaxWorkers),
 		CapacityMode:             *figs.Bool(argCapacity),
 		CapacityStart:            *figs.Int(argCapacityStart),
 		CapacityMax:              *figs.Int(argCapacityMax),
@@ -1061,8 +1166,101 @@ func loadConfig(explicit explicitFlags) (swarm.Config, bool, error) {
 		CapacityCooldown:         *figs.Duration(argCapacityCooldown),
 		CapacityConfirm:          *figs.Bool(argCapacityConfirm),
 	}
+	if err := applyCLIExtensions(
+		&cfg,
+		explicit,
+		*figs.Int64(argVUs),
+		*figs.Duration(argDuration),
+		*figs.String(argRate),
+		*figs.String(argRateRamp),
+	); err != nil {
+		return swarm.Config{}, false, err
+	}
 	if cfg.Assets && (cfg.AssetsPerPage < 1 || cfg.AssetsPerPage > 64) {
 		return swarm.Config{}, false, fmt.Errorf("-assets-per-page must be 1..64 when -assets is enabled, got %d", cfg.AssetsPerPage)
 	}
 	return cfg, false, nil
+}
+
+// applyCLIExtensions parses open-model arrival-rate specs (-rate / -rate-ramp)
+// and resolves the ergonomic -vus and -duration aliases while failing closed on
+// conflicting flag combinations.
+func applyCLIExtensions(
+	cfg *swarm.Config,
+	explicit explicitFlags,
+	vus int64,
+	duration time.Duration,
+	rateRaw string,
+	rateRampRaw string,
+) error {
+	rateRaw = strings.TrimSpace(rateRaw)
+	rateRampRaw = strings.TrimSpace(rateRampRaw)
+	hasRate := explicit.rate || rateRaw != ""
+	hasRateRamp := explicit.rateRamp || rateRampRaw != ""
+
+	if hasRate && hasRateRamp {
+		return errors.New("-rate and -rate-ramp cannot both be specified")
+	}
+	if hasRate {
+		rps, err := swarm.ParseRateSpec(rateRaw)
+		if err != nil {
+			return fmt.Errorf("-rate: %w", err)
+		}
+		cfg.Rate = rps
+	}
+	if hasRateRamp {
+		startRPS, endRPS, err := swarm.ParseRateRampSpec(rateRampRaw)
+		if err != nil {
+			return fmt.Errorf("-rate-ramp: %w", err)
+		}
+		cfg.Rate = startRPS
+		cfg.RateEnd = endRPS
+	}
+
+	hasDuration := explicit.duration || duration > 0
+	if hasDuration {
+		if explicit.until {
+			return errors.New("-duration cannot be combined with -until")
+		}
+		if duration <= 0 {
+			return fmt.Errorf("-duration must be positive, got %s", duration)
+		}
+		if duration >= 24*time.Hour {
+			return fmt.Errorf("-duration must be less than 24h, got %s", duration)
+		}
+		cfg.Until = duration
+	}
+
+	hasVUs := explicit.vus || vus > 0
+	if hasVUs {
+		if vus < 1 || vus > 100_000 {
+			return fmt.Errorf("-vus must be 1..100000, got %d", vus)
+		}
+		if explicit.terrain {
+			return errors.New("-vus cannot be combined with -terrain")
+		}
+		if explicit.pack {
+			return errors.New("-vus cannot be combined with -pack")
+		}
+		if explicit.limit {
+			return errors.New("-vus cannot be combined with -limit")
+		}
+		if hasRate {
+			return errors.New("-vus cannot be combined with -rate")
+		}
+		if hasRateRamp {
+			return errors.New("-vus cannot be combined with -rate-ramp")
+		}
+		if explicit.capacity || cfg.CapacityMode {
+			return errors.New("-vus cannot be combined with -capacity")
+		}
+		cfg.Terrain = 1
+		cfg.Pack = vus
+		cfg.Limit = int(vus)
+		if !explicit.ramp {
+			cfg.Ramp = 0
+		}
+	}
+
+	return nil
 }
