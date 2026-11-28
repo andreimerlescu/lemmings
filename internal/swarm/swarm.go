@@ -459,7 +459,10 @@ func (s *Swarm) Run(ctx context.Context) error {
 		setupStores, completedSetup, setupErr = s.runPlanSetup(runCtx)
 		if setupErr != nil {
 			s.runPlanTeardown(ctx, setupStores, completedSetup)
-			s.events.Emit(events.Event{Kind: events.SwarmDone})
+			s.events.Emit(events.Event{
+				Kind:        events.SwarmDone,
+				RateDropped: s.metrics.RateDropped.Load(),
+			})
 			return setupErr
 		}
 		if len(s.setupVars) > 0 {
@@ -551,7 +554,10 @@ func (s *Swarm) Run(ctx context.Context) error {
 		s.runPlanTeardown(ctx, setupStores, nil)
 	}
 
-	s.events.Emit(events.Event{Kind: events.SwarmDone})
+	s.events.Emit(events.Event{
+		Kind:        events.SwarmDone,
+		RateDropped: s.metrics.RateDropped.Load(),
+	})
 	return runErr
 }
 

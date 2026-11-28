@@ -35,7 +35,7 @@ Weak and legacy suites (CBC mode, RC4, 3DES, static RSA key exchange, and SHA-1 
 
 Lemmings intentionally provides **no** `-tls-insecure`, `--insecure`, or `-k` CLI flag:
 
-1. **Always verified:** `tls.Config.InsecureSkipVerify` is never set to `true` anywhere in the codebase. Even when internal callers inject a pre-built `*tls.Config`, `swarm.Config.Validate()` and `protocol.cloneAuthConfig()` defensively clone the config, force `InsecureSkipVerify = false`, and clamp `MinVersion >= tls.VersionTLS12` (with modern TLS 1.2 cipher suites enforced whenever `MinVersion == tls.VersionTLS12`).
+1. **Always verified:** `tls.Config.InsecureSkipVerify` is never set to `true` anywhere in the codebase. Even when internal callers inject a pre-built `*tls.Config`, `swarm.Config.Validate()`, `swarm.NewHTTPTransport()`, `discovery.BuildURLPool()`, and `protocol.tlsConfigForAuth()` defensively clone the config, force `InsecureSkipVerify = false`, and clamp `MinVersion >= tls.VersionTLS12` (with modern TLS 1.2 cipher suites enforced whenever `MinVersion == tls.VersionTLS12`).
 2. **Private PKI & staging environments:** Testing a service signed by an internal corporate CA, a Kubernetes `cert-manager` issuer, or `mkcert` should **never** turn off certificate validation. Supply the root or intermediate CA certificate via `-tls-ca-file` instead so hostname checks, expiration checks, and chain validation stay active.
 3. **cURL importer guard:** When importing commands with `lemmings import curl`, any `-k` or `--insecure` flag is stripped with an explicit warning reminding you to pass `-tls-ca-file` at runtime instead.
 4. **gRPC plaintext guard:** Plaintext `grpc://` endpoints fail closed (`ErrGRPCPlaintextDisallowed`) unless you explicitly opt in with `-grpc-plaintext` (typically for loopback development). Production gRPC targets should always use `grpcs://`.
@@ -132,7 +132,7 @@ When TLS handshakes, TLS errors, or explicit TLS flags are present, reports incl
 
 | JSON Field | Type | Description |
 | --- | --- | --- |
-| `min_version_configured` | `string` | Configured floor (`"1.2"` or `"1.3"`). |
+| `min_version_configured` | `string` | Configured floor (`"TLS 1.2"` or `"TLS 1.3"`). |
 | `mutual_tls` | `bool` | `true` when client certificate authentication (`-tls-cert`/`-tls-key`) was active. |
 | `handshakes` | `int64` | Total visits reporting completed TLS telemetry. |
 | `handshake_errors` | `int64` | Total visits failing with `ErrorKind == "tls"` (untrusted CA, hostname mismatch, expired cert, or rejected cipher/version). |

@@ -80,7 +80,7 @@ Coming from k6 or Locust and just want virtual users + run duration without thin
 
 | Alias | Maps To | Example |
 | --- | --- | --- |
-| `-vus <N>` | Single-terrain closed-loop concurrency (`-terrain 1 -pack N -limit N`), or worker pool size when combined cleanly with rate workflows. | `lemmings -hit https://api.example.test/ -vus 50 -duration 60s` |
+| `-vus <N>` | Single-terrain closed-loop concurrency (`-terrain 1 -pack N -limit N -ramp 0s`). Mutually exclusive with `-terrain`, `-pack`, `-limit`, `-rate`, `-rate-ramp`, and `-capacity` (in open-model rate mode, cap concurrency with `-rate-max-workers`). | `lemmings -hit https://api.example.test/ -vus 50 -duration 60s` |
 | `-duration <dur>` | Alias for `-until <dur>` (lifespan / arrival window duration). | `-duration 2m` ≡ `-until 2m` |
 
 When you want explicit multi-wave ramp topologies or multi-terrain grouping (e.g., 8 terrains × 25 lemmings ramped over 30s with `-ramp-shape fibonacci`), continue using native `-terrain`, `-pack`, `-limit`, `-ramp`, and `-until`.
