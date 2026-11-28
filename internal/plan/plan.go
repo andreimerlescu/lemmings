@@ -47,6 +47,15 @@ var (
 		http.MethodHead:    true,
 		http.MethodOptions: true,
 	}
+
+	allowedProtocols = map[string]bool{
+		"":        true,
+		"http":    true,
+		"mcp":     true,
+		"jsonrpc": true,
+		"ws":      true,
+		"sse":     true,
+	}
 )
 
 // NameValue is a canonical name/value pair in YAML that also accepts "key" as
@@ -415,6 +424,129 @@ type ExpectBody struct {
 	NotContains string `yaml:"not-contains,omitempty" json:"not_contains,omitempty"`
 }
 
+// PlanExtract extracts a runtime variable from a response header, JSON dotted
+// path, or regular expression into a lemming's VarStore. Exactly one of Header,
+// JSON, or Regex must be non-empty. Regex is compiled once at plan load time.
+type PlanExtract struct {
+	Name     string         `yaml:"name" json:"name"`
+	Header   string         `yaml:"header,omitempty" json:"header,omitempty"`
+	JSON     string         `yaml:"json,omitempty" json:"json,omitempty"`
+	Regex    string         `yaml:"regex,omitempty" json:"regex,omitempty"`
+	Optional bool           `yaml:"optional,omitempty" json:"optional,omitempty"`
+	re       *regexp.Regexp `yaml:"-" json:"-"`
+}
+
+// ExpectJSON asserts presence, absence, or stringified value matchers against
+// a dotted JSON path resolved via LookupJSONPath. Exists: false cannot be
+// combined with positive value matchers.
+type ExpectJSON struct {
+	Path              string     `yaml:"path" json:"path"`
+	Exists            *bool      `yaml:"exists,omitempty" json:"exists,omitempty"`
+	Is                string     `yaml:"is,omitempty" json:"is,omitempty"`
+	Contains          string     `yaml:"contains,omitempty" json:"contains,omitempty"`
+	NotContains       string     `yaml:"not-contains,omitempty" json:"not_contains,omitempty"`
+	BeginsWith        string     `yaml:"begins-with,omitempty" json:"begins_with,omitempty"`
+	EndsWith          string     `yaml:"ends-with,omitempty" json:"ends_with,omitempty"`
+	IsOne             StringList `yaml:"is-one,omitempty" json:"is_one,omitempty"`
+	hasPositiveOption bool
+}
+
+func (ej ExpectJSON) hasPositiveMatcher() bool {
+	return ej.hasPositiveOption ||
+		ej.Is != "" ||
+		ej.Contains != "" ||
+		ej.BeginsWith != "" ||
+		ej.EndsWith != "" ||
+		len(ej.IsOne) > 0
+}
+
+// UnmarshalYAML decodes ExpectJSON strictly, coercing scalar matcher values to
+// strings and rejecting duplicate keys, unknown keys, non-boolean exists, and
+// combining exists: false with positive value matchers.
+func (ej *ExpectJSON) UnmarshalYAML(node *yaml.Node) error {
+	node = derefAlias(node)
+	if node == nil || node.Kind != yaml.MappingNode {
+		return fmt.Errorf("line %d: want-json entry must be a mapping", nodeLine(node))
+	}
+	var out ExpectJSON
+	seen := make(map[string]bool, len(node.Content)/2)
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		kNode := derefAlias(node.Content[i])
+		vNode := derefAlias(node.Content[i+1])
+		k, err := scalarToString(kNode, "want-json")
+		if err != nil {
+			return err
+		}
+		if seen[k] {
+			return fmt.Errorf("line %d: duplicate field %q in want-json", kNode.Line, k)
+		}
+		seen[k] = true
+		switch k {
+		case "path":
+			val, err := scalarToString(vNode, k)
+			if err != nil {
+				return err
+			}
+			out.Path = val
+		case "exists":
+			if vNode == nil || vNode.Kind != yaml.ScalarNode || vNode.Tag != "!!bool" {
+				return fmt.Errorf("line %d: field \"exists\" in want-json must be a boolean", nodeLine(vNode))
+			}
+			var b bool
+			if err := vNode.Decode(&b); err != nil {
+				return fmt.Errorf("line %d: invalid \"exists\" boolean: %w", vNode.Line, err)
+			}
+			out.Exists = &b
+		case "is":
+			val, err := scalarToString(vNode, k)
+			if err != nil {
+				return err
+			}
+			out.Is = val
+			out.hasPositiveOption = true
+		case "contains":
+			val, err := scalarToString(vNode, k)
+			if err != nil {
+				return err
+			}
+			out.Contains = val
+			out.hasPositiveOption = true
+		case "not-contains":
+			val, err := scalarToString(vNode, k)
+			if err != nil {
+				return err
+			}
+			out.NotContains = val
+		case "begins-with":
+			val, err := scalarToString(vNode, k)
+			if err != nil {
+				return err
+			}
+			out.BeginsWith = val
+			out.hasPositiveOption = true
+		case "ends-with":
+			val, err := scalarToString(vNode, k)
+			if err != nil {
+				return err
+			}
+			out.EndsWith = val
+			out.hasPositiveOption = true
+		case "is-one":
+			if err := out.IsOne.UnmarshalYAML(vNode); err != nil {
+				return err
+			}
+			out.hasPositiveOption = true
+		default:
+			return fmt.Errorf("line %d: unknown field %q in want-json", kNode.Line, k)
+		}
+	}
+	if out.Exists != nil && !*out.Exists && out.hasPositiveMatcher() {
+		return fmt.Errorf("line %d: want-json entry cannot combine \"exists: false\" with positive value matchers", node.Line)
+	}
+	*ej = out
+	return nil
+}
+
 // StatusRange is an inclusive HTTP status code range [Min, Max].
 type StatusRange struct {
 	Min int `json:"min"`
@@ -599,11 +731,17 @@ func parseStatusCode(s string) (int, error) {
 	return code, nil
 }
 
-// PlanItem is one ordered HTTP step in a Plan.
+// PlanItem is one ordered HTTP or protocol step in a Plan.
+//
+// PlanItem values returned by ParsePlanYAML/LoadSuite are immutable templates
+// shared across lemming goroutines (R1). Callers interpolating runtime
+// variables into MCPArgs or RPCParams must use VarStore.InterpolateAny to deep-
+// copy before mutating or marshaling.
 type PlanItem struct {
 	Name            string         `yaml:"name" json:"name"`
 	Path            string         `yaml:"path" json:"path"`
 	Method          string         `yaml:"method,omitempty" json:"method,omitempty"`
+	Protocol        string         `yaml:"protocol,omitempty" json:"protocol,omitempty"`
 	Chill           *time.Duration `yaml:"chill,omitempty" json:"chill,omitempty"`
 	FollowRedirects *bool          `yaml:"follow-redirects,omitempty" json:"follow_redirects,omitempty"`
 	StopOnFail      *bool          `yaml:"stop-on-fail,omitempty" json:"stop_on_fail,omitempty"`
@@ -618,6 +756,20 @@ type PlanItem struct {
 	WantContentType string         `yaml:"want-content-type,omitempty" json:"want_content_type,omitempty"`
 	WantTitle       string         `yaml:"want-title,omitempty" json:"want_title,omitempty"`
 	WantSelectors   []string       `yaml:"want-selectors,omitempty" json:"want_selectors,omitempty"`
+	Extract         []PlanExtract  `yaml:"extract,omitempty" json:"extract,omitempty"`
+	WantJSON        []ExpectJSON   `yaml:"want-json,omitempty" json:"want_json,omitempty"`
+	MCPMethod       string         `yaml:"mcp-method,omitempty" json:"mcp_method,omitempty"`
+	MCPTool         string         `yaml:"mcp-tool,omitempty" json:"mcp_tool,omitempty"`
+	MCPArgs         map[string]any `yaml:"mcp-args,omitempty" json:"-"`
+	RPCMethod       string         `yaml:"rpc-method,omitempty" json:"rpc_method,omitempty"`
+	RPCParams       any            `yaml:"rpc-params,omitempty" json:"-"`
+	WSSend          string         `yaml:"ws-send,omitempty" json:"-"`
+	WSExpect        string         `yaml:"ws-expect,omitempty" json:"ws_expect,omitempty"`
+	WSWait          *time.Duration `yaml:"ws-wait,omitempty" json:"ws_wait,omitempty"`
+	WSClose         bool           `yaml:"ws-close,omitempty" json:"ws_close,omitempty"`
+	SSEEvents       int            `yaml:"sse-events,omitempty" json:"sse_events,omitempty"`
+	SSEDuration     *time.Duration `yaml:"sse-duration,omitempty" json:"sse_duration,omitempty"`
+	WantEvent       string         `yaml:"want-event,omitempty" json:"want_event,omitempty"`
 }
 
 // EffectiveMethod returns the canonical uppercase HTTP method, defaulting to GET.
@@ -627,6 +779,32 @@ func (item PlanItem) EffectiveMethod() string {
 		return http.MethodGet
 	}
 	return m
+}
+
+// EffectiveProtocol resolves the step's effective protocol, inferring from
+// protocol-specific fields first ("mcp", "jsonrpc", "ws", "sse"), then falling
+// back through item.Protocol -> planProto -> defaultProto -> "http".
+func (item PlanItem) EffectiveProtocol(planProto, defaultProto string) string {
+	switch {
+	case item.MCPTool != "" || item.MCPMethod != "":
+		return "mcp"
+	case item.RPCMethod != "":
+		return "jsonrpc"
+	case item.WSSend != "" || item.WSExpect != "" || item.WSClose:
+		return "ws"
+	case item.SSEEvents > 0 || item.SSEDuration != nil || item.WantEvent != "":
+		return "sse"
+	}
+	if p := normalizeProtocol(item.Protocol); p != "" {
+		return p
+	}
+	if p := normalizeProtocol(planProto); p != "" {
+		return p
+	}
+	if p := normalizeProtocol(defaultProto); p != "" {
+		return p
+	}
+	return "http"
 }
 
 // ShouldFollowRedirects reports whether HTTP redirects should be followed for
@@ -654,21 +832,42 @@ func (item PlanItem) HasRequestBody() bool {
 	return len(item.WithBody) > 0 || item.Body != ""
 }
 
-// Plan is one ordered sequence of HTTP steps representing a user persona or scenario.
+// Plan is one ordered sequence of HTTP or protocol steps representing a user
+// persona or scenario.
 type Plan struct {
 	Name       string     `yaml:"name,omitempty" json:"name"`
 	Weight     int        `yaml:"weight,omitempty" json:"weight"`
 	StopOnFail bool       `yaml:"stop-on-fail,omitempty" json:"stop_on_fail,omitempty"`
 	Loop       bool       `yaml:"loop,omitempty" json:"loop,omitempty"`
+	Protocol   string     `yaml:"protocol,omitempty" json:"protocol,omitempty"`
 	Items      []PlanItem `yaml:"plan" json:"plan"`
 }
 
-// HasNonGET reports whether any step in the plan uses an HTTP method other than GET.
+// HasNonHTTP reports whether any step in the plan resolves to a protocol other
+// than "http" (such as mcp, jsonrpc, ws, or sse).
+func (p *Plan) HasNonHTTP() bool {
+	if p == nil {
+		return false
+	}
+	for _, item := range p.Items {
+		if item.EffectiveProtocol(p.Protocol, "http") != "http" {
+			return true
+		}
+	}
+	return false
+}
+
+// HasNonGET reports whether any step in the plan uses a non-HTTP protocol or an
+// HTTP method other than GET (keeping browser Scouts safely off non-HTTP and
+// state-changing steps).
 func (p *Plan) HasNonGET() bool {
 	if p == nil {
 		return false
 	}
 	for _, item := range p.Items {
+		if item.EffectiveProtocol(p.Protocol, "http") != "http" {
+			return true
+		}
 		if item.EffectiveMethod() != http.MethodGet {
 			return true
 		}
@@ -747,7 +946,20 @@ func (s *Suite) Pick(planCohortIndex int64) *Plan {
 	return s.Plans[len(s.Plans)-1]
 }
 
-// HasNonGET reports whether any plan in the suite contains a non-GET step.
+// HasNonHTTP reports whether any plan in the suite contains a non-HTTP step.
+func (s *Suite) HasNonHTTP() bool {
+	if s == nil {
+		return false
+	}
+	for _, p := range s.Plans {
+		if p.HasNonHTTP() {
+			return true
+		}
+	}
+	return false
+}
+
+// HasNonGET reports whether any plan in the suite contains a non-HTTP or non-GET step.
 func (s *Suite) HasNonGET() bool {
 	if s == nil {
 		return false
@@ -910,6 +1122,11 @@ func ParsePlanYAML(r io.Reader, defaultName, hit string, maxItems int) ([]*Plan,
 		return nil, fmt.Errorf("plan %q: must specify top-level \"plan\" or \"plans\"", defaultName)
 	}
 
+	baseHit, err := resolveBaseHit(hit)
+	if err != nil {
+		return nil, fmt.Errorf("plan %q: invalid target: %w", defaultName, err)
+	}
+
 	baseName := strings.TrimSpace(defaultName)
 	if baseName == "" {
 		baseName = "plan"
@@ -922,16 +1139,17 @@ func ParsePlanYAML(r io.Reader, defaultName, hit string, maxItems int) ([]*Plan,
 			Weight:     raw.Weight,
 			StopOnFail: raw.StopOnFail,
 			Loop:       raw.Loop,
+			Protocol:   raw.Protocol,
 			Items:      raw.Plan,
 		}
-		p, err := buildPlan(rp, baseName, hit, maxItems)
+		p, err := buildPlan(rp, baseName, baseHit, maxItems)
 		if err != nil {
 			return nil, err
 		}
 		plans = []*Plan{p}
 	} else {
-		if raw.Name != "" || raw.Weight != 0 || raw.StopOnFail || raw.Loop {
-			return nil, fmt.Errorf("plan %q: top-level name, weight, stop-on-fail, and loop cannot be set alongside \"plans\"", defaultName)
+		if raw.Name != "" || raw.Weight != 0 || raw.StopOnFail || raw.Loop || raw.Protocol != "" {
+			return nil, fmt.Errorf("plan %q: top-level name, weight, stop-on-fail, loop, and protocol cannot be set alongside \"plans\"", defaultName)
 		}
 		if len(*raw.Plans) == 0 {
 			return nil, fmt.Errorf("plan %q: \"plans\" must contain at least 1 plan", defaultName)
@@ -943,7 +1161,7 @@ func ParsePlanYAML(r io.Reader, defaultName, hit string, maxItems int) ([]*Plan,
 		seenNames := make(map[string]bool, len(*raw.Plans))
 		for i, rp := range *raw.Plans {
 			fallback := fmt.Sprintf("%s-%d", baseName, i+1)
-			p, err := buildPlan(rp, fallback, hit, maxItems)
+			p, err := buildPlan(rp, fallback, baseHit, maxItems)
 			if err != nil {
 				return nil, err
 			}
@@ -980,26 +1198,56 @@ func planReadLimit(maxItems int) int64 {
 type yamlDuration time.Duration
 
 func (d *yamlDuration) UnmarshalYAML(node *yaml.Node) error {
-	node = derefAlias(node)
-	if node == nil || node.Kind != yaml.ScalarNode {
-		return fmt.Errorf("line %d: chill must be a duration string (e.g. \"30s\", \"500ms\", \"0s\")", nodeLine(node))
-	}
-	if node.Tag == "!!null" {
-		return nil
-	}
-	raw := strings.TrimSpace(node.Value)
-	if raw == "" {
-		return fmt.Errorf("line %d: chill duration must not be empty", node.Line)
-	}
-	parsed, err := time.ParseDuration(raw)
+	parsed, err := unmarshalYAMLDuration(node, "chill")
 	if err != nil {
-		return fmt.Errorf("line %d: invalid chill duration %q: %w", node.Line, node.Value, err)
-	}
-	if parsed < 0 {
-		return fmt.Errorf("line %d: chill duration %q must not be negative", node.Line, node.Value)
+		return err
 	}
 	*d = yamlDuration(parsed)
 	return nil
+}
+
+type yamlWSWait time.Duration
+
+func (d *yamlWSWait) UnmarshalYAML(node *yaml.Node) error {
+	parsed, err := unmarshalYAMLDuration(node, "ws-wait")
+	if err != nil {
+		return err
+	}
+	*d = yamlWSWait(parsed)
+	return nil
+}
+
+type yamlSSEDuration time.Duration
+
+func (d *yamlSSEDuration) UnmarshalYAML(node *yaml.Node) error {
+	parsed, err := unmarshalYAMLDuration(node, "sse-duration")
+	if err != nil {
+		return err
+	}
+	*d = yamlSSEDuration(parsed)
+	return nil
+}
+
+func unmarshalYAMLDuration(node *yaml.Node, field string) (time.Duration, error) {
+	node = derefAlias(node)
+	if node == nil || node.Kind != yaml.ScalarNode {
+		return 0, fmt.Errorf("line %d: %s must be a duration string (e.g. \"30s\", \"500ms\", \"0s\")", nodeLine(node), field)
+	}
+	if node.Tag == "!!null" {
+		return 0, nil
+	}
+	raw := strings.TrimSpace(node.Value)
+	if raw == "" {
+		return 0, fmt.Errorf("line %d: %s duration must not be empty", node.Line, field)
+	}
+	parsed, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("line %d: invalid %s duration %q: %w", node.Line, field, node.Value, err)
+	}
+	if parsed < 0 {
+		return 0, fmt.Errorf("line %d: %s duration %q must not be negative", node.Line, field, node.Value)
+	}
+	return parsed, nil
 }
 
 type rawPlanFile struct {
@@ -1007,6 +1255,7 @@ type rawPlanFile struct {
 	Weight     int            `yaml:"weight"`
 	StopOnFail bool           `yaml:"stop-on-fail"`
 	Loop       bool           `yaml:"loop"`
+	Protocol   string         `yaml:"protocol"`
 	Plan       *[]rawPlanItem `yaml:"plan"`
 	Plans      *[]rawPlan     `yaml:"plans"`
 }
@@ -1016,27 +1265,43 @@ type rawPlan struct {
 	Weight     int            `yaml:"weight"`
 	StopOnFail bool           `yaml:"stop-on-fail"`
 	Loop       bool           `yaml:"loop"`
+	Protocol   string         `yaml:"protocol"`
 	Items      *[]rawPlanItem `yaml:"plan"`
 }
 
 type rawPlanItem struct {
-	Name            string         `yaml:"name"`
-	Path            string         `yaml:"path"`
-	Method          string         `yaml:"method"`
-	Chill           *yamlDuration  `yaml:"chill"`
-	FollowRedirects *bool          `yaml:"follow-redirects"`
-	StopOnFail      *bool          `yaml:"stop-on-fail"`
-	WithCookies     []PlanCookie   `yaml:"with-cookies"`
-	WithHeaders     []PlanHeader   `yaml:"with-headers"`
-	WithBody        *[]PlanBody    `yaml:"with-body"`
-	Body            *string        `yaml:"body"`
-	WantStatus      StatusSpec     `yaml:"want-status"`
-	WantHeaders     []ExpectHeader `yaml:"want-headers"`
-	WantCookies     []ExpectCookie `yaml:"want-cookies"`
-	WantBody        []ExpectBody   `yaml:"want-body"`
-	WantContentType string         `yaml:"want-content-type"`
-	WantTitle       string         `yaml:"want-title"`
-	WantSelectors   []string       `yaml:"want-selectors"`
+	Name            string           `yaml:"name"`
+	Path            string           `yaml:"path"`
+	Method          string           `yaml:"method"`
+	Protocol        string           `yaml:"protocol"`
+	Chill           *yamlDuration    `yaml:"chill"`
+	FollowRedirects *bool            `yaml:"follow-redirects"`
+	StopOnFail      *bool            `yaml:"stop-on-fail"`
+	WithCookies     []PlanCookie     `yaml:"with-cookies"`
+	WithHeaders     []PlanHeader     `yaml:"with-headers"`
+	WithBody        *[]PlanBody      `yaml:"with-body"`
+	Body            *string          `yaml:"body"`
+	WantStatus      StatusSpec       `yaml:"want-status"`
+	WantHeaders     []ExpectHeader   `yaml:"want-headers"`
+	WantCookies     []ExpectCookie   `yaml:"want-cookies"`
+	WantBody        []ExpectBody     `yaml:"want-body"`
+	WantContentType string           `yaml:"want-content-type"`
+	WantTitle       string           `yaml:"want-title"`
+	WantSelectors   []string         `yaml:"want-selectors"`
+	Extract         []PlanExtract    `yaml:"extract"`
+	WantJSON        []ExpectJSON     `yaml:"want-json"`
+	MCPMethod       string           `yaml:"mcp-method"`
+	MCPTool         string           `yaml:"mcp-tool"`
+	MCPArgs         map[string]any   `yaml:"mcp-args"`
+	RPCMethod       string           `yaml:"rpc-method"`
+	RPCParams       any              `yaml:"rpc-params"`
+	WSSend          string           `yaml:"ws-send"`
+	WSExpect        string           `yaml:"ws-expect"`
+	WSWait          *yamlWSWait      `yaml:"ws-wait"`
+	WSClose         bool             `yaml:"ws-close"`
+	SSEEvents       int              `yaml:"sse-events"`
+	SSEDuration     *yamlSSEDuration `yaml:"sse-duration"`
+	WantEvent       string           `yaml:"want-event"`
 }
 
 func buildPlan(rp rawPlan, fallbackName, hit string, maxItems int) (*Plan, error) {
@@ -1052,6 +1317,11 @@ func buildPlan(rp rawPlan, fallbackName, hit string, maxItems int) (*Plan, error
 		weight = 1
 	}
 
+	planProto := normalizeProtocol(rp.Protocol)
+	if !allowedProtocols[planProto] {
+		return nil, fmt.Errorf("plan %q: unsupported protocol %q", name, rp.Protocol)
+	}
+
 	var rawItems []rawPlanItem
 	if rp.Items != nil {
 		rawItems = *rp.Items
@@ -1065,7 +1335,7 @@ func buildPlan(rp rawPlan, fallbackName, hit string, maxItems int) (*Plan, error
 
 	items := make([]PlanItem, len(rawItems))
 	for i, ri := range rawItems {
-		item, err := convertAndValidateItem(name, i, ri, hit)
+		item, err := convertAndValidateItem(name, planProto, i, ri, hit)
 		if err != nil {
 			return nil, err
 		}
@@ -1077,18 +1347,93 @@ func buildPlan(rp rawPlan, fallbackName, hit string, maxItems int) (*Plan, error
 		Weight:     weight,
 		StopOnFail: rp.StopOnFail,
 		Loop:       rp.Loop,
+		Protocol:   planProto,
 		Items:      items,
 	}, nil
 }
 
-func convertAndValidateItem(planName string, idx int, ri rawPlanItem, hit string) (PlanItem, error) {
+func convertAndValidateItem(planName, planProto string, idx int, ri rawPlanItem, hit string) (PlanItem, error) {
 	stepName := strings.TrimSpace(ri.Name)
 	if stepName == "" {
 		stepName = fmt.Sprintf("step-%d", idx+1)
 	}
 
-	if strings.TrimSpace(ri.Path) == "" || discovery.ResolveURL(hit, ri.Path) == "" {
-		return PlanItem{}, fmt.Errorf("plan %q step %q: path %q must stay on %s", planName, stepName, ri.Path, discovery.SafeURL(hit))
+	itemProto := normalizeProtocol(ri.Protocol)
+	if !allowedProtocols[itemProto] {
+		return PlanItem{}, fmt.Errorf("plan %q step %q: unsupported protocol %q", planName, stepName, ri.Protocol)
+	}
+
+	var wsWait *time.Duration
+	if ri.WSWait != nil {
+		d := time.Duration(*ri.WSWait)
+		if d < 0 {
+			return PlanItem{}, fmt.Errorf("plan %q step %q: ws-wait must not be negative", planName, stepName)
+		}
+		wsWait = &d
+	}
+
+	if ri.SSEEvents < 0 {
+		return PlanItem{}, fmt.Errorf("plan %q step %q: sse-events must be >= 0, got %d", planName, stepName, ri.SSEEvents)
+	}
+
+	var sseDuration *time.Duration
+	if ri.SSEDuration != nil {
+		d := time.Duration(*ri.SSEDuration)
+		if d < 0 {
+			return PlanItem{}, fmt.Errorf("plan %q step %q: sse-duration must not be negative", planName, stepName)
+		}
+		sseDuration = &d
+	}
+
+	wsSend := ri.WSSend
+	if wsSend != "" {
+		expanded, err := expandEnvStrict(wsSend)
+		if err != nil {
+			return PlanItem{}, fmt.Errorf("plan %q step %q: ws-send: %w", planName, stepName, err)
+		}
+		wsSend = expanded
+	}
+
+	var mcpArgs map[string]any
+	if ri.MCPArgs != nil {
+		expanded, err := expandEnvMap(ri.MCPArgs, 0)
+		if err != nil {
+			return PlanItem{}, fmt.Errorf("plan %q step %q: mcp-args: %w", planName, stepName, err)
+		}
+		mcpArgs = expanded
+	}
+
+	var rpcParams any
+	if ri.RPCParams != nil {
+		expanded, err := expandEnvAny(ri.RPCParams, 0)
+		if err != nil {
+			return PlanItem{}, fmt.Errorf("plan %q step %q: rpc-params: %w", planName, stepName, err)
+		}
+		rpcParams = expanded
+	}
+
+	probeItem := PlanItem{
+		Protocol:    itemProto,
+		MCPMethod:   ri.MCPMethod,
+		MCPTool:     ri.MCPTool,
+		RPCMethod:   ri.RPCMethod,
+		WSSend:      wsSend,
+		WSExpect:    ri.WSExpect,
+		WSClose:     ri.WSClose,
+		SSEEvents:   ri.SSEEvents,
+		SSEDuration: sseDuration,
+		WantEvent:   ri.WantEvent,
+	}
+	stepProto := probeItem.EffectiveProtocol(planProto, "http")
+
+	if stepProto == "http" {
+		if strings.TrimSpace(ri.Path) == "" || !validateStepPath(hit, ri.Path) {
+			return PlanItem{}, fmt.Errorf("plan %q step %q: path %q must stay on %s", planName, stepName, ri.Path, discovery.SafeURL(hit))
+		}
+	} else if strings.TrimSpace(ri.Path) != "" {
+		if !validateStepPath(hit, ri.Path) {
+			return PlanItem{}, fmt.Errorf("plan %q step %q: path %q must stay on %s", planName, stepName, ri.Path, discovery.SafeURL(hit))
+		}
 	}
 
 	method := strings.ToUpper(strings.TrimSpace(ri.Method))
@@ -1231,10 +1576,74 @@ func convertAndValidateItem(planName string, idx int, ri rawPlanItem, hit string
 		}
 	}
 
+	// Validate and pre-compile extract rules.
+	var extracts []PlanExtract
+	if len(ri.Extract) > 0 {
+		extracts = make([]PlanExtract, len(ri.Extract))
+		for j, ex := range ri.Extract {
+			if !isEnvVarName(ex.Name) {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: extract[%d] name %q must match [A-Za-z_][A-Za-z0-9_]*", planName, stepName, j, ex.Name)
+			}
+			sources := 0
+			if ex.Header != "" {
+				sources++
+			}
+			if ex.JSON != "" {
+				sources++
+			}
+			if ex.Regex != "" {
+				sources++
+			}
+			if sources != 1 {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: extract[%d] %q must specify exactly one of header, json, or regex", planName, stepName, j, ex.Name)
+			}
+			if ex.Header != "" {
+				if strings.TrimSpace(ex.Header) == "" {
+					return PlanItem{}, fmt.Errorf("plan %q step %q: extract[%d] %q header must not be empty", planName, stepName, j, ex.Name)
+				}
+				if hasControlChars(ex.Header) {
+					return PlanItem{}, fmt.Errorf("plan %q step %q: extract[%d] %q header must not contain CR, LF, or NUL", planName, stepName, j, ex.Name)
+				}
+			}
+			if ex.JSON != "" {
+				if strings.TrimSpace(ex.JSON) == "" || hasEmptyPathSegment(ex.JSON) {
+					return PlanItem{}, fmt.Errorf("plan %q step %q: extract[%d] %q invalid json path %q", planName, stepName, j, ex.Name, ex.JSON)
+				}
+			}
+			var compiled *regexp.Regexp
+			if ex.Regex != "" {
+				re, err := regexp.Compile(ex.Regex)
+				if err != nil {
+					return PlanItem{}, fmt.Errorf("plan %q step %q: extract[%d] %q invalid regex: %w", planName, stepName, j, ex.Name, err)
+				}
+				compiled = re
+			}
+			extracts[j] = PlanExtract{
+				Name:     ex.Name,
+				Header:   ex.Header,
+				JSON:     ex.JSON,
+				Regex:    ex.Regex,
+				Optional: ex.Optional,
+				re:       compiled,
+			}
+		}
+	}
+
+	// Validate want-json.
+	for j, ej := range ri.WantJSON {
+		if strings.TrimSpace(ej.Path) == "" {
+			return PlanItem{}, fmt.Errorf("plan %q step %q: want-json[%d] path must not be empty", planName, stepName, j)
+		}
+		if ej.Exists != nil && !*ej.Exists && ej.hasPositiveMatcher() {
+			return PlanItem{}, fmt.Errorf("plan %q step %q: want-json[%d] %q cannot combine \"exists: false\" with positive value matchers", planName, stepName, j, ej.Path)
+		}
+	}
+
 	return PlanItem{
 		Name:            stepName,
 		Path:            ri.Path,
 		Method:          method,
+		Protocol:        itemProto,
 		Chill:           chill,
 		FollowRedirects: ri.FollowRedirects,
 		StopOnFail:      ri.StopOnFail,
@@ -1249,6 +1658,20 @@ func convertAndValidateItem(planName string, idx int, ri rawPlanItem, hit string
 		WantContentType: ri.WantContentType,
 		WantTitle:       ri.WantTitle,
 		WantSelectors:   ri.WantSelectors,
+		Extract:         extracts,
+		WantJSON:        ri.WantJSON,
+		MCPMethod:       ri.MCPMethod,
+		MCPTool:         ri.MCPTool,
+		MCPArgs:         mcpArgs,
+		RPCMethod:       ri.RPCMethod,
+		RPCParams:       rpcParams,
+		WSSend:          wsSend,
+		WSExpect:        ri.WSExpect,
+		WSWait:          wsWait,
+		WSClose:         ri.WSClose,
+		SSEEvents:       ri.SSEEvents,
+		SSEDuration:     sseDuration,
+		WantEvent:       ri.WantEvent,
 	}, nil
 }
 
@@ -1381,4 +1804,168 @@ func isEnvVarName(s string) bool {
 		}
 	}
 	return true
+}
+
+func normalizeProtocol(p string) string {
+	return strings.ToLower(strings.TrimSpace(p))
+}
+
+func resolveBaseHit(hit string) (string, error) {
+	raw := strings.TrimSpace(hit)
+	if raw == "" {
+		return "", nil
+	}
+	if strings.Contains(raw, ",") {
+		targets, err := discovery.ParseTargets(raw)
+		if err != nil {
+			return "", err
+		}
+		if len(targets) == 0 {
+			return "", errors.New("no valid targets")
+		}
+		return targets[0], nil
+	}
+	return raw, nil
+}
+
+func validateStepPath(baseHit, rawPath string) bool {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || hasControlChars(trimmed) {
+		return false
+	}
+	if !strings.Contains(trimmed, "{{") {
+		return discovery.ResolveURL(baseHit, trimmed) != ""
+	}
+	// Dynamic runtime template path containing {{var}} (or \{{).
+	// Reject protocol-relative prefixes, leading backslashes, and leading
+	// template placeholders that could escape origin at runtime (S9).
+	if strings.HasPrefix(trimmed, "//") ||
+		strings.HasPrefix(trimmed, "\\") ||
+		strings.HasPrefix(trimmed, "/\\") ||
+		strings.HasPrefix(trimmed, "{{") {
+		return false
+	}
+	if schemeIdx := strings.Index(trimmed, "://"); schemeIdx >= 0 {
+		delimBefore := strings.IndexAny(trimmed[:schemeIdx], "/?#")
+		if delimBefore < 0 {
+			authRest := trimmed[schemeIdx+3:]
+			authEnd := strings.IndexAny(authRest, "/?#")
+			authPrefix := trimmed
+			if authEnd >= 0 {
+				authPrefix = trimmed[:schemeIdx+3+authEnd]
+			}
+			if strings.Contains(authPrefix, "{{") || strings.Contains(authPrefix, "\\") {
+				return false
+			}
+		}
+	} else {
+		prefixEnd := strings.IndexAny(trimmed, "/?#")
+		prefix := trimmed
+		if prefixEnd >= 0 {
+			prefix = trimmed[:prefixEnd]
+		}
+		if strings.Contains(prefix, ":") {
+			return false
+		}
+	}
+	substituted := substituteRuntimeVars(trimmed)
+	return discovery.ResolveURL(baseHit, substituted) != ""
+}
+
+func substituteRuntimeVars(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	n := len(s)
+	for i := 0; i < n; {
+		if s[i] == '\\' && i+2 < n && s[i+1] == '{' && s[i+2] == '{' {
+			b.WriteString("lit")
+			i += 3
+			continue
+		}
+		if s[i] == '{' && i+1 < n && s[i+1] == '{' {
+			if closeRel := strings.Index(s[i+2:], "}}"); closeRel > 0 {
+				name := s[i+2 : i+2+closeRel]
+				if isEnvVarName(name) {
+					b.WriteString("var")
+					i += 2 + closeRel + 2
+					continue
+				}
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+func hasEmptyPathSegment(p string) bool {
+	if p == "" {
+		return true
+	}
+	for _, seg := range strings.Split(p, ".") {
+		if seg == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func expandEnvMap(m map[string]any, depth int) (map[string]any, error) {
+	if depth > maxNestingDepth {
+		return nil, fmt.Errorf("nested value exceeds maximum depth of %d", maxNestingDepth)
+	}
+	if m == nil {
+		return nil, nil
+	}
+	out := make(map[string]any, len(m))
+	for k, elem := range m {
+		val, err := expandEnvAny(elem, depth+1)
+		if err != nil {
+			return nil, fmt.Errorf("field %q: %w", k, err)
+		}
+		out[k] = val
+	}
+	return out, nil
+}
+
+func expandEnvAny(v any, depth int) (any, error) {
+	if depth > maxNestingDepth {
+		return nil, fmt.Errorf("nested value exceeds maximum depth of %d", maxNestingDepth)
+	}
+	switch x := v.(type) {
+	case nil:
+		return nil, nil
+	case string:
+		return expandEnvStrict(x)
+	case map[string]any:
+		return expandEnvMap(x, depth)
+	case map[any]any:
+		if x == nil {
+			return nil, nil
+		}
+		out := make(map[any]any, len(x))
+		for k, elem := range x {
+			val, err := expandEnvAny(elem, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = val
+		}
+		return out, nil
+	case []any:
+		if x == nil {
+			return nil, nil
+		}
+		out := make([]any, len(x))
+		for i, elem := range x {
+			val, err := expandEnvAny(elem, depth+1)
+			if err != nil {
+				return nil, fmt.Errorf("index %d: %w", i, err)
+			}
+			out[i] = val
+		}
+		return out, nil
+	default:
+		return v, nil
+	}
 }
