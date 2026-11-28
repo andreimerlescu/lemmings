@@ -229,14 +229,14 @@ footer { color:var(--muted); font-size:13px; text-align:center; margin-top:40px;
 <div class="cap-callout{{if eq .Capacity.Best.Concurrency 0}} bad{{else if or .Capacity.FellBack .Capacity.Interrupted .Capacity.AtMax}} warn{{end}}">
   <h3>{{.Capacity.Verdict}}</h3>
   <p class="muted">
-    Recommended max: <strong>{{.Capacity.RecommendedMax}}</strong> concurrent lemmings{{if .Capacity.Options.TargetP95}} · SLO p95 &le; {{ms .Capacity.Options.TargetP95}}{{end}} · max fail {{pct .Capacity.Options.MaxFailureRate}}{{if .Capacity.AtMax}} · <span class="warn-text">reached configured ceiling ({{.Capacity.Options.Max}})</span>{{end}}{{if .Capacity.FellBack}} · <span class="warn-text">fell back from unconfirmed {{.Capacity.Unconfirmed}}</span>{{end}}{{if .Capacity.Interrupted}} · <span class="warn-text">interrupted</span>{{end}}
+    Recommended max: <strong>{{if and (gt .Capacity.Options.Terrains 1) .Capacity.RecommendedPerTerrain}}{{.Capacity.RecommendedPerTerrain}} × {{.Capacity.Options.Terrains}} = {{.Capacity.RecommendedMax}}{{else}}{{.Capacity.RecommendedMax}}{{end}}</strong> concurrent lemmings{{if .Capacity.Options.TargetP95}} · SLO p95 &le; {{ms .Capacity.Options.TargetP95}}{{end}} · max fail {{pct .Capacity.Options.MaxFailureRate}}{{if .Capacity.AtMax}} · <span class="warn-text">reached configured ceiling ({{if gt .Capacity.Options.Terrains 1}}{{.Capacity.Options.Max}} × {{.Capacity.Options.Terrains}} = {{mul .Capacity.Options.Max .Capacity.Options.Terrains}}{{else}}{{.Capacity.Options.Max}}{{end}})</span>{{end}}{{if .Capacity.FellBack}} · <span class="warn-text">fell back from unconfirmed {{.Capacity.Unconfirmed}}</span>{{end}}{{if .Capacity.Interrupted}} · <span class="warn-text">interrupted</span>{{end}}
   </p>
 </div>
 <section class="kpis">
-  <div class="kpi"><span>confirmed max</span><strong class="{{if eq .Capacity.Best.Concurrency 0}}fail-text{{else}}pass-text{{end}}">{{.Capacity.RecommendedMax}}</strong><em>{{if .Capacity.Best.Concurrency}}p95 {{ms .Capacity.Best.P95}} · {{float1 .Capacity.Best.RPS}} req/s{{else}}no passing level{{end}}</em></div>
-  <div class="kpi"><span>peak throughput</span><strong>{{float1 .Capacity.Peak.RPS}} / s</strong><em>at {{.Capacity.Peak.Concurrency}} lemmings</em></div>
+  <div class="kpi"><span>confirmed max</span><strong class="{{if eq .Capacity.Best.Concurrency 0}}fail-text{{else}}pass-text{{end}}">{{if and (gt .Capacity.Options.Terrains 1) .Capacity.RecommendedPerTerrain}}{{.Capacity.RecommendedPerTerrain}} × {{.Capacity.Options.Terrains}} = {{.Capacity.RecommendedMax}}{{else}}{{.Capacity.RecommendedMax}}{{end}}</strong><em>{{if .Capacity.Best.Concurrency}}p95 {{ms .Capacity.Best.P95}} · {{float1 .Capacity.Best.RPS}} req/s{{else}}no passing level{{end}}</em></div>
+  <div class="kpi"><span>peak throughput</span><strong>{{float1 .Capacity.Peak.RPS}} / s</strong><em>at {{if and (gt .Capacity.Options.Terrains 1) .Capacity.Peak.PerTerrain}}{{.Capacity.Peak.PerTerrain}} × {{.Capacity.Options.Terrains}} = {{.Capacity.Peak.Concurrency}}{{else}}{{.Capacity.Peak.Concurrency}}{{end}} lemmings</em></div>
   <div class="kpi"><span>best fail rate</span><strong{{if .Capacity.Best.Errors}} class="warn-text"{{end}}>{{pct .Capacity.Best.FailureRate}}</strong><em>{{formatInt .Capacity.Best.Errors}} errors / {{formatInt .Capacity.Best.Visits}} visits</em></div>
-  <div class="kpi"><span>levels probed</span><strong>{{len .Capacity.Levels}}</strong><em>start {{.Capacity.Options.Start}} · ceiling {{.Capacity.Options.Max}}</em></div>
+  <div class="kpi"><span>levels probed</span><strong>{{len .Capacity.Levels}}</strong><em>{{if gt .Capacity.Options.Terrains 1}}{{.Capacity.Options.Terrains}} terrains · per-terrain {{.Capacity.Options.Start}}–{{.Capacity.Options.Max}}{{else}}start {{.Capacity.Options.Start}} · ceiling {{.Capacity.Options.Max}}{{end}}</em></div>
 </section>
 <div class="card" style="margin-bottom:16px">
   <div class="legend">
@@ -253,7 +253,7 @@ footer { color:var(--muted); font-size:13px; text-align:center; margin-top:40px;
   <tr><th>phase</th><th class="num">lemmings</th><th class="num">visits</th><th class="num">errors</th><th class="num">fail%</th><th class="num">p50</th><th class="num">p95</th><th class="num">p99</th><th class="num">rps</th><th>result</th></tr>
   {{range .Capacity.Levels}}<tr{{if not .Passed}} class="failed"{{end}}>
     <td class="nowrap"><span class="chip c3xx">{{.Phase}}</span></td>
-    <td class="num"><strong>{{.Concurrency}}</strong></td>
+    <td class="num"><strong>{{if and (gt $.Capacity.Options.Terrains 1) .PerTerrain}}{{.PerTerrain}} × {{$.Capacity.Options.Terrains}} = {{.Concurrency}}{{else}}{{.Concurrency}}{{end}}</strong></td>
     <td class="num">{{formatInt .Visits}}</td>
     <td class="num{{if .Errors}} fail-text{{end}}">{{formatInt .Errors}}</td>
     <td class="num{{if not .Passed}} fail-text{{end}}">{{pct .FailureRate}}</td>
@@ -267,15 +267,76 @@ footer { color:var(--muted); font-size:13px; text-align:center; margin-top:40px;
 {{end}}
 {{end}}
 
+{{if .Rate}}
+<h2 class="section">Open-model arrival rate &amp; coordinated omission</h2>
+<section class="kpis">
+  <div class="kpi"><span>target rate</span><strong>{{float1 .Rate.TargetRPS}} / s</strong><em>{{if and .Rate.EndRPS (ne .Rate.EndRPS .Rate.TargetRPS)}}ramps to {{float1 .Rate.EndRPS}} / s{{else}}constant arrival pace{{end}}</em></div>
+  <div class="kpi"><span>achieved rate</span><strong>{{float1 .Rate.AchievedRPS}} / s</strong><em>{{formatInt .Rate.Completed}} completed / {{formatInt .Rate.Scheduled}} scheduled</em></div>
+  <div class="kpi"><span>dropped dispatches</span><strong{{if .Rate.Dropped}} class="fail-text"{{else}} class="pass-text"{{end}}>{{formatInt .Rate.Dropped}}</strong><em>{{if .Rate.Dropped}}worker pool saturated{{else}}no arrivals shed{{end}}</em></div>
+  <div class="kpi"><span>worker pool</span><strong>{{formatInt .Rate.PeakWorkers}} / {{.Rate.MaxWorkers}}</strong><em>peak / max · max queue {{ms .Rate.MaxQueueDelay}}</em></div>
+</section>
+<div class="card scroll"><table>
+  <tr><th>percentile</th><th class="num">raw service latency</th><th class="num">coordinated-omission corrected</th></tr>
+  <tr><td><strong>p50</strong></td><td class="num">{{ms .P50}}</td><td class="num">{{ms .Rate.CorrectedP50}}</td></tr>
+  <tr><td><strong>p95</strong></td><td class="num">{{ms .P95}}</td><td class="num">{{ms .Rate.CorrectedP95}}</td></tr>
+  <tr><td><strong>p99</strong></td><td class="num">{{ms .P99}}</td><td class="num">{{ms .Rate.CorrectedP99}}</td></tr>
+  <tr><td><strong>max queue delay</strong></td><td class="num muted">—</td><td class="num{{if .Rate.MaxQueueDelay}} warn-text{{end}}">{{ms .Rate.MaxQueueDelay}}</td></tr>
+</table></div>
+{{end}}
+
+{{if .TLS}}
+<h2 class="section">TLS compliance &amp; certificate telemetry</h2>
+<section class="kpis">
+  <div class="kpi"><span>min tls version</span><strong>{{.TLS.MinVersionConfigured}}</strong><em>{{if .TLS.MutualTLS}}<span class="chip c2xx">mTLS ENABLED</span>{{else}}server-auth TLS{{end}}</em></div>
+  <div class="kpi"><span>handshakes</span><strong>{{formatInt .TLS.Handshakes}}</strong><em>completed TLS sessions</em></div>
+  <div class="kpi"><span>handshake errors</span><strong{{if .TLS.HandshakeErrors}} class="fail-text"{{else}} class="pass-text"{{end}}>{{formatInt .TLS.HandshakeErrors}}</strong><em>failed TLS negotiations</em></div>
+  <div class="kpi"><span>certificate expiry</span>{{if not .TLS.CertNotAfter.IsZero}}<strong class="{{if .TLS.ExpiryWarning}}warn-text{{else}}pass-text{{end}}">{{.TLS.CertDaysLeft}}d left</strong><em>{{utc .TLS.CertNotAfter}}{{if .TLS.ExpiryWarning}} · <span class="chip c4xx">&lt;30d WARNING</span>{{end}}</em>{{else}}<strong>—</strong><em>no peer cert captured</em>{{end}}</div>
+</section>
+<div class="grid-2" style="margin-bottom:16px">
+  <div>
+    <div class="card">
+      <div class="subhead" style="margin-top:0">Certificate &amp; policy</div>
+      <table class="kv kv-left">
+        <tr><td>min version</td><td><code>{{.TLS.MinVersionConfigured}}</code></td></tr>
+        <tr><td>mutual tls</td><td>{{if .TLS.MutualTLS}}<span class="chip c2xx">mTLS</span>{{else}}<span class="muted">disabled</span>{{end}}</td></tr>
+        {{if .TLS.CertSubject}}<tr><td>subject</td><td class="mono">{{.TLS.CertSubject}}</td></tr>{{end}}
+        {{if .TLS.CertIssuer}}<tr><td>issuer</td><td class="mono">{{.TLS.CertIssuer}}</td></tr>{{end}}
+        {{if not .TLS.CertNotAfter.IsZero}}<tr><td>not after</td><td class="mono">{{utc .TLS.CertNotAfter}} ({{.TLS.CertDaysLeft}} days left){{if .TLS.ExpiryWarning}} <span class="chip c4xx">&lt;30d WARNING</span>{{end}}</td></tr>{{end}}
+      </table>
+    </div>
+  </div>
+  <div>
+    <div class="card scroll">
+      <div class="subhead" style="margin-top:0">Negotiated versions, ciphers &amp; ALPN</div>
+      {{if or .TLS.Versions .TLS.Ciphers .TLS.ALPNs}}
+      <table>
+        <tr><th>type</th><th>value</th><th class="num">count</th><th class="num">share</th></tr>
+        {{range .TLS.Versions}}<tr><td class="nowrap"><span class="chip c2xx">version</span></td><td class="mono">{{.Label}}</td><td class="num">{{formatInt .Count}}</td><td class="num">{{pct .Share}}</td></tr>{{end}}
+        {{range .TLS.Ciphers}}<tr><td class="nowrap"><span class="chip c3xx">cipher</span></td><td class="mono">{{.Label}}</td><td class="num">{{formatInt .Count}}</td><td class="num">{{pct .Share}}</td></tr>{{end}}
+        {{range .TLS.ALPNs}}<tr><td class="nowrap"><span class="chip cunknown">alpn</span></td><td class="mono">{{.Label}}</td><td class="num">{{formatInt .Count}}</td><td class="num">{{pct .Share}}</td></tr>{{end}}
+      </table>
+      {{else}}<p class="muted">No completed TLS handshakes observed yet.</p>{{end}}
+    </div>
+  </div>
+</div>
+{{end}}
+
 {{if .Protocol}}
 <h2 class="section">Protocol operations</h2>
 <section class="kpis">
   <div class="kpi"><span>protocol</span><strong>{{upper .Protocol.Name}}</strong><em>{{if .Protocol.Transport}}transport: {{.Protocol.Transport}}{{else}}wire protocol{{end}}</em></div>
   {{if .Protocol.ServerName}}<div class="kpi"><span>server</span><strong>{{.Protocol.ServerName}}</strong><em>{{if .Protocol.ServerVersion}}v{{.Protocol.ServerVersion}}{{end}}{{if .Protocol.ProtocolVersion}}{{if .Protocol.ServerVersion}} · {{end}}proto {{.Protocol.ProtocolVersion}}{{end}}</em></div>{{end}}
+  {{if or .Protocol.GRPCServices .Protocol.GRPCMethodsKept .Protocol.GRPCMethodsSkipped}}<div class="kpi"><span>grpc reflection</span><strong>{{len .Protocol.GRPCServices}}</strong><em>{{.Protocol.GRPCMethodsKept}} kept · {{.Protocol.GRPCMethodsSkipped}} skipped</em></div>{{end}}
   {{if or .Protocol.WSFramesSent .Protocol.WSFramesRecv (eq .Protocol.Name "ws")}}<div class="kpi"><span>ws frames</span><strong>{{formatInt .Protocol.WSFramesSent}} / {{formatInt .Protocol.WSFramesRecv}}</strong><em>sent / received</em></div>{{end}}
   {{if or .Protocol.SSEEvents .Protocol.TTFEP50 .Protocol.TTFEP95 (eq .Protocol.Name "sse")}}<div class="kpi"><span>sse events</span><strong>{{formatInt .Protocol.SSEEvents}}</strong><em>ttfe p50 {{ms .Protocol.TTFEP50}} · p95 {{ms .Protocol.TTFEP95}}</em></div>{{end}}
   <div class="kpi"><span>operations</span><strong>{{len .Protocol.Operations}}</strong><em>distinct tracked ops</em></div>
 </section>
+{{if .Protocol.GRPCServices}}
+<div class="card" style="margin-bottom:16px">
+  <div class="subhead" style="margin-top:0">Reflected gRPC services ({{len .Protocol.GRPCServices}} · {{.Protocol.GRPCMethodsKept}} kept, {{.Protocol.GRPCMethodsSkipped}} skipped)</div>
+  <div class="proto-tags">{{range .Protocol.GRPCServices}}<span class="tag-item">{{.}}</span>{{end}}</div>
+</div>
+{{end}}
 {{if or .Protocol.DiscoveredTools .Protocol.SkippedTools}}
 <div class="grid-2" style="margin-bottom:16px">
   {{if .Protocol.DiscoveredTools}}

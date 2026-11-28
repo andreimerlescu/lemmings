@@ -73,7 +73,10 @@ a { color: var(--cyan); }
 .proto-jsonrpc { color: var(--purple); background: color-mix(in srgb, var(--purple) 14%, var(--panel-2)); }
 .proto-ws { color: var(--green); background: color-mix(in srgb, var(--green) 12%, var(--panel-2)); }
 .proto-sse { color: var(--yellow); background: color-mix(in srgb, var(--yellow) 12%, var(--panel-2)); }
+.proto-grpc { color: var(--magenta); background: color-mix(in srgb, var(--magenta) 14%, var(--panel-2)); }
 .proto-capacity { color: var(--orange); background: color-mix(in srgb, var(--orange) 14%, var(--panel-2)); }
+.proto-rate { color: var(--pink); background: color-mix(in srgb, var(--pink) 14%, var(--panel-2)); }
+.proto-mtls { color: var(--green); background: color-mix(in srgb, var(--green) 14%, var(--panel-2)); }
 .target { min-width: 0; display: flex; gap: 8px; align-items: baseline; }
 .target a { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, Menlo, monospace; font-size: 13px; }
 .label { font-size: 10px; letter-spacing: .18em; text-transform: uppercase; color: var(--muted); }
@@ -229,9 +232,10 @@ a { color: var(--cyan); }
 .m-get { color: var(--cyan); } .m-post { color: var(--pink); } .m-put { color: var(--yellow); }
 .m-delete { color: var(--red); } .m-other { color: var(--purple); }
 
-/* ── capacity, load-balancer & protocol panels ──────────────────────────── */
-.capacity-section, .lb-section, .proto-section { margin-bottom: 16px; }
-.capacity-section[hidden], .lb-section[hidden], .proto-section[hidden] { display: none; }
+/* ── capacity, rate, TLS, load-balancer & protocol panels ───────────────── */
+.capacity-section, .rate-section, .tls-section, .lb-section, .proto-section { margin-bottom: 16px; }
+.capacity-section[hidden], .rate-section[hidden], .tls-section[hidden], .lb-section[hidden], .proto-section[hidden] { display: none; }
+.rate-grid, .tls-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
 .section-head, .cap-head {
   display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;
   gap: 8px 14px; margin-bottom: 12px;
@@ -522,7 +526,7 @@ kbd { font-family: ui-monospace, Menlo, monospace; font-size: 11px; border: 1px 
 }
 @media (max-width: 980px) {
   .stage-row { grid-template-columns: 1fr; }
-  .cap-grid { grid-template-columns: 1fr; }
+  .cap-grid, .rate-grid, .tls-grid { grid-template-columns: 1fr; }
   .inspector { height: 500px; }
   .top { grid-template-columns: 1fr auto; }
   .target { grid-column: 1 / -1; grid-row: 2; }

@@ -60,18 +60,22 @@ type Observatory struct {
 	budgetAt time.Time
 
 	// Capacity search progress — guarded by mu, capped at maxCapacityLevels (R3).
-	capacityLevels []CapacityLevelSnap
-	capacityBest   int
-	capacityDone   bool
-	capacityP95MS  float64
-	capacityRPS    float64
-	capacityFail   float64
+	capacityLevels         []CapacityLevelSnap
+	capacityBest           int
+	capacityBestPerTerrain int
+	capacityTerrains       int
+	capacityDone           bool
+	capacityP95MS          float64
+	capacityRPS            float64
+	capacityFail           float64
 }
 
 // CapacityLevelSnap captures one completed capacity search probe level for
 // live portal rendering and SSE streaming. All fields are scalar values.
 type CapacityLevelSnap struct {
 	Concurrency int     `json:"concurrency"`
+	PerTerrain  int     `json:"per_terrain,omitempty"`
+	Terrains    int     `json:"terrains,omitempty"`
 	P95MS       float64 `json:"p95_ms"`
 	RPS         float64 `json:"rps"`
 	FailureRate float64 `json:"failure_rate"`
@@ -83,12 +87,14 @@ type CapacityLevelSnap struct {
 // CapacitySnapshot is a concurrency-safe point-in-time snapshot of capacity
 // search progress. Callers own the returned Levels slice.
 type CapacitySnapshot struct {
-	Levels    []CapacityLevelSnap `json:"levels"`
-	Best      int                 `json:"best"`
-	Done      bool                `json:"done"`
-	BestP95MS float64             `json:"best_p95_ms,omitempty"`
-	BestRPS   float64             `json:"best_rps,omitempty"`
-	BestFail  float64             `json:"best_failure_rate,omitempty"`
+	Levels         []CapacityLevelSnap `json:"levels"`
+	Best           int                 `json:"best"`
+	BestPerTerrain int                 `json:"best_per_terrain,omitempty"`
+	Terrains       int                 `json:"terrains,omitempty"`
+	Done           bool                `json:"done"`
+	BestP95MS      float64             `json:"best_p95_ms,omitempty"`
+	BestRPS        float64             `json:"best_rps,omitempty"`
+	BestFail       float64             `json:"best_failure_rate,omitempty"`
 }
 
 // LemmingLife is one tracked lemming served by GET /api/lemming.
@@ -444,8 +450,12 @@ func (o *Observatory) Handle(e events.Event) {
 			o.capacityLevels = o.capacityLevels[:maxCapacityLevels-1]
 		}
 		o.capacityLevels = append(o.capacityLevels, snap)
+		if snap.Terrains > 1 {
+			o.capacityTerrains = snap.Terrains
+		}
 		if snap.Passed && snap.Concurrency > o.capacityBest {
 			o.capacityBest = snap.Concurrency
+			o.capacityBestPerTerrain = snap.PerTerrain
 			o.capacityP95MS = snap.P95MS
 			o.capacityRPS = snap.RPS
 			o.capacityFail = snap.FailureRate
@@ -458,22 +468,40 @@ func (o *Observatory) Handle(e events.Event) {
 		if phase == "" {
 			phase = "probe"
 		}
+		detail := fmt.Sprintf("%s %d lemmings: %s (%.1f/s)", phase, snap.Concurrency, verdict, snap.RPS)
+		if snap.Terrains > 1 && snap.PerTerrain > 0 {
+			detail = fmt.Sprintf("%s %d × %d = %d lemmings: %s (%.1f/s)", phase, snap.PerTerrain, snap.Terrains, snap.Concurrency, verdict, snap.RPS)
+		}
 		o.publish(feedItem{
 			T:      t,
 			Kind:   "capacity",
 			Millis: snap.P95MS,
-			Detail: fmt.Sprintf("%s %d lemmings: %s (%.1f/s)", phase, snap.Concurrency, verdict, snap.RPS),
+			Detail: detail,
 		})
 
 	case events.CapacityDone:
 		o.capacityBest = max(e.Concurrency, 0)
+		if e.Terrains > 1 {
+			o.capacityTerrains = e.Terrains
+		}
+		if e.PerTerrain > 0 {
+			o.capacityBestPerTerrain = e.PerTerrain
+		} else if o.capacityTerrains > 1 && o.capacityBest > 0 && o.capacityBest%o.capacityTerrains == 0 {
+			o.capacityBestPerTerrain = o.capacityBest / o.capacityTerrains
+		} else if o.capacityBest == 0 {
+			o.capacityBestPerTerrain = 0
+		}
 		o.capacityDone = true
 		o.capacityP95MS = finiteFloat(report.Millis(e.P95))
 		o.capacityRPS = finiteFloat(e.RPS)
 		o.capacityFail = finiteFloat(e.FailureRate)
 		detail := "capacity search complete: no passing level"
 		if o.capacityBest > 0 {
-			detail = fmt.Sprintf("capacity confirmed: %d concurrent lemmings", o.capacityBest)
+			if o.capacityTerrains > 1 && o.capacityBestPerTerrain > 0 {
+				detail = fmt.Sprintf("capacity confirmed: %d × %d = %d concurrent lemmings", o.capacityBestPerTerrain, o.capacityTerrains, o.capacityBest)
+			} else {
+				detail = fmt.Sprintf("capacity confirmed: %d concurrent lemmings", o.capacityBest)
+			}
 		}
 		o.publish(feedItem{T: t, Kind: "capacity", Millis: o.capacityP95MS, Detail: detail})
 	}
@@ -489,6 +517,8 @@ func finiteFloat(v float64) float64 {
 func capacityLevelFromEvent(e events.Event) CapacityLevelSnap {
 	return CapacityLevelSnap{
 		Concurrency: max(e.Concurrency, 0),
+		PerTerrain:  max(e.PerTerrain, 0),
+		Terrains:    max(e.Terrains, 0),
 		P95MS:       finiteFloat(report.Millis(e.P95)),
 		RPS:         finiteFloat(e.RPS),
 		FailureRate: finiteFloat(e.FailureRate),
@@ -705,11 +735,13 @@ func (o *Observatory) capacitySnapshotLocked() CapacitySnapshot {
 	levels := make([]CapacityLevelSnap, len(o.capacityLevels))
 	copy(levels, o.capacityLevels)
 	return CapacitySnapshot{
-		Levels:    levels,
-		Best:      o.capacityBest,
-		Done:      o.capacityDone,
-		BestP95MS: o.capacityP95MS,
-		BestRPS:   o.capacityRPS,
-		BestFail:  o.capacityFail,
+		Levels:         levels,
+		Best:           o.capacityBest,
+		BestPerTerrain: o.capacityBestPerTerrain,
+		Terrains:       o.capacityTerrains,
+		Done:           o.capacityDone,
+		BestP95MS:      o.capacityP95MS,
+		BestRPS:        o.capacityRPS,
+		BestFail:       o.capacityFail,
 	}
 }

@@ -772,3 +772,163 @@ func TestPrometheusObserver_V21ConcurrentCardinalityAndScrapeRace(t *testing.T) 
 		t.Errorf("concurrent sse events = %v, want %v", got, want)
 	}
 }
+
+func gatherHistogramCount(t *testing.T, obs *PrometheusObserver, metricName string) uint64 {
+	t.Helper()
+	families, err := obs.Registry().Gather()
+	if err != nil {
+		t.Fatalf("Registry().Gather(): %v", err)
+	}
+	for _, mf := range families {
+		if mf.GetName() == metricName {
+			metrics := mf.GetMetric()
+			if len(metrics) == 0 {
+				t.Fatalf("metric family %q has no samples", metricName)
+			}
+			return metrics[0].GetHistogram().GetSampleCount()
+		}
+	}
+	t.Fatalf("metric family %q not found in registry", metricName)
+	return 0
+}
+
+func TestPrometheusObserver_V21RateTLSMetricsAndBoundedCardinality(t *testing.T) {
+	t.Run("NonRateModeZeroTargetRPS", func(t *testing.T) {
+		obs := NewPrometheusObserver(swarm.Config{MetricsPort: 0, MetricsURLLabel: "none"})
+		if got := gatherGaugeValue(t, obs, "lemmings_rate_target_rps"); got != 0 {
+			t.Errorf("non-rate lemmings_rate_target_rps = %v, want 0", got)
+		}
+	})
+
+	bus := events.NewBus()
+	defer bus.Close()
+
+	obs := NewPrometheusObserver(swarm.Config{
+		MetricsPort:     0,
+		MetricsURLLabel: "none",
+		Rate:            250.5,
+		RateEnd:         500,
+	})
+	if err := obs.Attach(context.Background(), bus); err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	t.Cleanup(func() { _ = obs.Detach() })
+
+	// 1. Rate target RPS gauge is initialized from cfg.Rate.
+	if got := gatherGaugeValue(t, obs, "lemmings_rate_target_rps"); got != 250.5 {
+		t.Errorf("lemmings_rate_target_rps = %v, want 250.5", got)
+	}
+
+	// 2. Rate dropped counter increments when RateDropped > 0 across subscribed events, ignoring <= 0.
+	bus.Emit(events.Event{Kind: events.VisitComplete, StatusCode: 200, Duration: 10 * time.Millisecond, CorrectedLatency: 40 * time.Millisecond, RateDropped: 3})
+	bus.Emit(events.Event{Kind: events.SwarmDone, RateDropped: 7})
+	bus.Emit(events.Event{Kind: events.VisitComplete, StatusCode: 200, Duration: 10 * time.Millisecond, RateDropped: -5})
+	bus.Emit(events.Event{Kind: events.VisitError, StatusCode: 500, Failed: true, Duration: 15 * time.Millisecond, CorrectedLatency: 120 * time.Millisecond})
+	// Cancelled visit with CorrectedLatency must NOT pollute lemmings_latency_corrected_seconds.
+	bus.Emit(events.Event{Kind: events.VisitError, StatusCode: 500, Cancelled: true, Duration: 2 * time.Second, CorrectedLatency: 5 * time.Second})
+
+	// 3. TLS handshakes metric with standard allowlisted versions/ciphers, empty cipher, and gRPC protocol label.
+	bus.Emit(events.Event{
+		Kind:       events.VisitComplete,
+		StatusCode: 200,
+		Protocol:   "grpc",
+		Operation:  "pkg.Catalog/GetItem",
+		TLSVersion: "TLS 1.3",
+		TLSCipher:  "TLS_AES_128_GCM_SHA256",
+	})
+	bus.Emit(events.Event{
+		Kind:       events.VisitComplete,
+		StatusCode: 200,
+		TLSVersion: "TLS 1.2",
+		TLSCipher:  "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+	})
+	bus.Emit(events.Event{
+		Kind:       events.VisitComplete,
+		StatusCode: 200,
+		TLSVersion: "TLS 1.3",
+		TLSCipher:  "",
+	})
+	// Plain HTTP visit with empty TLSVersion must NOT emit TLS handshake series.
+	bus.Emit(events.Event{Kind: events.VisitComplete, StatusCode: 200})
+
+	// 4. Hostile high-cardinality TLS version and cipher labels must collapse to "other".
+	const hostileCount = 150
+	for i := range hostileCount {
+		bus.Emit(events.Event{
+			Kind:       events.VisitComplete,
+			StatusCode: 200,
+			TLSVersion: fmt.Sprintf("TLS-EVIL-%03d", i),
+			TLSCipher:  fmt.Sprintf("CIPHER_NOT_REAL_ATTACKER_%03d", i),
+		})
+	}
+
+	text := scrapeMetrics(t, obs.Addr())
+	for _, want := range []string{
+		`lemmings_rate_target_rps 250.5`,
+		`lemmings_rate_dropped_total 10`,
+		`lemmings_latency_corrected_seconds_count 2`,
+		`lemmings_tls_handshakes_total{cipher="TLS_AES_128_GCM_SHA256",version="TLS 1.3"} 1`,
+		`lemmings_tls_handshakes_total{cipher="TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",version="TLS 1.2"} 1`,
+		`lemmings_tls_handshakes_total{cipher="unknown",version="TLS 1.3"} 1`,
+		fmt.Sprintf(`lemmings_tls_handshakes_total{cipher="other",version="other"} %d`, hostileCount),
+		`lemmings_protocol_operations_total{operation="pkg.Catalog/GetItem",outcome="ok",protocol="grpc"} 1`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing expected metric %q\nfull metrics:\n%s", want, text)
+		}
+	}
+	for _, forbidden := range []string{"TLS-EVIL-", "CIPHER_NOT_REAL_ATTACKER_"} {
+		if strings.Contains(text, forbidden) {
+			t.Errorf("unbounded hostile TLS label %q leaked into /metrics output", forbidden)
+		}
+	}
+	if got := gatherHistogramCount(t, obs, "lemmings_latency_corrected_seconds"); got != 2 {
+		t.Errorf("lemmings_latency_corrected_seconds sample count = %d, want 2", got)
+	}
+	uniqueVersions, totalHS := gatherLabelCounts(t, obs, "lemmings_tls_handshakes_total", "version")
+	if got, want := len(uniqueVersions), 3; got != want {
+		t.Errorf("unique TLS version labels = %d, want %d (TLS 1.3, TLS 1.2, other)", got, want)
+	}
+	if got, want := totalHS, float64(3+hostileCount); got != want {
+		t.Errorf("total TLS handshakes = %v, want %v", got, want)
+	}
+
+	// 5. Concurrent event emission and /metrics scraping under -race.
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for w := range 8 {
+		wg.Go(func() {
+			<-start
+			for i := range 25 {
+				bus.Emit(events.Event{
+					Kind:             events.VisitComplete,
+					StatusCode:       200,
+					Duration:         5 * time.Millisecond,
+					CorrectedLatency: time.Duration(i+1) * time.Millisecond,
+					RateDropped:      1,
+					TLSVersion:       "TLS 1.3",
+					TLSCipher:        fmt.Sprintf("HOSTILE_%d_%d", w, i),
+				})
+			}
+		})
+	}
+	for range 2 {
+		wg.Go(func() {
+			<-start
+			for range 10 {
+				if _, err := obs.Registry().Gather(); err != nil {
+					t.Errorf("concurrent Gather: %v", err)
+				}
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	if got, want := gatherCounterValue(t, obs, "lemmings_rate_dropped_total"), float64(10+8*25); got != want {
+		t.Errorf("post-race lemmings_rate_dropped_total = %v, want %v", got, want)
+	}
+	if got, want := gatherHistogramCount(t, obs, "lemmings_latency_corrected_seconds"), uint64(2+8*25); got != want {
+		t.Errorf("post-race lemmings_latency_corrected_seconds count = %d, want %d", got, want)
+	}
+}

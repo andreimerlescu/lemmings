@@ -1,0 +1,64 @@
+# Native gRPC workflow with Server Reflection against Neon Arcade (arcade.v1.ArcadeService).
+#
+# Start Neon Arcade with gRPC enabled in terminal 1:
+#   make demo-grpc
+#   # (equivalent: go run ./examples/demo -addr 127.0.0.1:8080 -grpc-addr 127.0.0.1:9095)
+#
+# Run in terminal 2 (or via `make run-grpc`):
+#   lemmings \
+#     -hit grpc://127.0.0.1:9095 \
+#     -protocol grpc \
+#     -grpc-plaintext \
+#     -plan examples/plans/grpc-arcade.yaml \
+#     -lb-header x-served-by \
+#     -terrain 2 -pack 6 -until 20s -ramp 2s \
+#     -capture=false -save-to ./reports
+#
+# Production / TLS targets use grpcs:// with strict TLS 1.2+ (no -grpc-plaintext):
+#   chmod 600 ~/.config/lemmings/api.token
+#   lemmings \
+#     -hit grpcs://arcade.example.test:443 \
+#     -protocol grpc \
+#     -plan examples/plans/grpc-arcade.yaml \
+#     -auth-bearer-file ~/.config/lemmings/api.token \
+#     -tls-min-version 1.3 -lb-header x-served-by \
+#     -terrain 2 -pack 6 -until 30s -capture=false -save-to ./reports
+
+name: grpc-arcade
+weight: 1
+stop-on-fail: true
+loop: true
+protocol: grpc
+plan:
+  - name: get-status
+    grpc-method: arcade.v1.ArcadeService/GetStatus
+    grpc-body: "{}"
+    want-grpc-code: OK
+    want-headers:
+      - key: x-served-by
+    want-json:
+      - path: status
+        is: ok
+    extract:
+      - name: backend_node
+        json: backend
+
+  - name: list-games
+    grpc-method: arcade.v1.ArcadeService/ListGames
+    grpc-body: "{}"
+    want-grpc-code: OK
+    extract:
+      - name: first_game
+        json: games.0
+
+  - name: get-score
+    grpc-method: arcade.v1.ArcadeService/GetScore
+    grpc-body:
+      game: "{{first_game}}"
+      player: "{{username}}"
+    want-grpc-code: OK
+    want-json:
+      - path: game
+        is: cyber-runner
+      - path: score
+        exists: true

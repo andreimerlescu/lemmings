@@ -1238,8 +1238,8 @@
     $(id).addEventListener('pointerleave', () => charts.leave(id));
   });
 
-  // ── protocol badges, live capacity search, LB & protocol ops panels ──────
-  const PROTO_LABELS = { http: 'HTTP', mcp: 'MCP', jsonrpc: 'JSON-RPC', ws: 'WS', sse: 'SSE' };
+  // ── protocol badges, live capacity search, rate, TLS, LB & protocol ops ──
+  const PROTO_LABELS = { http: 'HTTP', mcp: 'MCP', jsonrpc: 'JSON-RPC', ws: 'WS', sse: 'SSE', grpc: 'gRPC' };
   function activeProtoKey() {
     const p = String(CFG.protocol || 'http').toLowerCase();
     return PROTO_LABELS[p] ? p : 'http';
@@ -1253,12 +1253,25 @@
     }
     const capPill = $('cap-pill');
     if (capPill) capPill.hidden = !(CFG.capacity_mode || capacityUI.active);
+    const ratePill = $('rate-pill');
+    if (ratePill) ratePill.hidden = !(CFG.rate_rps > 0);
+    const mtlsPill = $('mtls-pill');
+    if (mtlsPill) mtlsPill.hidden = !CFG.mutual_tls;
+  }
+
+  function fmtConcurrency(total, perTerrain, terrains) {
+    if (terrains > 1 && perTerrain > 0) {
+      return fmtInt(perTerrain) + ' × ' + fmtInt(terrains) + ' = ' + fmtInt(total);
+    }
+    return fmtInt(total);
   }
 
   const capacityUI = {
     active: !!CFG.capacity_mode,
     levels: [],
     best: 0,
+    bestPerTerrain: 0,
+    terrains: 0,
     done: false,
     bestP95MS: 0,
     bestRPS: 0,
@@ -1273,6 +1286,8 @@
       this.active = true;
       this.levels = Array.isArray(cap.levels) ? cap.levels.slice() : [];
       this.best = Number(cap.best) || 0;
+      this.bestPerTerrain = Number(cap.best_per_terrain) || 0;
+      this.terrains = Number(cap.terrains) || 0;
       this.done = !!cap.done;
       this.bestP95MS = Number(cap.best_p95_ms) || 0;
       this.bestRPS = Number(cap.best_rps) || 0;
@@ -1291,8 +1306,10 @@
       this.active = true;
       if (this.levels.length >= 256) this.levels.shift();
       this.levels.push(lvl);
+      if (lvl.terrains > 1) this.terrains = Number(lvl.terrains) || 0;
       if (lvl.passed && lvl.concurrency > this.best) {
         this.best = lvl.concurrency;
+        this.bestPerTerrain = Number(lvl.per_terrain) || 0;
         this.bestP95MS = Number(lvl.p95_ms) || 0;
         this.bestRPS = Number(lvl.rps) || 0;
         this.bestFail = Number(lvl.failure_rate) || 0;
@@ -1308,6 +1325,8 @@
       }
       if (snap) {
         this.best = Number(snap.best ?? snap.concurrency) || 0;
+        this.bestPerTerrain = Number(snap.best_per_terrain ?? snap.per_terrain) || 0;
+        this.terrains = Number(snap.terrains) || this.terrains;
         this.bestP95MS = Number(snap.best_p95_ms ?? snap.p95_ms) || 0;
         this.bestRPS = Number(snap.best_rps ?? snap.rps) || 0;
         this.bestFail = Number(snap.best_failure_rate ?? snap.failure_rate) || 0;
@@ -1323,11 +1342,12 @@
       if (capPill) capPill.hidden = !this.active;
       if (!this.active) return;
 
+      const bestLabel = fmtConcurrency(this.best, this.bestPerTerrain, this.terrains);
       const verdict = $('cap-verdict');
       if (verdict) {
         if (this.done) {
           if (this.best > 0) {
-            verdict.textContent = 'Confirmed: ' + fmtInt(this.best) + ' concurrent lemmings';
+            verdict.textContent = 'Confirmed: ' + bestLabel + ' concurrent lemmings';
             verdict.className = 'cap-verdict good';
           } else {
             verdict.textContent = 'No passing level confirmed';
@@ -1335,14 +1355,19 @@
           }
         } else {
           verdict.textContent = this.best > 0
-            ? 'Searching… · best passing: ' + fmtInt(this.best) + ' concurrent lemmings'
+            ? 'Searching… · best passing: ' + bestLabel + ' concurrent lemmings'
             : 'Searching…';
           verdict.className = 'cap-verdict searching';
         }
       }
 
       const metaBits = [fmtInt(this.levels.length) + ' level' + (this.levels.length === 1 ? '' : 's') + ' probed'];
-      if (CFG.capacity_max > 0) metaBits.push('ceiling ' + fmtInt(CFG.capacity_max));
+      if (this.terrains > 1) metaBits.push(fmtInt(this.terrains) + ' terrains');
+      if (CFG.capacity_max > 0) {
+        metaBits.push(this.terrains > 1
+          ? 'ceiling ' + fmtInt(CFG.capacity_max) + ' × ' + fmtInt(this.terrains) + ' = ' + fmtInt(CFG.capacity_max * this.terrains)
+          : 'ceiling ' + fmtInt(CFG.capacity_max));
+      }
       if (this.done && this.best > 0 && (this.bestP95MS > 0 || this.bestRPS > 0)) {
         metaBits.push('p95 ' + fmtMs(this.bestP95MS));
         metaBits.push(this.bestRPS.toFixed(1) + ' req/s');
@@ -1371,9 +1396,10 @@
             const resTd = el('td');
             resTd.append(el('span', 'chip ' + (lvl.passed ? 's2' : 's5'), lvl.passed ? 'PASS' : 'FAIL'));
 
+            const lvlTerrains = Number(lvl.terrains) || this.terrains;
             tr.append(
               phaseTd,
-              el('td', 'num mono', fmtInt(lvl.concurrency)),
+              el('td', 'num mono', fmtConcurrency(lvl.concurrency, Number(lvl.per_terrain) || 0, lvlTerrains)),
               el('td', 'num', fmtMs(Number(lvl.p95_ms) || 0)),
               el('td', 'num', (Number(lvl.rps) || 0).toFixed(1)),
               el('td', 'num' + (failPct > 0 ? ' bad' : ''), failPct.toFixed(2) + '%'),
@@ -1543,8 +1569,9 @@
       if (!this.tip) this.tip = el('div', 'tip');
       const wrap = canvas.parentElement;
       if (this.tip.parentElement !== wrap) wrap.append(this.tip);
+      const tipTerrains = Number(p.terrains) || this.terrains;
       this.tip.replaceChildren(
-        el('b', null, fmtInt(p.concurrency) + ' lemmings · ' + (p.phase || 'probe') + ' · ' + (p.passed ? 'PASS' : 'FAIL'))
+        el('b', null, fmtConcurrency(p.concurrency, Number(p.per_terrain) || 0, tipTerrains) + ' lemmings · ' + (p.phase || 'probe') + ' · ' + (p.passed ? 'PASS' : 'FAIL'))
       );
       const addRow = (color, text) => {
         const row = el('span');
@@ -1686,6 +1713,195 @@
       frag.append(tr);
     }
     body.replaceChildren(frag);
+  }
+
+  function renderRate(rate, live, m) {
+    const sec = $('rate-section');
+    const dispatchBody = $('rate-dispatch-body');
+    const latBody = $('rate-latency-body');
+    const pill = $('rate-pill');
+    if (!sec || !dispatchBody || !latBody) return;
+    const active = !!rate || CFG.rate_rps > 0;
+    if (pill) pill.hidden = !active;
+    if (!active) {
+      sec.hidden = true;
+      return;
+    }
+    sec.hidden = false;
+
+    const r = rate || {
+      target_rps: CFG.rate_rps || 0,
+      end_rps: CFG.rate_end_rps || 0,
+      achieved_rps: 0,
+      scheduled: (m && m.rate_scheduled) || 0,
+      completed: (m && m.rate_completed) || 0,
+      dropped: (m && m.rate_dropped) || 0,
+      max_workers: CFG.rate_max_workers || 0,
+      peak_workers: (m && m.rate_peak_workers) || 0,
+      corrected_p50_ns: 0,
+      corrected_p95_ns: 0,
+      corrected_p99_ns: 0,
+      max_queue_delay_ns: 0,
+    };
+    const activeWorkers = Number(m && m.rate_active_workers) || 0;
+    const targetVal = Number(r.target_rps) || 0;
+    const endVal = Number(r.end_rps) || 0;
+    const achievedVal = Number(r.achieved_rps) || 0;
+    const droppedVal = Number(r.dropped) || 0;
+
+    const targetStr = endVal > 0 && endVal !== targetVal
+      ? targetVal.toFixed(1) + ' → ' + endVal.toFixed(1) + '/s'
+      : targetVal.toFixed(1) + '/s';
+    setText('rate-meta', endVal > 0 && endVal !== targetVal ? 'linear arrival ramp' : 'constant open-model arrival pace');
+
+    const tChip = $('rate-target-chip');
+    if (tChip) { tChip.textContent = 'Target ' + targetStr; tChip.className = 'metric-chip'; }
+    const aChip = $('rate-achieved-chip');
+    if (aChip) {
+      aChip.textContent = 'Achieved ' + achievedVal.toFixed(1) + '/s';
+      aChip.className = 'metric-chip ' + (achievedVal > 0 && targetVal > 0 && achievedVal < targetVal * 0.85 ? 'warn' : 'good');
+    }
+    const dChip = $('rate-dropped-chip');
+    if (dChip) {
+      dChip.textContent = 'Dropped ' + fmtInt(droppedVal);
+      dChip.className = 'metric-chip ' + (droppedVal > 0 ? 'bad' : 'good');
+    }
+    const wChip = $('rate-workers-chip');
+    if (wChip) {
+      const maxW = Number(r.max_workers) || 0;
+      const peakW = Number(r.peak_workers) || 0;
+      wChip.textContent = 'Workers ' + fmtInt(activeWorkers) + ' active · peak ' + fmtInt(peakW) + (maxW ? ' / ' + fmtInt(maxW) : '');
+      wChip.className = 'metric-chip ' + (maxW > 0 && peakW >= maxW ? 'warn' : '');
+    }
+
+    const dFrag = document.createDocumentFragment();
+    [
+      ['Scheduled dispatches', fmtInt(r.scheduled), false],
+      ['Completed dispatches', fmtInt(r.completed), false],
+      ['Dropped dispatches', fmtInt(droppedVal), droppedVal > 0],
+      ['Peak / max workers', fmtInt(r.peak_workers) + (r.max_workers ? ' / ' + fmtInt(r.max_workers) : ''), false],
+      ['Max queue delay', fmtNs(r.max_queue_delay_ns), (Number(r.max_queue_delay_ns) || 0) > 0],
+    ].forEach(([label, val, warn]) => {
+      const tr = el('tr');
+      tr.append(el('td', null, label), el('td', 'num mono' + (warn ? ' bad' : ''), val));
+      dFrag.append(tr);
+    });
+    dispatchBody.replaceChildren(dFrag);
+
+    const lFrag = document.createDocumentFragment();
+    const rawP50 = live ? live.p50_ns : 0;
+    const rawP95 = live ? live.p95_ns : 0;
+    const rawP99 = live ? live.p99_ns : 0;
+    [
+      ['p50', rawP50, r.corrected_p50_ns],
+      ['p95', rawP95, r.corrected_p95_ns],
+      ['p99', rawP99, r.corrected_p99_ns],
+    ].forEach(([pctLabel, rawNs, corrNs]) => {
+      const tr = el('tr');
+      const inflated = (Number(corrNs) || 0) > (Number(rawNs) || 0) * 1.25 && (Number(corrNs) || 0) > 0;
+      tr.append(
+        el('td', 'mono', pctLabel),
+        el('td', 'num mono', rawNs ? fmtNs(rawNs) : '—'),
+        el('td', 'num mono' + (inflated ? ' bad' : ''), corrNs ? fmtNs(corrNs) : '—')
+      );
+      lFrag.append(tr);
+    });
+    latBody.replaceChildren(lFrag);
+  }
+
+  function renderTLS(tls) {
+    const sec = $('tls-section');
+    const certBody = $('tls-cert-body');
+    const negBody = $('tls-neg-body');
+    const mtlsPill = $('mtls-pill');
+    if (!sec || !certBody || !negBody) return;
+    if (!tls) {
+      sec.hidden = true;
+      if (mtlsPill) mtlsPill.hidden = !CFG.mutual_tls;
+      return;
+    }
+    sec.hidden = false;
+    if (mtlsPill) mtlsPill.hidden = !(tls.mutual_tls || CFG.mutual_tls);
+
+    const hs = Number(tls.handshakes) || 0;
+    const errs = Number(tls.handshake_errors) || 0;
+    setText('tls-meta', fmtInt(hs) + ' handshake' + (hs === 1 ? '' : 's') + (errs > 0 ? ' · ' + fmtInt(errs) + ' error' + (errs === 1 ? '' : 's') : ''));
+
+    const minChip = $('tls-min-chip');
+    if (minChip) {
+      minChip.textContent = 'Min ' + (tls.min_version_configured || 'TLS 1.2');
+      minChip.className = 'metric-chip good';
+    }
+    const mtlsChip = $('tls-mtls-chip');
+    if (mtlsChip) mtlsChip.hidden = !tls.mutual_tls;
+
+    const errChip = $('tls-err-chip');
+    if (errChip) {
+      errChip.textContent = 'Errors ' + fmtInt(errs);
+      errChip.className = 'metric-chip ' + (errs > 0 ? 'bad' : 'good');
+    }
+
+    const expChip = $('tls-expiry-chip');
+    const hasNotAfter = !!(tls.cert_not_after && !String(tls.cert_not_after).startsWith('0001-01-01'));
+    if (expChip) {
+      if (hasNotAfter) {
+        const days = Number(tls.cert_days_left) || 0;
+        expChip.textContent = (tls.expiry_warning ? '⚠ ' : '') + 'Cert ' + fmtInt(days) + 'd left';
+        expChip.className = 'metric-chip ' + (days < 0 ? 'bad' : tls.expiry_warning ? 'warn' : 'good');
+        expChip.hidden = false;
+      } else {
+        expChip.hidden = true;
+      }
+    }
+
+    const cFrag = document.createDocumentFragment();
+    const certRows = [
+      ['Min TLS configured', tls.min_version_configured || 'TLS 1.2', false],
+      ['Mutual TLS (mTLS)', tls.mutual_tls ? 'enabled' : 'disabled', false],
+      ['Handshakes', fmtInt(hs), false],
+      ['Handshake errors', fmtInt(errs), errs > 0],
+    ];
+    if (tls.cert_subject) certRows.push(['Cert subject', tls.cert_subject, false]);
+    if (tls.cert_issuer) certRows.push(['Cert issuer', tls.cert_issuer, false]);
+    if (hasNotAfter) {
+      const days = Number(tls.cert_days_left) || 0;
+      const expText = String(tls.cert_not_after).replace('T', ' ').replace('Z', ' UTC') +
+        ' (' + fmtInt(days) + 'd left' + (tls.expiry_warning ? ' · <30d warning' : '') + ')';
+      certRows.push(['Cert expires', expText, !!tls.expiry_warning]);
+    }
+    certRows.forEach(([k, v, warn]) => {
+      const tr = el('tr');
+      tr.append(el('td', null, k), el('td', 'mono' + (warn ? ' bad' : ''), String(v)));
+      cFrag.append(tr);
+    });
+    certBody.replaceChildren(cFrag);
+
+    const nFrag = document.createDocumentFragment();
+    const addRows = (kind, chipCls, rows) => {
+      for (const row of rows || []) {
+        const tr = el('tr');
+        const kindTd = el('td');
+        kindTd.append(el('span', 'chip ' + chipCls, kind));
+        tr.append(
+          kindTd,
+          el('td', 'url', row.label || '—'),
+          el('td', 'num', fmtInt(row.count)),
+          el('td', 'num', ((Number(row.share) || 0) * 100).toFixed(1) + '%')
+        );
+        nFrag.append(tr);
+      }
+    };
+    addRows('ver', 's2', tls.versions);
+    addRows('cipher', 's3', tls.ciphers);
+    addRows('alpn', 's0', tls.alpns);
+    if (!nFrag.childNodes.length) {
+      const tr = el('tr');
+      const td = el('td', 'muted', 'no completed TLS handshakes yet');
+      td.colSpan = 4;
+      tr.append(td);
+      nFrag.append(tr);
+    }
+    negBody.replaceChildren(nFrag);
   }
 
   // ── the feed ─────────────────────────────────────────────────────────────
@@ -1844,6 +2060,8 @@
     const operations = (s.operations && s.operations.length) ? s.operations : ((live && live.operations) || []);
     const jain = (s.jain_fairness !== undefined && s.jain_fairness !== 0) ? s.jain_fairness : ((live && live.jain_fairness) || 0);
     const skew = (s.backend_skew !== undefined && s.backend_skew !== 0) ? s.backend_skew : ((live && live.backend_skew) || 0);
+    renderRate(s.rate || (live && live.rate) || null, live, m);
+    renderTLS(s.tls || (live && live.tls) || null);
     renderLoadBalancer(backends, jain, skew);
     renderProtocolOps(operations, m);
 
@@ -2204,6 +2422,8 @@
   setText('plan', fmtInt(CFG.terrain) + ' × ' + fmtInt(CFG.pack) + ' lemmings · ' +
     (activeProtoKey() !== 'http' ? PROTO_LABELS[activeProtoKey()] + ' · ' : '') +
     (CFG.capacity_mode ? 'capacity mode · ' : '') +
+    (CFG.rate_rps > 0 ? 'rate ' + Number(CFG.rate_rps).toFixed(1) + (CFG.rate_end_rps > 0 && CFG.rate_end_rps !== CFG.rate_rps ? '→' + Number(CFG.rate_end_rps).toFixed(1) : '') + '/s · ' : '') +
+    (CFG.mutual_tls ? 'mTLS · ' : '') +
     planLabel + ' · ramp ' +
     (CFG.ramp_shape || 'linear') +
     (CFG.assets ? ' · assets (' + (CFG.assets_per_page || 8) + '/page)' : '') +
@@ -2213,6 +2433,7 @@
   syncToggles();
   initProtocolBadge();
   if (CFG.capacity_mode) capacityUI.render();
+  if (CFG.rate_rps > 0) renderRate(null, null, {});
   renderProtocolOps([], {});
   scene.init();
   let last = performance.now();
