@@ -8,12 +8,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	"github.com/andreimerlescu/lemmings/v2/internal/forensics"
 	"github.com/andreimerlescu/lemmings/v2/internal/plan"
 	"github.com/andreimerlescu/lemmings/v2/internal/report"
+	"github.com/andreimerlescu/lemmings/v2/internal/secrets"
 	"github.com/andreimerlescu/lemmings/v2/internal/swarm"
 )
 
@@ -806,6 +809,603 @@ func TestDashboard_LiveMetricsJSONIncludesConcertAndAssets(t *testing.T) {
 	rogueLife, ok := d.obs.Life("rogue-2")
 	if !ok || rogueLife.Role != swarm.RoleRogue {
 		t.Errorf("rogue-2 fallback role = %q (ok=%v), want rogue", rogueLife.Role, ok)
+	}
+}
+
+func TestObservatory_CapacityLevelCapAndConcurrency(t *testing.T) {
+	t.Run("CapAt256AndAuthoritativeDone", func(t *testing.T) {
+		obs := NewObservatory(1)
+		const total = maxCapacityLevels + 44
+		for i := 1; i <= total; i++ {
+			obs.Handle(events.Event{
+				Kind:        events.CapacityLevel,
+				Concurrency: i,
+				P95:         time.Duration(i) * time.Millisecond,
+				RPS:         float64(i) * 1.5,
+				FailureRate: 0.005,
+				LevelPassed: i <= 280,
+				LevelPhase:  "doubling",
+				Duration:    10 * time.Second,
+			})
+		}
+
+		snap := obs.CapacitySnapshot()
+		if len(snap.Levels) != maxCapacityLevels {
+			t.Fatalf("len(CapacitySnapshot.Levels) = %d, want cap %d", len(snap.Levels), maxCapacityLevels)
+		}
+		if snap.Levels[0].Concurrency != total-maxCapacityLevels+1 {
+			t.Errorf("oldest retained concurrency = %d, want %d", snap.Levels[0].Concurrency, total-maxCapacityLevels+1)
+		}
+		if snap.Levels[len(snap.Levels)-1].Concurrency != total {
+			t.Errorf("newest retained concurrency = %d, want %d", snap.Levels[len(snap.Levels)-1].Concurrency, total)
+		}
+		if snap.Best != 280 || snap.Done {
+			t.Errorf("before CapacityDone: Best=%d Done=%v, want 280/false", snap.Best, snap.Done)
+		}
+
+		// Defensive copy ownership: mutating caller's slice must not affect Observatory.
+		snap.Levels[0].Concurrency = 999999
+		snap2 := obs.CapacitySnapshot()
+		if snap2.Levels[0].Concurrency == 999999 {
+			t.Fatal("CapacitySnapshot aliased Observatory internal slice")
+		}
+
+		// Authoritative CapacityDone overrides provisional Best (e.g. confirmation fallback)
+		// and sanitizes non-finite floats so JSON encoding never fails.
+		obs.Handle(events.Event{
+			Kind:        events.CapacityDone,
+			Concurrency: 240,
+			P95:         42 * time.Millisecond,
+			RPS:         math.NaN(),
+			FailureRate: math.Inf(1),
+		})
+		doneSnap := obs.CapacitySnapshot()
+		if !doneSnap.Done || doneSnap.Best != 240 {
+			t.Errorf("after CapacityDone: Best=%d Done=%v, want 240/true", doneSnap.Best, doneSnap.Done)
+		}
+		if _, err := json.Marshal(doneSnap); err != nil {
+			t.Fatalf("json.Marshal(CapacitySnapshot) with NaN/Inf input failed: %v", err)
+		}
+	})
+
+	t.Run("ConcurrentWritersAndReaders", func(t *testing.T) {
+		obs := NewObservatory(2)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+
+		for w := range 6 {
+			wg.Go(func() {
+				<-start
+				for i := range 60 {
+					obs.Handle(events.Event{
+						Kind:        events.CapacityLevel,
+						Concurrency: w*60 + i + 1,
+						P95:         15 * time.Millisecond,
+						RPS:         120.5,
+						FailureRate: 0.001,
+						LevelPassed: i%2 == 0,
+						LevelPhase:  "narrowing",
+						Duration:    5 * time.Second,
+					})
+				}
+			})
+		}
+		for range 4 {
+			wg.Go(func() {
+				<-start
+				for range 80 {
+					s := obs.CapacitySnapshot()
+					if len(s.Levels) > maxCapacityLevels {
+						t.Errorf("snapshot exceeded cap: %d > %d", len(s.Levels), maxCapacityLevels)
+					}
+					_, _ = obs.phaseAndCapacity()
+				}
+			})
+		}
+
+		close(start)
+		wg.Wait()
+
+		obs.Handle(events.Event{Kind: events.CapacityDone, Concurrency: 128, P95: 25 * time.Millisecond, RPS: 400})
+		final := obs.CapacitySnapshot()
+		if !final.Done || final.Best != 128 || len(final.Levels) != maxCapacityLevels {
+			t.Errorf("final concurrent snapshot = done:%v best:%d levels:%d, want true/128/%d",
+				final.Done, final.Best, len(final.Levels), maxCapacityLevels)
+		}
+	})
+}
+
+func TestDashboard_CapacitySSEStreamingAndStateSnapshot(t *testing.T) {
+	bus := events.NewBus()
+	t.Cleanup(bus.Close)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	cfg := swarm.Config{
+		Hit:           "http://127.0.0.1:8080/",
+		Terrain:       2,
+		Pack:          4,
+		Limit:         8,
+		Until:         10 * time.Second,
+		Ramp:          time.Second,
+		Version:       "2.1.0",
+		Protocol:      "http",
+		CapacityMode:  true,
+		CapacityMax:   128,
+		DashboardPort: port,
+	}
+	rawToken, err := GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := report.New(cfg)
+	rep.Attach(bus)
+	d, err := New(cfg, bus, &swarm.Metrics{}, rawToken, rep, forensics.NewStore(10, 5))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	addr, err := d.Start(context.Background())
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = d.Shutdown(shutCtx)
+	})
+
+	base := "http://" + addr
+	form := url.Values{"token": {rawToken}}.Encode()
+	authClient := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Timeout:       5 * time.Second,
+	}
+	resp, err := authClient.Post(base+"/auth", "application/x-www-form-urlencoded", strings.NewReader(form))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sessionCookie *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == sessionCookieName {
+			sessionCookie = c
+		}
+	}
+	_ = resp.Body.Close()
+	if sessionCookie == nil {
+		t.Fatal("missing session cookie")
+	}
+
+	sseReq, _ := http.NewRequest(http.MethodGet, base+"/events", nil)
+	sseReq.AddCookie(sessionCookie)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseResp.Body.Close()
+
+	levelLines := make(chan string, 4)
+	doneLines := make(chan string, 2)
+	go func() {
+		sc := bufio.NewScanner(sseResp.Body)
+		for sc.Scan() {
+			line := sc.Text()
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			switch {
+			case strings.Contains(line, `"kind":"capacity_level"`):
+				levelLines <- line
+			case strings.Contains(line, `"kind":"capacity_done"`):
+				doneLines <- line
+				return
+			}
+		}
+	}()
+
+	bus.Emit(events.Event{
+		Kind:        events.CapacityLevel,
+		Concurrency: 16,
+		P95:         45 * time.Millisecond,
+		RPS:         320.5,
+		FailureRate: 0.002,
+		LevelPassed: true,
+		LevelPhase:  "doubling",
+		Duration:    10 * time.Second,
+	})
+	bus.Emit(events.Event{
+		Kind:        events.CapacityLevel,
+		Concurrency: 32,
+		P95:         2500 * time.Millisecond,
+		RPS:         290.0,
+		FailureRate: 0.08,
+		LevelPassed: false,
+		LevelPhase:  "doubling",
+		Duration:    10 * time.Second,
+	})
+	bus.Emit(events.Event{
+		Kind:        events.CapacityDone,
+		Concurrency: 16,
+		P95:         45 * time.Millisecond,
+		RPS:         320.5,
+		FailureRate: 0.002,
+	})
+
+	for i := range 2 {
+		select {
+		case line := <-levelLines:
+			if i == 0 && !strings.Contains(line, `"concurrency":16`) {
+				t.Errorf("first capacity_level SSE line missing concurrency 16: %s", line)
+			}
+			if i == 1 && !strings.Contains(line, `"concurrency":32`) {
+				t.Errorf("second capacity_level SSE line missing concurrency 32: %s", line)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for SSE capacity_level #%d", i+1)
+		}
+	}
+	select {
+	case line := <-doneLines:
+		if !strings.Contains(line, `"done":true`) || !strings.Contains(line, `"best":16`) {
+			t.Errorf("capacity_done SSE line = %s, want done:true and best:16", line)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SSE capacity_done event")
+	}
+
+	// Simulate browser refresh via GET /api/state: all prior levels and verdict must persist.
+	stateReq, _ := http.NewRequest(http.MethodGet, base+"/api/state", nil)
+	stateReq.AddCookie(sessionCookie)
+	stateResp, err := http.DefaultClient.Do(stateReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stateResp.Body.Close()
+	if stateResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/state status = %d, want 200", stateResp.StatusCode)
+	}
+
+	var st struct {
+		Capacity *CapacitySnapshot `json:"capacity"`
+		Stats    struct {
+			Capacity *CapacitySnapshot `json:"capacity"`
+		} `json:"stats"`
+	}
+	if err := json.NewDecoder(stateResp.Body).Decode(&st); err != nil {
+		t.Fatalf("decode /api/state: %v", err)
+	}
+	for label, snap := range map[string]*CapacitySnapshot{"top-level": st.Capacity, "stats": st.Stats.Capacity} {
+		if snap == nil {
+			t.Fatalf("%s capacity snapshot is nil", label)
+		}
+		if !snap.Done || snap.Best != 16 || len(snap.Levels) != 2 {
+			t.Errorf("%s capacity snapshot = %+v, want Done=true Best=16 2 levels", label, snap)
+		}
+		if snap.Levels[0].Phase != "doubling" || !snap.Levels[0].Passed || snap.Levels[0].DurationMS != 10000 {
+			t.Errorf("%s level[0] = %+v, want doubling/passed/10000ms", label, snap.Levels[0])
+		}
+		if snap.Levels[1].Concurrency != 32 || snap.Levels[1].Passed {
+			t.Errorf("%s level[1] = %+v, want concurrency=32 passed=false", label, snap.Levels[1])
+		}
+	}
+
+	// Verify /replay includes capacity lifecycle events.
+	repReq, _ := http.NewRequest(http.MethodGet, base+"/replay", nil)
+	repReq.AddCookie(sessionCookie)
+	repResp, err := http.DefaultClient.Do(repReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repResp.Body.Close()
+	var replay struct {
+		Events []events.Event `json:"events"`
+	}
+	if err := json.NewDecoder(repResp.Body).Decode(&replay); err != nil {
+		t.Fatalf("decode /replay: %v", err)
+	}
+	var sawLvl, sawDone bool
+	for _, ev := range replay.Events {
+		if ev.Kind == events.CapacityLevel {
+			sawLvl = true
+		}
+		if ev.Kind == events.CapacityDone {
+			sawDone = true
+		}
+	}
+	if !sawLvl || !sawDone {
+		t.Errorf("/replay missing capacity events: sawLevel=%v sawDone=%v", sawLvl, sawDone)
+	}
+}
+
+func TestDashboard_LiveLBProtocolAndStreamingMetrics(t *testing.T) {
+	bus := events.NewBus()
+	t.Cleanup(bus.Close)
+
+	cfg := swarm.Config{
+		Hit:            "http://127.0.0.1:8080/mcp",
+		Terrain:        1,
+		Pack:           2,
+		Limit:          2,
+		Until:          10 * time.Second,
+		Ramp:           time.Second,
+		Version:        "2.1.0",
+		Protocol:       "mcp",
+		TargetStrategy: swarm.TargetStrategyRoundRobin,
+		ConnMode:       swarm.ConnModeFresh,
+	}
+	rawToken, err := GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := report.New(cfg)
+	rep.Attach(bus)
+	metrics := &swarm.Metrics{}
+	d, err := New(cfg, bus, metrics, rawToken, rep, forensics.NewStore(10, 5))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	metrics.WSFramesSent.Store(42)
+	metrics.WSFramesRecv.Store(39)
+	metrics.SSEEvents.Store(17)
+
+	visits := []*swarm.Visit{
+		{Sequence: 1, Protocol: "mcp", Operation: "tools/call:search", Backend: "node-a", URL: "http://127.0.0.1:8080/mcp", StatusCode: 200, Duration: 15 * time.Millisecond},
+		{Sequence: 2, Protocol: "mcp", Operation: "tools/call:search", Backend: "node-a", URL: "http://127.0.0.1:8080/mcp", StatusCode: 200, Duration: 25 * time.Millisecond},
+		{Sequence: 3, Protocol: "mcp", Operation: "tools/list", Backend: "node-b", URL: "http://127.0.0.1:8080/mcp", StatusCode: 500, Failed: true, Duration: 80 * time.Millisecond},
+	}
+	for _, v := range visits {
+		kind := events.VisitComplete
+		if v.Failed {
+			kind = events.VisitError
+		}
+		bus.Emit(events.Event{
+			Kind:       kind,
+			LemmingID:  "mcp-1",
+			Protocol:   v.Protocol,
+			Operation:  v.Operation,
+			Backend:    v.Backend,
+			URL:        v.URL,
+			StatusCode: v.StatusCode,
+			Duration:   v.Duration,
+			Failed:     v.Failed,
+			Payload:    v,
+		})
+	}
+
+	h := d.Handler()
+	cookie := authCookieFor(t, h, rawToken)
+
+	// Verify /metrics carries WS and SSE streaming counters.
+	mReq := httptest.NewRequest(http.MethodGet, "http://localhost:4000/metrics", nil)
+	mReq.Host = "localhost:4000"
+	mReq.AddCookie(cookie)
+	mw := httptest.NewRecorder()
+	h.ServeHTTP(mw, mReq)
+	if mw.Code != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200", mw.Code)
+	}
+	var mSnap metricsSnapshot
+	if err := json.NewDecoder(mw.Body).Decode(&mSnap); err != nil {
+		t.Fatalf("decode /metrics: %v", err)
+	}
+	if mSnap.WSFramesSent != 42 || mSnap.WSFramesRecv != 39 || mSnap.SSEEvents != 17 {
+		t.Errorf("streaming metrics = sent:%d recv:%d sse:%d, want 42/39/17",
+			mSnap.WSFramesSent, mSnap.WSFramesRecv, mSnap.SSEEvents)
+	}
+
+	// Verify /api/state propagates Backends, Operations, BackendSkew, JainFairness, and streaming counters.
+	sReq := httptest.NewRequest(http.MethodGet, "http://localhost:4000/api/state", nil)
+	sReq.Host = "localhost:4000"
+	sReq.AddCookie(cookie)
+	sw := httptest.NewRecorder()
+	h.ServeHTTP(sw, sReq)
+	if sw.Code != http.StatusOK {
+		t.Fatalf("GET /api/state status = %d, want 200", sw.Code)
+	}
+	var statePayload struct {
+		Stats dashboardStats `json:"stats"`
+	}
+	if err := json.NewDecoder(sw.Body).Decode(&statePayload); err != nil {
+		t.Fatalf("decode /api/state: %v", err)
+	}
+	ds := statePayload.Stats
+	if ds.Metrics.WSFramesSent != 42 || ds.Metrics.WSFramesRecv != 39 || ds.Metrics.SSEEvents != 17 {
+		t.Errorf("stats.m streaming counters = %d/%d/%d, want 42/39/17",
+			ds.Metrics.WSFramesSent, ds.Metrics.WSFramesRecv, ds.Metrics.SSEEvents)
+	}
+	if len(ds.Backends) != 2 {
+		t.Fatalf("len(stats.backends) = %d, want 2: %+v", len(ds.Backends), ds.Backends)
+	}
+	if ds.Backends[0].Backend != "node-a" || ds.Backends[0].Hits != 2 {
+		t.Errorf("backends[0] = %+v, want node-a with 2 hits", ds.Backends[0])
+	}
+	if ds.Backends[1].Backend != "node-b" || ds.Backends[1].Failed != 1 {
+		t.Errorf("backends[1] = %+v, want node-b with 1 failed", ds.Backends[1])
+	}
+	if ds.JainFairness <= 0 || ds.JainFairness > 1.0001 {
+		t.Errorf("jain_fairness = %v, want in (0, 1]", ds.JainFairness)
+	}
+	if ds.BackendSkew <= 0 {
+		t.Errorf("backend_skew = %v, want > 0 for 2:1 split", ds.BackendSkew)
+	}
+	if len(ds.Operations) != 2 {
+		t.Fatalf("len(stats.operations) = %d, want 2: %+v", len(ds.Operations), ds.Operations)
+	}
+	if ds.Operations[0].Operation != "tools/call:search" || ds.Operations[0].Hits != 2 {
+		t.Errorf("operations[0] = %+v, want tools/call:search with 2 hits", ds.Operations[0])
+	}
+
+	// Concurrent reads and event emission under -race.
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		<-start
+		for i := range 30 {
+			v := &swarm.Visit{Sequence: 10 + i, Protocol: "mcp", Operation: "tools/call:search", Backend: "node-a", URL: "http://127.0.0.1:8080/mcp", StatusCode: 200, Duration: 5 * time.Millisecond}
+			bus.Emit(events.Event{Kind: events.VisitComplete, LemmingID: "mcp-1", Protocol: v.Protocol, Operation: v.Operation, Backend: v.Backend, URL: v.URL, StatusCode: 200, Duration: v.Duration, Payload: v})
+		}
+	})
+	for range 3 {
+		wg.Go(func() {
+			<-start
+			for range 20 {
+				r := httptest.NewRequest(http.MethodGet, "http://localhost:4000/api/state", nil)
+				r.Host = "localhost:4000"
+				r.AddCookie(cookie)
+				rw := httptest.NewRecorder()
+				h.ServeHTTP(rw, r)
+				if rw.Code != http.StatusOK {
+					t.Errorf("concurrent /api/state status = %d, want 200", rw.Code)
+				}
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+}
+
+func TestDashboard_ZeroSecretExposureInConfigAndState(t *testing.T) {
+	canary := func(label string) string {
+		return "canary-" + label + "-do-not-expose"
+	}
+	cBearer := canary("bearer")
+	cHeader := canary("hdr-01")
+	cMCPCmd := canary("mcp-cmd-02")
+	cMCPEnv := canary("mcp-env-03")
+	cMCPArg := canary("mcp-arg-04")
+	cRPC := canary("rpc-param-05")
+	cWS := canary("ws-msg-06")
+	cSMTP := canary("smtp-07")
+	cURL1 := canary("url-08")
+	cURL2 := canary("url-09")
+	cQuery := canary("query-10")
+
+	sentinels := []string{
+		cBearer, cHeader, cMCPCmd, cMCPEnv, cMCPArg,
+		cRPC, cWS, cSMTP, cURL1, cURL2, cQuery,
+	}
+
+	u1 := (&url.URL{
+		Scheme:   "https",
+		User:     url.UserPassword("u1", cURL1),
+		Host:     "node1.example",
+		Path:     "/mcp",
+		RawQuery: url.Values{"k": {cQuery}}.Encode(),
+	}).String()
+	u2 := (&url.URL{
+		Scheme: "https",
+		User:   url.UserPassword("u2", cURL2),
+		Host:   "node2.example",
+		Path:   "/mcp",
+	}).String()
+	rpcBytes, err := json.Marshal(map[string]string{"payload": cRPC})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := swarm.Config{
+		Hit:            u1 + "," + u2,
+		Targets:        []string{u1, u2},
+		Terrain:        1,
+		Pack:           2,
+		Limit:          2,
+		Until:          10 * time.Second,
+		Ramp:           time.Second,
+		Version:        "2.1.0",
+		Protocol:       "mcp",
+		CapacityMode:   true,
+		CapacityMax:    64,
+		TargetStrategy: swarm.TargetStrategyStickyLemming,
+		ConnMode:       swarm.ConnModeHTTP1,
+		AuthBearer:     secrets.New(cBearer),
+		ExtraHeaders:   []secrets.Header{{Key: "X-Custom-Auth", Value: secrets.New(cHeader)}},
+		MCPCmd:         cMCPCmd + " --serve",
+		MCPEnv:         []string{"LEM_TEST_VAR=" + cMCPEnv},
+		MCPArgs:        map[string]string{"arg": cMCPArg},
+		RPCParams:      string(rpcBytes),
+		WSMessage:      cWS,
+		SMTPPass:       secrets.New(cSMTP),
+	}
+
+	bus := events.NewBus()
+	t.Cleanup(bus.Close)
+	rawToken, err := GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := report.New(cfg)
+	rep.Attach(bus)
+	d, err := New(cfg, bus, &swarm.Metrics{}, rawToken, rep, forensics.NewStore(10, 5))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := d.Handler()
+	cookie := authCookieFor(t, h, rawToken)
+
+	// Check rendered HTML (#config) and all authenticated JSON endpoints.
+	checkBody := func(surface, body string) {
+		t.Helper()
+		for _, s := range sentinels {
+			if strings.Contains(body, s) {
+				t.Errorf("S5 violation: secret sentinel leaked in %s", surface)
+			}
+		}
+		if strings.Contains(body, rawToken) {
+			t.Errorf("S5 violation: raw dashboard boot token leaked in %s", surface)
+		}
+	}
+
+	htmlDoc := DashboardHTML(cfg)
+	checkBody("DashboardHTML", htmlDoc)
+
+	// Verify safe v2.1 metadata IS present in #config and required DOM panels exist.
+	for _, want := range []string{
+		`"protocol":"mcp"`,
+		`"capacity_mode":true`,
+		`"capacity_max":64`,
+		`"target_strategy":"sticky-lemming"`,
+		`"conn_mode":"http1"`,
+		`id="proto-pill"`,
+		`id="cap-pill"`,
+		`id="capacity-section"`,
+		`id="chart-capacity"`,
+		`id="cap-levels"`,
+		`id="lb-section"`,
+		`id="proto-section"`,
+		`id="ws-frames-badge"`,
+		`id="sse-events-badge"`,
+	} {
+		if !strings.Contains(htmlDoc, want) {
+			t.Errorf("DashboardHTML missing expected v2.1 element/metadata %q", want)
+		}
+	}
+	if strings.Contains(htmlDoc, "insertAdjacentHTML") {
+		t.Error("DashboardHTML must never use insertAdjacentHTML")
+	}
+
+	// Untrusted protocol strings must be allowlist-normalized to "http".
+	injected := DashboardHTML(swarm.Config{Hit: "http://127.0.0.1:8080/", Version: "2.1.0", Protocol: `<script>alert(1)</script>`})
+	if !strings.Contains(injected, `"protocol":"http"`) {
+		t.Error("expected untrusted Protocol value to normalize to http")
+	}
+
+	for _, ep := range []string{"/", "/api/state", "/metrics", "/replay"} {
+		req := httptest.NewRequest(http.MethodGet, "http://localhost:4000"+ep, nil)
+		req.Host = "localhost:4000"
+		req.AddCookie(cookie)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", ep, w.Code)
+		}
+		checkBody("GET "+ep, w.Body.String())
 	}
 }
 
