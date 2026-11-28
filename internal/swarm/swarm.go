@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/andreimerlescu/lemmings/v2/internal/discovery"
 	"github.com/andreimerlescu/lemmings/v2/internal/events"
 	"github.com/andreimerlescu/lemmings/v2/internal/forensics"
+	"github.com/andreimerlescu/lemmings/v2/internal/protocol"
 	"github.com/andreimerlescu/lemmings/v2/internal/secrets"
 	"github.com/andreimerlescu/sema"
 )
@@ -48,6 +50,9 @@ type Metrics struct {
 	PlanLemmingsPassed atomic.Int64
 	PlanLemmingsFailed atomic.Int64
 	RogueLemmings      atomic.Int64
+	WSFramesSent       atomic.Int64
+	WSFramesRecv       atomic.Int64
+	SSEEvents          atomic.Int64
 }
 
 func (m *Metrics) recordDeath(ll *LifeLog) {
@@ -80,6 +85,15 @@ func (m *Metrics) RecordVisit(v *Visit) {
 	}
 	m.TotalVisits.Add(1)
 	m.TotalBytes.Add(v.BytesIn)
+	if v.FramesSent > 0 {
+		m.WSFramesSent.Add(v.FramesSent)
+	}
+	if v.FramesRecv > 0 {
+		m.WSFramesRecv.Add(v.FramesRecv)
+	}
+	if v.SSEEvents > 0 {
+		m.SSEEvents.Add(v.SSEEvents)
+	}
 	if v.WaitingRoom.Detected {
 		m.TotalWaitingRoom.Add(1)
 	}
@@ -155,25 +169,27 @@ type Options struct {
 // dual-channel LifeLog collector, ramp scheduling, optional browser Scouts,
 // and attached Observers. It intentionally holds no dashboard secret token (SEC-05).
 type Swarm struct {
-	cfg        Config
-	pool       *discovery.URLPool
-	terrains   []*Terrain
-	primary    chan LifeLog
-	overflow   chan LifeLog
-	events     *events.Bus
-	metrics    Metrics
-	sema       sema.Semaphore
-	observers  []Observer
-	lifeSink   LifeSink
-	forensics  *forensics.Coordinator
-	fpKey      []byte
-	nextNumber atomic.Int64
-	onProgress func(string)
-	startedAt  time.Time
+	cfg           Config
+	pool          *discovery.URLPool
+	terrains      []*Terrain
+	primary       chan LifeLog
+	overflow      chan LifeLog
+	events        *events.Bus
+	metrics       Metrics
+	sema          sema.Semaphore
+	observers     []Observer
+	lifeSink      LifeSink
+	forensics     *forensics.Coordinator
+	fpKey         []byte
+	nextNumber    atomic.Int64
+	targetCounter atomic.Int64
+	onProgress    func(string)
+	startedAt     time.Time
 }
 
 // New validates cfg, indexes the target URLPool (unless supplied via opts.Pool),
-// and wires all terrains. No lemmings move until Run is called.
+// discovers MCP workloads when auto-MCP is active, and wires all terrains.
+// No lemmings move until Run is called.
 func New(ctx context.Context, cfg Config, opts Options) (*Swarm, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -198,21 +214,78 @@ func New(ctx context.Context, cfg Config, opts Options) (*Swarm, error) {
 		bus = events.NewBus()
 	}
 
+	firstTarget := cfg.Hit
+	if len(cfg.Targets) > 0 {
+		firstTarget = cfg.Targets[0]
+	}
+
 	pool := opts.Pool
 	if pool == nil {
-		if opts.OnProgress != nil {
-			opts.OnProgress("indexing origin...")
+		if cfg.IsNonHTTP() {
+			origin, _ := discovery.ParseEndpointOrigin(firstTarget)
+			pool = &discovery.URLPool{
+				Origin:    origin,
+				URLs:      slices.Clone(cfg.Targets),
+				Checksums: make(map[string]string),
+			}
+		} else {
+			if opts.OnProgress != nil {
+				opts.OnProgress("indexing origin...")
+			}
+			pool, err = discovery.BuildURLPool(ctx, firstTarget, discovery.BuildOptions{
+				Crawl:      cfg.Crawl,
+				CrawlDepth: cfg.CrawlDepth,
+				OnProgress: opts.OnProgress,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("index origin %s: %w", discovery.SafeURL(firstTarget), err)
+			}
+			if opts.OnProgress != nil {
+				opts.OnProgress(fmt.Sprintf("indexed %d URLs from %s", len(pool.URLs), discovery.SafeURL(firstTarget)))
+			}
 		}
-		pool, err = discovery.BuildURLPool(ctx, cfg.Hit, discovery.BuildOptions{
-			Crawl:      cfg.Crawl,
-			CrawlDepth: cfg.CrawlDepth,
-			OnProgress: opts.OnProgress,
+	}
+
+	if cfg.Protocol == protocol.MCP && cfg.Plan == nil && cfg.MCPWorkload == nil {
+		if opts.OnProgress != nil {
+			opts.OnProgress(fmt.Sprintf("discovering MCP workload at %s...", discovery.SafeURL(firstTarget)))
+		}
+		probeHTTP := &http.Client{
+			Transport: newLemmingTransport(cfg.ConnMode),
+		}
+		defer probeHTTP.CloseIdleConnections()
+
+		probeClient, err := protocol.NewMCPClient(protocol.MCPClientConfig{
+			Transport:     cfg.MCPTransport,
+			URL:           firstTarget,
+			Command:       cfg.MCPCmd,
+			EnvAllow:      cfg.MCPEnv,
+			HTTPClient:    probeHTTP,
+			Auth:          cfg.AuthConfig(),
+			ClientName:    "lemmings",
+			ClientVersion: cfg.Version,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("index origin %s: %w", discovery.SafeURL(cfg.Hit), err)
+			return nil, fmt.Errorf("mcp probe client: %w", err)
 		}
+		workload, discErr := protocol.DiscoverMCPWorkload(ctx, probeClient, protocol.MCPDiscoverOptions{
+			AllowedTools:     cfg.MCPTools,
+			ArgHints:         cfg.MCPArgs,
+			AllowWrites:      cfg.MCPAllowWrites,
+			IncludeResources: cfg.MCPIncludeResources,
+		})
+		closeCtx, cancelClose := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = probeClient.Close(closeCtx)
+		cancelClose()
+		if discErr != nil {
+			return nil, discErr
+		}
+		cfg.MCPWorkload = workload
 		if opts.OnProgress != nil {
-			opts.OnProgress(fmt.Sprintf("indexed %d URLs from %s", len(pool.URLs), discovery.SafeURL(cfg.Hit)))
+			opts.OnProgress(fmt.Sprintf(
+				"discovered MCP server %s (%s): %d kept, %d skipped",
+				workload.Server.Name, workload.Transport, len(workload.Kept), len(workload.Skipped),
+			))
 		}
 	}
 
@@ -259,9 +332,11 @@ func New(ctx context.Context, cfg Config, opts Options) (*Swarm, error) {
 
 	s.terrains = make([]*Terrain, cfg.Terrain)
 	for i := int64(0); i < cfg.Terrain; i++ {
-		s.terrains[i] = NewTerrain(
+		tr := NewTerrain(
 			i, cfg, pool, s.SendLifeLog, bus, sem, &s.metrics, opts.Forensics, s.NextLemmingNumber, fpKey,
 		)
+		tr.targetCounter = &s.targetCounter
+		s.terrains[i] = tr
 	}
 	return s, nil
 }
@@ -271,6 +346,10 @@ func (s *Swarm) NextLemmingNumber() int64 { return s.nextNumber.Add(1) }
 
 // Config returns the validated Swarm Config.
 func (s *Swarm) Config() Config { return s.cfg }
+
+// MCPWorkload returns the immutable MCP workload discovered during New (or
+// supplied in Config.MCPWorkload), or nil when not running in auto-MCP mode.
+func (s *Swarm) MCPWorkload() *protocol.MCPWorkload { return s.cfg.MCPWorkload }
 
 // Pool returns the indexed URLPool.
 func (s *Swarm) Pool() *discovery.URLPool { return s.pool }
@@ -337,11 +416,16 @@ func (s *Swarm) Run(ctx context.Context) error {
 	scoutCtx, cancelScouts := context.WithCancel(runCtx)
 	defer cancelScouts()
 	var scoutWg sync.WaitGroup
-	if s.cfg.Scouts > 0 && s.forensics != nil {
+	allowScouts := !s.cfg.IsNonHTTP() && (s.cfg.Plan == nil || !s.cfg.Plan.HasNonHTTP())
+	if allowScouts && s.cfg.Scouts > 0 && s.forensics != nil {
 		if cdp, ok := s.forensics.Capturer().(*forensics.CDPCapturer); ok {
 			scoutUntil := time.Duration(0)
 			if s.cfg.Pack == 0 {
 				scoutUntil = s.cfg.Until
+			}
+			scoutHit := s.cfg.Hit
+			if len(s.cfg.Targets) > 0 {
+				scoutHit = s.cfg.Targets[0]
 			}
 			scoutWg.Add(1)
 			go func() {
@@ -349,7 +433,7 @@ func (s *Swarm) Run(ctx context.Context) error {
 				forensics.RunScouts(scoutCtx, forensics.ScoutConfig{
 					Count:          s.cfg.Scouts,
 					Origin:         s.pool.Origin,
-					Hit:            s.cfg.Hit,
+					Hit:            scoutHit,
 					URLs:           s.pool.URLs,
 					Plan:           s.cfg.Plan,
 					Until:          scoutUntil,

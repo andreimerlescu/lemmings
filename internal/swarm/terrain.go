@@ -2,10 +2,13 @@ package swarm
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/andreimerlescu/lemmings/v2/internal/discovery"
@@ -18,17 +21,18 @@ import (
 // Terrain is the EXCLUSIVE owner of the lemming lifecycle event contract:
 // exactly one LemmingBorn and one LemmingDied (or one LemmingFailed) per lemming.
 type Terrain struct {
-	id         int64
-	cfg        Config
-	pool       *discovery.URLPool
-	send       func(LifeLog)
-	bus        *events.Bus
-	sem        sema.Semaphore
-	metrics    *Metrics
-	forensics  *forensics.Coordinator
-	nextNumber func() int64
-	fpKey      []byte
-	wg         sync.WaitGroup
+	id            int64
+	cfg           Config
+	pool          *discovery.URLPool
+	send          func(LifeLog)
+	bus           *events.Bus
+	sem           sema.Semaphore
+	metrics       *Metrics
+	forensics     *forensics.Coordinator
+	nextNumber    func() int64
+	fpKey         []byte
+	targetCounter *atomic.Int64
+	wg            sync.WaitGroup
 }
 
 // NewTerrain constructs a Terrain. No lemmings are spawned until Launch.
@@ -133,6 +137,7 @@ func (t *Terrain) live(ctx context.Context, packIndex int64) {
 	}
 
 	lemming := NewLemming(number, t.id, packIndex, t.cfg, t.pool, client, jar, t.bus, t.metrics, t.forensics)
+	lemming.targetCounter = t.targetCounter
 	ident := lemming.Identity()
 
 	if t.metrics != nil {
@@ -190,26 +195,46 @@ func (t *Terrain) newClient() (*http.Client, *InspectingJar, error) {
 	return &http.Client{
 		Jar:       jar,
 		Timeout:   timeout,
-		Transport: newLemmingTransport(),
+		Transport: newLemmingTransport(t.cfg.ConnMode),
 	}, jar, nil
 }
 
-func newLemmingTransport() *http.Transport {
-	return &http.Transport{
+func newLemmingTransport(connMode ...string) *http.Transport {
+	mode := ConnModeReuse
+	if len(connMode) > 0 && strings.TrimSpace(connMode[0]) != "" {
+		mode = strings.ToLower(strings.TrimSpace(connMode[0]))
+	}
+	tr := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: discovery.SafeDialContext(&net.Dialer{
 			Timeout:   30 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}),
 		TLSClientConfig:       discovery.MinTLSConfig(),
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          6,
-		MaxIdleConnsPerHost:   6,
 		MaxConnsPerHost:       6,
-		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: time.Second,
 	}
+	switch mode {
+	case ConnModeFresh:
+		tr.DisableKeepAlives = true
+		tr.ForceAttemptHTTP2 = false
+		tr.MaxIdleConns = -1
+		tr.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+	case ConnModeHTTP1:
+		tr.DisableKeepAlives = false
+		tr.ForceAttemptHTTP2 = false
+		tr.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+		tr.MaxIdleConns = 6
+		tr.MaxIdleConnsPerHost = 6
+		tr.IdleConnTimeout = 90 * time.Second
+	default: // ConnModeReuse
+		tr.ForceAttemptHTTP2 = true
+		tr.MaxIdleConns = 6
+		tr.MaxIdleConnsPerHost = 6
+		tr.IdleConnTimeout = 90 * time.Second
+	}
+	return tr
 }
 
 // String returns a human-readable identifier for this terrain.
