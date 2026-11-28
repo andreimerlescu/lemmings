@@ -2,13 +2,15 @@
 // a slow flaky leaderboard (503 + Retry-After), a soft error page (200 OK error),
 // a structured JSON 500 endpoint (/api/tokens), a JS-fault page (/arcade-glitch)
 // for real-browser Scouts & console capture, a blank page, a broken link, a
-// redirect, a waiting room, and multi-protocol endpoints for MCP (Streamable HTTP
-// and legacy HTTP+SSE), JSON-RPC 2.0, WebSocket, and SSE telemetry.
+// redirect, a waiting room, workflow endpoints (/api/seed, /api/cleanup,
+// /api/jobs, /api/upload), and multi-protocol endpoints for MCP (Streamable HTTP
+// and legacy HTTP+SSE), JSON-RPC 2.0, WebSocket, SSE telemetry, and optional
+// pure-Go gRPC with Server Reflection v1/v1alpha and Health (-grpc-addr).
 //
 //	go run ./examples/demo                   # http://127.0.0.1:8080
 //	go run ./examples/demo -chaos 0          # everything healthy
 //	go run ./examples/demo -chaos 1 -room 3  # more failures, a busier queue
-//	go run ./examples/demo -mcp-slots 8 -lb-skew 0.5
+//	go run ./examples/demo -mcp-slots 8 -lb-skew 0.5 -grpc-addr 127.0.0.1:9095
 //
 // It only listens on the loopback interface.
 package main
@@ -41,6 +43,7 @@ import (
 	"time"
 
 	"golang.org/x/net/websocket"
+	"google.golang.org/grpc"
 )
 
 const (
@@ -57,6 +60,9 @@ const (
 	maxEventsLimit        = 1000
 	defaultEventInterval  = 25 * time.Millisecond
 	maxSessionIDLen       = 128
+	maxJobs               = 1024
+	maxUploadBytes        = 8 << 20 // 8 MiB
+	maxUploadParts        = 128
 
 	mcpProtocolVersion = "2025-06-18"
 	mcpServerName      = "neon-arcade-mcp"
@@ -110,6 +116,7 @@ var gameScores = map[string][]scoreEntry{
 
 type demoConfig struct {
 	addr     string
+	grpcAddr string
 	chaos    float64
 	room     int
 	mcpSlots int
@@ -119,15 +126,17 @@ type demoConfig struct {
 func parseFlags(args []string) (demoConfig, error) {
 	fs := flag.NewFlagSet("demo", flag.ContinueOnError)
 	addr := fs.String("addr", "127.0.0.1:8080", "listen address (loopback only)")
+	grpcAddr := fs.String("grpc-addr", "", "optional gRPC listen address (loopback only, e.g. 127.0.0.1:9095; empty disables gRPC)")
 	chaos := fs.Float64("chaos", 0.5, "how often things break, 0 (never) to 1 (often)")
 	room := fs.Int("room", 6, "visitors the checkout serves at once before queueing; 0 disables the waiting room")
-	mcpSlots := fs.Int("mcp-slots", defaultMCPSlots, "max concurrent MCP tools/call executions")
+	mcpSlots := fs.Int("mcp-slots", defaultMCPSlots, "max concurrent MCP/gRPC executions")
 	lbSkew := fs.Float64("lb-skew", 0.0, "backend skew toward arcade-node-1, 0 (balanced) to 1 (all node-1)")
 	if err := fs.Parse(args); err != nil {
 		return demoConfig{}, err
 	}
 	cfg := demoConfig{
 		addr:     *addr,
+		grpcAddr: strings.TrimSpace(*grpcAddr),
 		chaos:    *chaos,
 		room:     *room,
 		mcpSlots: *mcpSlots,
@@ -142,6 +151,11 @@ func parseFlags(args []string) (demoConfig, error) {
 func (c demoConfig) validate() error {
 	if err := validateLoopbackAddr(c.addr); err != nil {
 		return fmt.Errorf("-addr: %w", err)
+	}
+	if c.grpcAddr != "" {
+		if err := validateLoopbackAddr(c.grpcAddr); err != nil {
+			return fmt.Errorf("-grpc-addr: %w", err)
+		}
 	}
 	if math.IsNaN(c.chaos) || math.IsInf(c.chaos, 0) || c.chaos < 0 || c.chaos > 1 {
 		return fmt.Errorf("-chaos must be between 0 and 1, got %v", c.chaos)
@@ -212,6 +226,21 @@ func run(args []string) error {
 	})
 	defer wg.Wait()
 
+	var (
+		grpcSrv  *grpc.Server
+		grpcErrc <-chan error
+	)
+	if cfg.grpcAddr != "" {
+		gs, gln, gerrc, gerr := startGRPCServer(a, cfg.grpcAddr)
+		if gerr != nil {
+			stop()
+			return gerr
+		}
+		grpcSrv = gs
+		grpcErrc = gerrc
+		log.Printf("Neon Arcade gRPC is open at grpc://%s (reflection v1+v1alpha, health)", gln.Addr().String())
+	}
+
 	log.Printf("Neon Arcade is open at http://%s (chaos %.2f, room %d, mcp-slots %d, lb-skew %.2f)",
 		cfg.addr, cfg.chaos, cfg.room, cfg.mcpSlots, cfg.lbSkew)
 	srv := &http.Server{
@@ -229,13 +258,38 @@ func run(args []string) error {
 		errc <- srv.ListenAndServe()
 	}()
 
+	stopGRPC := func() error {
+		if grpcSrv == nil {
+			return nil
+		}
+		stopGRPCServer(grpcSrv, grpcShutdownTimeout)
+		if gerr := <-grpcErrc; gerr != nil && !errors.Is(gerr, grpc.ErrServerStopped) {
+			return gerr
+		}
+		return nil
+	}
+
 	select {
 	case err := <-errc:
 		stop()
+		gerr := stopGRPC()
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return err
+			return errors.Join(err, gerr)
 		}
-		return nil
+		return gerr
+	case gerr := <-grpcErrc:
+		stop()
+		a.closeAllWS()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		shutErr := srv.Shutdown(shutCtx)
+		if shutErr != nil {
+			shutErr = errors.Join(fmt.Errorf("shutdown: %w", shutErr), srv.Close())
+		}
+		if herr := <-errc; herr != nil && !errors.Is(herr, http.ErrServerClosed) {
+			shutErr = errors.Join(shutErr, herr)
+		}
+		return errors.Join(gerr, shutErr)
 	case <-ctx.Done():
 	}
 
@@ -247,7 +301,10 @@ func run(args []string) error {
 		shutErr = errors.Join(fmt.Errorf("shutdown: %w", shutErr), srv.Close())
 	}
 	if err := <-errc; err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return errors.Join(shutErr, err)
+		shutErr = errors.Join(shutErr, err)
+	}
+	if gerr := stopGRPC(); gerr != nil {
+		shutErr = errors.Join(shutErr, gerr)
 	}
 	return shutErr
 }
@@ -279,6 +336,24 @@ type arcade struct {
 
 	wsMu    sync.Mutex
 	wsConns map[*websocket.Conn]struct{} // guarded by wsMu; bounded by maxWSConns
+
+	jobsMu   sync.Mutex
+	jobs     map[string]*arcadeJob // guarded by jobsMu; bounded by maxJobs (FIFO ring eviction)
+	jobSeq   uint64                // guarded by jobsMu
+	jobRing  [maxJobs]string       // guarded by jobsMu
+	jobHead  int                   // guarded by jobsMu
+	jobCount int                   // guarded by jobsMu
+
+	grpcMu         sync.Mutex
+	grpcScores     map[grpcScoreKey]int32      // guarded by grpcMu; bounded by maxGRPCScores (FIFO ring eviction)
+	grpcScoreRing  [maxGRPCScores]grpcScoreKey // guarded by grpcMu
+	grpcScoreHead  int                         // guarded by grpcMu
+	grpcScoreCount int                         // guarded by grpcMu
+}
+
+type arcadeJob struct {
+	id    string
+	polls int
 }
 
 type sseSession struct {
@@ -309,6 +384,8 @@ func (a *arcade) init() {
 		a.mcpSessions = make(map[string]uint64)
 		a.sseSessions = make(map[string]*sseSession)
 		a.wsConns = make(map[*websocket.Conn]struct{})
+		a.jobs = make(map[string]*arcadeJob)
+		a.grpcScores = make(map[grpcScoreKey]int32)
 	})
 }
 
@@ -571,6 +648,13 @@ window.arcadeCabinet.insertCoin();
 		fmt.Fprintf(w, "User-agent: *\nDisallow: /logout\nSitemap: http://%s/sitemap.xml\n", r.Host)
 	})
 
+	// Advanced -plan workflow showcase endpoints.
+	mux.HandleFunc("POST /api/seed", a.handleAPISeed)
+	mux.HandleFunc("DELETE /api/cleanup", a.handleAPICleanup)
+	mux.HandleFunc("POST /api/jobs", a.handleAPIJobsCreate)
+	mux.HandleFunc("GET /api/jobs/{id}", a.handleAPIJobsGet)
+	mux.HandleFunc("POST /api/upload", a.handleAPIUpload)
+
 	// Multi-protocol Lemmings v2.1.0 endpoints.
 	mux.HandleFunc("POST /mcp", a.handleMCPPost)
 	mux.HandleFunc("DELETE /mcp", a.handleMCPDelete)
@@ -590,7 +674,12 @@ func isStatelessPath(p string) bool {
 		p == "/mcp/messages" ||
 		p == "/rpc" ||
 		p == "/ws" ||
-		p == "/events"
+		p == "/events" ||
+		p == "/api/seed" ||
+		p == "/api/cleanup" ||
+		p == "/api/jobs" ||
+		strings.HasPrefix(p, "/api/jobs/") ||
+		p == "/api/upload"
 }
 
 func (a *arcade) session(next http.Handler) http.Handler {
@@ -1242,15 +1331,15 @@ func marshalToolJSON(v any) mcpToolCallResult {
 	}
 }
 
-func (a *arcade) execMCPTool(ctx context.Context, params mcpToolCallParams, node string) (mcpToolCallResult, error) {
+func (a *arcade) acquireWorkSlot(ctx context.Context) (func(), error) {
 	a.init()
 	// Acquire bounded concurrency slot, honoring cancellation (R2, R3, C6).
 	select {
 	case a.mcpSem <- struct{}{}:
-		defer func() { <-a.mcpSem }()
 	case <-ctx.Done():
-		return mcpToolCallResult{}, ctx.Err()
+		return nil, ctx.Err()
 	}
+	release := func() { <-a.mcpSem }
 
 	work := a.mcpWorkDelay
 	if work == 0 {
@@ -1262,9 +1351,19 @@ func (a *arcade) execMCPTool(ctx context.Context, params mcpToolCallParams, node
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
-			return mcpToolCallResult{}, ctx.Err()
+			release()
+			return nil, ctx.Err()
 		}
 	}
+	return release, nil
+}
+
+func (a *arcade) execMCPTool(ctx context.Context, params mcpToolCallParams, node string) (mcpToolCallResult, error) {
+	release, err := a.acquireWorkSlot(ctx)
+	if err != nil {
+		return mcpToolCallResult{}, err
+	}
+	defer release()
 
 	switch params.Name {
 	case "arcade_list_games":
@@ -1764,4 +1863,181 @@ func (a *arcade) handleEvents(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+// --- Advanced -plan Workflow Endpoints (/api/seed, /api/cleanup, /api/jobs, /api/upload) ---
+
+func writeDemoJSON(w http.ResponseWriter, status int, v any) {
+	payload, err := json.Marshal(v)
+	if err != nil {
+		http.Error(w, "internal serialization error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(append(payload, '\n')) // client disconnect cannot be recovered
+}
+
+func (a *arcade) handleAPISeed(w http.ResponseWriter, _ *http.Request) {
+	a.init()
+	w.Header().Set("X-Served-By", a.pickNode())
+	writeDemoJSON(w, http.StatusCreated, struct {
+		SeedID string `json:"seed_id"`
+		Status string `json:"status"`
+	}{
+		SeedID: "seed-arcade-01",
+		Status: "seeded",
+	})
+}
+
+func (a *arcade) handleAPICleanup(w http.ResponseWriter, _ *http.Request) {
+	a.init()
+	w.Header().Set("X-Served-By", a.pickNode())
+	a.jobsMu.Lock()
+	clear(a.jobs)
+	clear(a.jobRing[:])
+	a.jobHead = 0
+	a.jobCount = 0
+	a.jobsMu.Unlock()
+	writeDemoJSON(w, http.StatusOK, struct {
+		Cleaned bool `json:"cleaned"`
+	}{
+		Cleaned: true,
+	})
+}
+
+func (a *arcade) handleAPIJobsCreate(w http.ResponseWriter, r *http.Request) {
+	a.init()
+	w.Header().Set("X-Served-By", a.pickNode())
+
+	if r.Body != nil {
+		n, err := io.Copy(io.Discard, io.LimitReader(r.Body, maxJSONRPCBodyBytes+1))
+		if err != nil {
+			writeDemoJSON(w, http.StatusBadRequest, map[string]string{"error": "failed reading request body"})
+			return
+		}
+		if n > maxJSONRPCBodyBytes {
+			writeDemoJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body exceeds limit"})
+			return
+		}
+	}
+
+	a.jobsMu.Lock()
+	if a.jobs == nil {
+		a.jobs = make(map[string]*arcadeJob)
+	}
+	a.jobSeq++
+	id := "job-" + strconv.FormatUint(a.jobSeq, 10)
+	if len(a.jobs) >= maxJobs {
+		evictID := a.jobRing[a.jobHead]
+		delete(a.jobs, evictID)
+		a.jobRing[a.jobHead] = id
+		a.jobHead = (a.jobHead + 1) % maxJobs
+	} else {
+		idx := (a.jobHead + a.jobCount) % maxJobs
+		a.jobRing[idx] = id
+		a.jobCount++
+	}
+	a.jobs[id] = &arcadeJob{id: id}
+	a.jobsMu.Unlock()
+
+	writeDemoJSON(w, http.StatusAccepted, struct {
+		JobID  string `json:"job_id"`
+		Status string `json:"status"`
+	}{
+		JobID:  id,
+		Status: "pending",
+	})
+}
+
+func (a *arcade) handleAPIJobsGet(w http.ResponseWriter, r *http.Request) {
+	a.init()
+	w.Header().Set("X-Served-By", a.pickNode())
+
+	id := strings.TrimSpace(r.PathValue("id"))
+	if !isValidSessionID(id) {
+		writeDemoJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid job id"})
+		return
+	}
+
+	a.jobsMu.Lock()
+	job, ok := a.jobs[id]
+	if !ok {
+		a.jobsMu.Unlock()
+		writeDemoJSON(w, http.StatusNotFound, map[string]string{"error": "job not found", "job_id": id})
+		return
+	}
+	job.polls++
+	polls := job.polls
+	a.jobsMu.Unlock()
+
+	st := "pending"
+	if polls >= 2 {
+		st = "ready"
+	}
+	writeDemoJSON(w, http.StatusOK, struct {
+		JobID  string `json:"job_id"`
+		Status string `json:"status"`
+		Polls  int    `json:"polls"`
+	}{
+		JobID:  id,
+		Status: st,
+		Polls:  polls,
+	})
+}
+
+func (a *arcade) handleAPIUpload(w http.ResponseWriter, r *http.Request) {
+	a.init()
+	w.Header().Set("X-Served-By", a.pickNode())
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
+	mr, err := r.MultipartReader()
+	if err != nil {
+		writeDemoJSON(w, http.StatusBadRequest, map[string]string{"error": "expected multipart/form-data"})
+		return
+	}
+
+	var fields int
+	var totalBytes int64
+	for {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+				writeDemoJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "upload exceeds 8 MiB limit"})
+				return
+			}
+			writeDemoJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid multipart payload"})
+			return
+		}
+		fields++
+		if fields > maxUploadParts {
+			_ = part.Close()
+			writeDemoJSON(w, http.StatusBadRequest, map[string]string{"error": "too many multipart fields"})
+			return
+		}
+		n, copyErr := io.Copy(io.Discard, part)
+		_ = part.Close() // read-side part close
+		if copyErr != nil {
+			if _, ok := errors.AsType[*http.MaxBytesError](copyErr); ok {
+				writeDemoJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "upload exceeds 8 MiB limit"})
+				return
+			}
+			writeDemoJSON(w, http.StatusBadRequest, map[string]string{"error": "failed reading multipart part"})
+			return
+		}
+		totalBytes += n
+	}
+
+	writeDemoJSON(w, http.StatusOK, struct {
+		Uploaded bool  `json:"uploaded"`
+		Fields   int   `json:"fields"`
+		Bytes    int64 `json:"bytes"`
+	}{
+		Uploaded: true,
+		Fields:   fields,
+		Bytes:    totalBytes,
+	})
 }

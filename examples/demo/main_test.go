@@ -2,11 +2,13 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
@@ -20,8 +22,12 @@ import (
 	"time"
 
 	"golang.org/x/net/websocket"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/reflection/grpc_reflection_v1alpha"
 
 	"github.com/andreimerlescu/lemmings/v2/internal/plan"
+	"github.com/andreimerlescu/lemmings/v2/internal/protocol"
 	"github.com/andreimerlescu/lemmings/v2/internal/swarm"
 )
 
@@ -137,19 +143,22 @@ func TestExamplePlansParseAndRunAgainstArcade(t *testing.T) {
 	wsBaseURL := "ws://" + u.Host
 
 	planFiles, err := filepath.Glob(filepath.Join("..", "plans", "*.yaml"))
-	if err != nil || len(planFiles) != 9 {
-		t.Fatalf("expected 9 example YAML plans, got %v (err=%v)", planFiles, err)
+	if err != nil || len(planFiles) < 9 {
+		t.Fatalf("expected >= 9 example YAML plans, got %v (err=%v)", planFiles, err)
 	}
 	for _, f := range planFiles {
+		base := filepath.Base(f)
 		hit := srv.URL + "/"
-		switch filepath.Base(f) {
-		case "graphicle-mcp.yaml":
+		switch {
+		case strings.HasPrefix(base, "grpc-"):
+			hit = "grpc://127.0.0.1:9095"
+		case base == "graphicle-mcp.yaml":
 			hit = srv.URL + "/mcp"
-		case "rpc-loadbalancer.yaml":
+		case base == "rpc-loadbalancer.yaml":
 			hit = srv.URL + "/rpc"
-		case "websocket-arcade.yaml":
+		case base == "websocket-arcade.yaml":
 			hit = wsBaseURL + "/ws"
-		case "sse-telemetry.yaml":
+		case base == "sse-telemetry.yaml":
 			hit = srv.URL + "/events"
 		}
 		suite, err := plan.LoadSuite(f, hit, plan.DefaultMaxPlanItems)
@@ -320,18 +329,30 @@ func TestParseFlagsValidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parseFlags(nil) err = %v", err)
 		}
-		if cfg.addr != "127.0.0.1:8080" || cfg.chaos != 0.5 || cfg.room != 6 || cfg.mcpSlots != 8 || cfg.lbSkew != 0.0 {
+		if cfg.addr != "127.0.0.1:8080" || cfg.grpcAddr != "" || cfg.chaos != 0.5 || cfg.room != 6 || cfg.mcpSlots != 8 || cfg.lbSkew != 0.0 {
 			t.Fatalf("parseFlags(nil) = %+v, unexpected defaults", cfg)
 		}
 	})
 
 	t.Run("valid custom flags", func(t *testing.T) {
-		cfg, err := parseFlags([]string{"-addr", "[::1]:9090", "-chaos", "0", "-room", "0", "-mcp-slots", "16", "-lb-skew", "0.75"})
+		cfg, err := parseFlags([]string{"-addr", "[::1]:9090", "-grpc-addr", "127.0.0.1:9095", "-chaos", "0", "-room", "0", "-mcp-slots", "16", "-lb-skew", "0.75"})
 		if err != nil {
 			t.Fatalf("parseFlags valid err = %v", err)
 		}
-		if cfg.addr != "[::1]:9090" || cfg.mcpSlots != 16 || cfg.lbSkew != 0.75 {
+		if cfg.addr != "[::1]:9090" || cfg.grpcAddr != "127.0.0.1:9095" || cfg.mcpSlots != 16 || cfg.lbSkew != 0.75 {
 			t.Fatalf("parseFlags valid = %+v", cfg)
+		}
+	})
+
+	t.Run("valid grpc loopback forms", func(t *testing.T) {
+		for _, addr := range []string{"127.0.0.1:9095", "[::1]:9095", "localhost:9095"} {
+			cfg, err := parseFlags([]string{"-grpc-addr", addr})
+			if err != nil {
+				t.Fatalf("parseFlags(-grpc-addr %q) err = %v", addr, err)
+			}
+			if cfg.grpcAddr != addr {
+				t.Fatalf("cfg.grpcAddr = %q, want %q", cfg.grpcAddr, addr)
+			}
 		}
 	})
 
@@ -341,6 +362,10 @@ func TestParseFlagsValidation(t *testing.T) {
 	}{
 		{name: "non-loopback 0.0.0.0", args: []string{"-addr", "0.0.0.0:8080"}},
 		{name: "non-loopback lan", args: []string{"-addr", "192.168.1.10:8080"}},
+		{name: "grpc non-loopback 0.0.0.0", args: []string{"-grpc-addr", "0.0.0.0:9095"}},
+		{name: "grpc non-loopback lan", args: []string{"-grpc-addr", "192.168.1.10:9095"}},
+		{name: "grpc non-loopback hostname", args: []string{"-grpc-addr", "example.test:9095"}},
+		{name: "grpc invalid host:port", args: []string{"-grpc-addr", "not-a-host-port"}},
 		{name: "mcp-slots zero", args: []string{"-mcp-slots", "0"}},
 		{name: "mcp-slots negative", args: []string{"-mcp-slots", "-2"}},
 		{name: "mcp-slots over cap", args: []string{"-mcp-slots", "100000"}},
@@ -1203,4 +1228,655 @@ func TestSSEEventsTelemetry(t *testing.T) {
 	if respBad.StatusCode != http.StatusBadRequest {
 		t.Fatalf("GET /events?max=-5 status = %d, want 400", respBad.StatusCode)
 	}
+}
+
+func grpcMethodNames(specs []protocol.GRPCMethodSpec) []string {
+	out := make([]string, 0, len(specs))
+	for _, s := range specs {
+		out = append(out, s.FullMethod)
+	}
+	return out
+}
+
+func TestArcadeGRPCServer(t *testing.T) {
+	// Reject non-loopback addresses at startGRPCServer boundary.
+	if _, _, _, err := startGRPCServer(&arcade{}, "0.0.0.0:0"); err == nil {
+		t.Fatal("startGRPCServer(0.0.0.0:0) error = nil, want non-nil")
+	}
+
+	a := &arcade{chaos: 0, capacity: 0, mcpSlots: 4, mcpWorkDelay: -1, lbSkew: 0}
+	srv, err := newArcadeGRPCServer(a)
+	if err != nil {
+		t.Fatalf("newArcadeGRPCServer: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	serveErrc := make(chan error, 1)
+	go func() {
+		serveErrc <- srv.Serve(ln)
+	}()
+	t.Cleanup(func() {
+		stopGRPCServer(srv, 2*time.Second)
+		if serr := <-serveErrc; serr != nil {
+			t.Errorf("grpc Serve returned error on shutdown: %v", serr)
+		}
+	})
+
+	client, err := protocol.NewGRPCClient(protocol.GRPCClientConfig{
+		Target:    "grpc://" + ln.Addr().String(),
+		Plaintext: true,
+		Auth: protocol.AuthConfig{
+			LBHeaders: []string{"X-Served-By"},
+			Timeout:   3 * time.Second,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewGRPCClient: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	// 1. Reflection discovery with allowWrites=false keeps GetStatus, ListGames, GetScore, Health/Check and skips SubmitScore.
+	wlRO, err := protocol.DiscoverGRPCWorkload(t.Context(), client, false)
+	if err != nil {
+		t.Fatalf("DiscoverGRPCWorkload(allowWrites=false): %v", err)
+	}
+	wantServices := []string{"arcade.v1.ArcadeService", "grpc.health.v1.Health"}
+	if !slices.Equal(wlRO.Services, wantServices) {
+		t.Fatalf("Services = %v, want %v", wlRO.Services, wantServices)
+	}
+	keptRO := grpcMethodNames(wlRO.Kept)
+	for _, want := range []string{
+		"arcade.v1.ArcadeService/GetStatus",
+		"arcade.v1.ArcadeService/ListGames",
+		"arcade.v1.ArcadeService/GetScore",
+		"grpc.health.v1.Health/Check",
+	} {
+		if !slices.Contains(keptRO, want) {
+			t.Errorf("allowWrites=false Kept = %v, missing %q", keptRO, want)
+		}
+	}
+	if slices.Contains(keptRO, "arcade.v1.ArcadeService/SubmitScore") {
+		t.Errorf("allowWrites=false must NOT keep SubmitScore; Kept = %v", keptRO)
+	}
+	if !slices.Contains(grpcMethodNames(wlRO.Skipped), "arcade.v1.ArcadeService/SubmitScore") {
+		t.Errorf("allowWrites=false Skipped = %v, want SubmitScore", grpcMethodNames(wlRO.Skipped))
+	}
+
+	// 2. allowWrites=true includes SubmitScore.
+	wlRW, err := protocol.DiscoverGRPCWorkload(t.Context(), client, true)
+	if err != nil {
+		t.Fatalf("DiscoverGRPCWorkload(allowWrites=true): %v", err)
+	}
+	if !slices.Contains(grpcMethodNames(wlRW.Kept), "arcade.v1.ArcadeService/SubmitScore") {
+		t.Errorf("allowWrites=true Kept = %v, want SubmitScore", grpcMethodNames(wlRW.Kept))
+	}
+
+	// 3. Verify v1alpha reflection also resolves arcade.v1.ArcadeService and grpc.health.v1.Health.
+	rawConn, err := grpc.NewClient("passthrough:///"+ln.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient for v1alpha reflection: %v", err)
+	}
+	t.Cleanup(func() { _ = rawConn.Close() })
+	v1aStream, err := grpc_reflection_v1alpha.NewServerReflectionClient(rawConn).ServerReflectionInfo(t.Context())
+	if err != nil {
+		t.Fatalf("v1alpha ServerReflectionInfo: %v", err)
+	}
+	for _, sym := range []string{"arcade.v1.ArcadeService", "grpc.health.v1.Health"} {
+		if err := v1aStream.Send(&grpc_reflection_v1alpha.ServerReflectionRequest{
+			MessageRequest: &grpc_reflection_v1alpha.ServerReflectionRequest_FileContainingSymbol{
+				FileContainingSymbol: sym,
+			},
+		}); err != nil {
+			t.Fatalf("v1alpha Send(%s): %v", sym, err)
+		}
+		resp, err := v1aStream.Recv()
+		if err != nil {
+			t.Fatalf("v1alpha Recv(%s): %v", sym, err)
+		}
+		if fdr := resp.GetFileDescriptorResponse(); fdr == nil || len(fdr.GetFileDescriptorProto()) == 0 {
+			t.Fatalf("v1alpha empty file descriptor for %s: %+v", sym, resp)
+		}
+	}
+	_ = v1aStream.CloseSend()
+
+	// 4. Unary GetStatus: status=="ok", version=="2.1.0", activeSlots>=1, backend matches x-served-by.
+	statusOut := client.Call(t.Context(), "arcade.v1.ArcadeService/GetStatus", []byte(`{}`), nil)
+	if statusOut.Err != nil || statusOut.GRPCCode != "OK" || statusOut.StatusCode != http.StatusOK {
+		t.Fatalf("GetStatus failed: err=%v code=%q status=%d", statusOut.Err, statusOut.GRPCCode, statusOut.StatusCode)
+	}
+	var statusResp struct {
+		Status      string `json:"status"`
+		Version     string `json:"version"`
+		ActiveSlots int32  `json:"activeSlots"`
+		Backend     string `json:"backend"`
+	}
+	if err := json.Unmarshal(statusOut.ResultJSON, &statusResp); err != nil {
+		t.Fatalf("unmarshal GetStatus %q: %v", string(statusOut.ResultJSON), err)
+	}
+	if statusResp.Status != "ok" || statusResp.Version != mcpServerVersion || statusResp.ActiveSlots < 1 {
+		t.Fatalf("GetStatus = %+v, unexpected fields", statusResp)
+	}
+	if !slices.Contains(backendNodes[:], statusOut.Backend) || statusOut.Backend != statusResp.Backend {
+		t.Fatalf("GetStatus Backend=%q body.backend=%q, want matching node in %v", statusOut.Backend, statusResp.Backend, backendNodes)
+	}
+	if hdr := statusOut.Headers.Get("X-Served-By"); hdr != statusOut.Backend {
+		t.Fatalf("GetStatus X-Served-By=%q, want %q", hdr, statusOut.Backend)
+	}
+
+	// 5. Unary ListGames returns exact 4 arcade games + x-served-by attribution.
+	listOut := client.Call(t.Context(), "arcade.v1.ArcadeService/ListGames", []byte(`{}`), nil)
+	if listOut.Err != nil || listOut.GRPCCode != "OK" {
+		t.Fatalf("ListGames failed: err=%v code=%q", listOut.Err, listOut.GRPCCode)
+	}
+	if !slices.Contains(backendNodes[:], listOut.Backend) {
+		t.Fatalf("ListGames Backend=%q, want one of %v", listOut.Backend, backendNodes)
+	}
+	var listResp struct {
+		Games []string `json:"games"`
+	}
+	if err := json.Unmarshal(listOut.ResultJSON, &listResp); err != nil {
+		t.Fatalf("unmarshal ListGames: %v", err)
+	}
+	if !slices.Equal(listResp.Games, arcadeGRPCGames[:]) {
+		t.Fatalf("ListGames = %v, want %v", listResp.Games, arcadeGRPCGames)
+	}
+
+	// 6. Unary GetScore: valid game succeeds; empty or unknown game returns InvalidArgument.
+	scoreOut := client.Call(t.Context(), "arcade.v1.ArcadeService/GetScore", []byte(`{"game":"cyber-runner","player":"alice"}`), nil)
+	if scoreOut.Err != nil || scoreOut.GRPCCode != "OK" {
+		t.Fatalf("GetScore failed: err=%v code=%q", scoreOut.Err, scoreOut.GRPCCode)
+	}
+	if !slices.Contains(backendNodes[:], scoreOut.Backend) {
+		t.Fatalf("GetScore Backend=%q, want one of %v", scoreOut.Backend, backendNodes)
+	}
+	var scoreResp struct {
+		Game   string `json:"game"`
+		Player string `json:"player"`
+		Score  int32  `json:"score"`
+		Rank   int32  `json:"rank"`
+	}
+	if err := json.Unmarshal(scoreOut.ResultJSON, &scoreResp); err != nil {
+		t.Fatalf("unmarshal GetScore: %v", err)
+	}
+	if scoreResp.Game != "cyber-runner" || scoreResp.Player != "alice" || scoreResp.Score <= 0 || scoreResp.Rank < 1 {
+		t.Fatalf("GetScore = %+v, unexpected", scoreResp)
+	}
+
+	for _, badBody := range []string{`{}`, `{"game":"unknown-cabinet","player":"alice"}`} {
+		badOut := client.Call(t.Context(), "arcade.v1.ArcadeService/GetScore", []byte(badBody), nil)
+		if badOut.Err == nil || badOut.GRPCCode != "InvalidArgument" || badOut.StatusCode != http.StatusBadRequest {
+			t.Fatalf("GetScore(%s) = (err=%v, code=%q, status=%d), want InvalidArgument/400", badBody, badOut.Err, badOut.GRPCCode, badOut.StatusCode)
+		}
+	}
+
+	// 7. Unary SubmitScore: valid submission persists for GetScore; negative score and bad game return InvalidArgument.
+	subOut := client.Call(t.Context(), "arcade.v1.ArcadeService/SubmitScore", []byte(`{"game":"cyber-runner","player":"alice","score":123456}`), nil)
+	if subOut.Err != nil || subOut.GRPCCode != "OK" {
+		t.Fatalf("SubmitScore failed: err=%v code=%q", subOut.Err, subOut.GRPCCode)
+	}
+	if !slices.Contains(backendNodes[:], subOut.Backend) {
+		t.Fatalf("SubmitScore Backend=%q, want one of %v", subOut.Backend, backendNodes)
+	}
+	var subResp struct {
+		Accepted bool  `json:"accepted"`
+		Rank     int32 `json:"rank"`
+		Score    int32 `json:"score"`
+	}
+	if err := json.Unmarshal(subOut.ResultJSON, &subResp); err != nil {
+		t.Fatalf("unmarshal SubmitScore: %v", err)
+	}
+	if !subResp.Accepted || subResp.Score != 123456 || subResp.Rank != 1 {
+		t.Fatalf("SubmitScore = %+v, want accepted=true score=123456 rank=1", subResp)
+	}
+	afterSub := client.Call(t.Context(), "arcade.v1.ArcadeService/GetScore", []byte(`{"game":"cyber-runner","player":"alice"}`), nil)
+	if afterSub.Err != nil {
+		t.Fatalf("GetScore after SubmitScore: %v", afterSub.Err)
+	}
+	if err := json.Unmarshal(afterSub.ResultJSON, &scoreResp); err != nil || scoreResp.Score != 123456 {
+		t.Fatalf("GetScore after SubmitScore = %+v (err=%v), want score 123456", scoreResp, err)
+	}
+
+	for _, badSub := range []string{
+		`{"game":"cyber-runner","player":"alice","score":-10}`,
+		`{"game":"unknown-cabinet","player":"alice","score":100}`,
+	} {
+		badOut := client.Call(t.Context(), "arcade.v1.ArcadeService/SubmitScore", []byte(badSub), nil)
+		if badOut.Err == nil || badOut.GRPCCode != "InvalidArgument" {
+			t.Fatalf("SubmitScore(%s) = (err=%v, code=%q), want InvalidArgument", badSub, badOut.Err, badOut.GRPCCode)
+		}
+	}
+
+	// 8. grpc.health.v1.Health/Check serves SERVING for "" and "arcade.v1.ArcadeService" with x-served-by.
+	for _, body := range []string{`{}`, `{"service":"arcade.v1.ArcadeService"}`} {
+		hOut := client.Call(t.Context(), "grpc.health.v1.Health/Check", []byte(body), nil)
+		if hOut.Err != nil || hOut.GRPCCode != "OK" {
+			t.Fatalf("Health/Check(%s) failed: err=%v code=%q", body, hOut.Err, hOut.GRPCCode)
+		}
+		if !strings.Contains(string(hOut.Body), `"SERVING"`) {
+			t.Fatalf("Health/Check(%s) body = %s, want SERVING", body, string(hOut.Body))
+		}
+		if !slices.Contains(backendNodes[:], hOut.Backend) {
+			t.Fatalf("Health/Check(%s) Backend = %q, want one of %v", body, hOut.Backend, backendNodes)
+		}
+	}
+
+	// 9. -lb-skew 1.0 and -mcp-slots semaphore cancellation via startGRPCServer.
+	t.Run("lb-skew and mcp-slots semaphore", func(t *testing.T) {
+		aSkew := &arcade{chaos: 0, capacity: 0, mcpSlots: 2, mcpWorkDelay: -1, lbSkew: 1.0}
+		gs, gln, gerrc, err := startGRPCServer(aSkew, "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("startGRPCServer: %v", err)
+		}
+		t.Cleanup(func() {
+			stopGRPCServer(gs, 2*time.Second)
+			if serr := <-gerrc; serr != nil {
+				t.Errorf("startGRPCServer serve err: %v", serr)
+			}
+		})
+
+		cSkew, err := protocol.NewGRPCClient(protocol.GRPCClientConfig{
+			Target:    "grpc://" + gln.Addr().String(),
+			Plaintext: true,
+			Auth: protocol.AuthConfig{
+				LBHeaders: []string{"X-Served-By"},
+				Timeout:   2 * time.Second,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewGRPCClient: %v", err)
+		}
+		t.Cleanup(func() { _ = cSkew.Close() })
+
+		// Concurrent calls under -race with lb-skew=1.0 must all attribute to arcade-node-1.
+		start := make(chan struct{})
+		const calls = 8
+		errCh := make(chan error, calls)
+		var wg sync.WaitGroup
+		for range calls {
+			wg.Go(func() {
+				<-start
+				out := cSkew.Call(t.Context(), "arcade.v1.ArcadeService/GetStatus", []byte(`{}`), nil)
+				if out.Err != nil {
+					errCh <- out.Err
+					return
+				}
+				if out.Backend != "arcade-node-1" {
+					errCh <- fmt.Errorf("Backend = %q, want arcade-node-1", out.Backend)
+					return
+				}
+				errCh <- nil
+			})
+		}
+		close(start)
+		wg.Wait()
+		for range calls {
+			if err := <-errCh; err != nil {
+				t.Fatalf("concurrent skewed gRPC call: %v", err)
+			}
+		}
+
+		// Saturate mcpSem and verify gRPC call respects deadline and leaks zero slots.
+		aSkew.mcpSem <- struct{}{}
+		aSkew.mcpSem <- struct{}{}
+		deadCtx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+		defer cancel()
+		satOut := cSkew.Call(deadCtx, "arcade.v1.ArcadeService/GetStatus", []byte(`{}`), nil)
+		<-aSkew.mcpSem
+		<-aSkew.mcpSem
+		if satOut.Err == nil || satOut.GRPCCode != "DeadlineExceeded" {
+			t.Fatalf("saturated gRPC call = (err=%v, code=%q), want DeadlineExceeded", satOut.Err, satOut.GRPCCode)
+		}
+		if got := len(aSkew.mcpSem); got != 0 {
+			t.Fatalf("mcpSem leaked slots: len=%d, want 0", got)
+		}
+	})
+
+	// 10. Bounded FIFO eviction for grpcScores (cap maxGRPCScores=1024) and default player handling.
+	t.Run("bounded grpc scores FIFO eviction", func(t *testing.T) {
+		aCap := &arcade{chaos: 0, capacity: 0}
+		for i := range maxGRPCScores + 5 {
+			aCap.recordGRPCScore("cyber-runner", fmt.Sprintf("p-%d", i), int32(1000+i))
+		}
+		// Updating an existing key must not grow the map or corrupt ring invariants.
+		aCap.recordGRPCScore("cyber-runner", fmt.Sprintf("p-%d", maxGRPCScores+4), 999999)
+
+		aCap.grpcMu.Lock()
+		n := len(aCap.grpcScores)
+		_, evictedExists := aCap.grpcScores[grpcScoreKey{game: "cyber-runner", player: "p-0"}]
+		keptScore, keptExists := aCap.grpcScores[grpcScoreKey{game: "cyber-runner", player: fmt.Sprintf("p-%d", maxGRPCScores+4)}]
+		aCap.grpcMu.Unlock()
+
+		if n != maxGRPCScores {
+			t.Fatalf("grpcScores len = %d, want %d", n, maxGRPCScores)
+		}
+		if evictedExists {
+			t.Fatal("expected oldest key p-0 to be evicted")
+		}
+		if !keptExists || keptScore != 999999 {
+			t.Fatalf("latest key = (%v, %d), want (true, 999999)", keptExists, keptScore)
+		}
+	})
+}
+
+func TestArcadeWorkflowEndpoints(t *testing.T) {
+	a := &arcade{chaos: 0, capacity: 0, lbSkew: 0}
+	srv := httptest.NewServer(a.routes())
+	defer srv.Close()
+	client := srv.Client()
+
+	// 1. POST /api/seed -> 201 + X-Served-By.
+	seedResp, seedBody := postJSON(t, client, srv.URL+"/api/seed", `{}`, nil)
+	if seedResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/seed status = %d, want 201; body=%s", seedResp.StatusCode, seedBody)
+	}
+	if node := seedResp.Header.Get("X-Served-By"); !slices.Contains(backendNodes[:], node) {
+		t.Fatalf("POST /api/seed X-Served-By = %q, want one of %v", node, backendNodes)
+	}
+	var seedOut struct {
+		SeedID string `json:"seed_id"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(seedBody), &seedOut); err != nil || seedOut.SeedID != "seed-arcade-01" || seedOut.Status != "seeded" {
+		t.Fatalf("POST /api/seed = %+v (err=%v body=%s)", seedOut, err, seedBody)
+	}
+
+	// 2. POST /api/jobs + GET /api/jobs/{id} pending -> ready polling.
+	jobResp, jobBody := postJSON(t, client, srv.URL+"/api/jobs", `{}`, nil)
+	if jobResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST /api/jobs status = %d, want 202; body=%s", jobResp.StatusCode, jobBody)
+	}
+	if node := jobResp.Header.Get("X-Served-By"); !slices.Contains(backendNodes[:], node) {
+		t.Fatalf("POST /api/jobs X-Served-By = %q, want one of %v", node, backendNodes)
+	}
+	var jobCreate struct {
+		JobID  string `json:"job_id"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(jobBody), &jobCreate); err != nil || !strings.HasPrefix(jobCreate.JobID, "job-") || jobCreate.Status != "pending" {
+		t.Fatalf("POST /api/jobs = %+v (err=%v body=%s)", jobCreate, err, jobBody)
+	}
+
+	pollJob := func(id string) (*http.Response, struct {
+		JobID  string `json:"job_id"`
+		Status string `json:"status"`
+		Polls  int    `json:"polls"`
+	}) {
+		t.Helper()
+		resp, err := client.Get(srv.URL + "/api/jobs/" + id)
+		if err != nil {
+			t.Fatalf("GET /api/jobs/%s: %v", id, err)
+		}
+		raw := readAllStr(t, resp)
+		var out struct {
+			JobID  string `json:"job_id"`
+			Status string `json:"status"`
+			Polls  int    `json:"polls"`
+		}
+		if err := json.Unmarshal([]byte(raw), &out); err != nil {
+			t.Fatalf("unmarshal GET /api/jobs/%s %q: %v", id, raw, err)
+		}
+		return resp, out
+	}
+
+	p1Resp, p1 := pollJob(jobCreate.JobID)
+	if p1Resp.StatusCode != http.StatusOK || p1.JobID != jobCreate.JobID || p1.Status != "pending" || p1.Polls != 1 {
+		t.Fatalf("1st poll = (status=%d, %+v), want 200 pending polls=1", p1Resp.StatusCode, p1)
+	}
+	if node := p1Resp.Header.Get("X-Served-By"); !slices.Contains(backendNodes[:], node) {
+		t.Fatalf("GET /api/jobs X-Served-By = %q", node)
+	}
+
+	p2Resp, p2 := pollJob(jobCreate.JobID)
+	if p2Resp.StatusCode != http.StatusOK || p2.JobID != jobCreate.JobID || p2.Status != "ready" || p2.Polls != 2 {
+		t.Fatalf("2nd poll = (status=%d, %+v), want 200 ready polls=2", p2Resp.StatusCode, p2)
+	}
+
+	p3Resp, p3 := pollJob(jobCreate.JobID)
+	if p3Resp.StatusCode != http.StatusOK || p3.Status != "ready" || p3.Polls != 3 {
+		t.Fatalf("3rd poll = (status=%d, %+v), want 200 ready polls=3", p3Resp.StatusCode, p3)
+	}
+
+	missingResp, err := client.Get(srv.URL + "/api/jobs/job-missing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = readAllStr(t, missingResp)
+	if missingResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET unknown job status = %d, want 404", missingResp.StatusCode)
+	}
+
+	// 3. DELETE /api/cleanup -> 200 {"cleaned":true} + X-Served-By, and clears active jobs.
+	cleanReq, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, srv.URL+"/api/cleanup", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanResp, err := client.Do(cleanReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanBody := readAllStr(t, cleanResp)
+	if cleanResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /api/cleanup status = %d, want 200; body=%s", cleanResp.StatusCode, cleanBody)
+	}
+	if node := cleanResp.Header.Get("X-Served-By"); !slices.Contains(backendNodes[:], node) {
+		t.Fatalf("DELETE /api/cleanup X-Served-By = %q", node)
+	}
+	var cleanOut struct {
+		Cleaned bool `json:"cleaned"`
+	}
+	if err := json.Unmarshal([]byte(cleanBody), &cleanOut); err != nil || !cleanOut.Cleaned {
+		t.Fatalf("DELETE /api/cleanup = %+v (err=%v body=%s)", cleanOut, err, cleanBody)
+	}
+
+	// 4. Bounded FIFO eviction on POST /api/jobs (cap maxJobs=1024).
+	t.Run("bounded jobs FIFO eviction", func(t *testing.T) {
+		aCap := &arcade{chaos: 0, capacity: 0}
+		capSrv := httptest.NewServer(aCap.routes())
+		defer capSrv.Close()
+		capClient := capSrv.Client()
+
+		const total = maxJobs + 5
+		var firstID, sixthID, lastID string
+		for i := range total {
+			resp, body := postJSON(t, capClient, capSrv.URL+"/api/jobs", `{}`, nil)
+			if resp.StatusCode != http.StatusAccepted {
+				t.Fatalf("job %d status = %d, want 202", i, resp.StatusCode)
+			}
+			var created struct {
+				JobID string `json:"job_id"`
+			}
+			if err := json.Unmarshal([]byte(body), &created); err != nil {
+				t.Fatalf("unmarshal job %d: %v", i, err)
+			}
+			switch i {
+			case 0:
+				firstID = created.JobID
+			case 5:
+				sixthID = created.JobID
+			case total - 1:
+				lastID = created.JobID
+			}
+		}
+		aCap.jobsMu.Lock()
+		mapLen := len(aCap.jobs)
+		aCap.jobsMu.Unlock()
+		if mapLen != maxJobs {
+			t.Fatalf("jobs map len = %d, want %d", mapLen, maxJobs)
+		}
+		evictedResp, err := capClient.Get(capSrv.URL + "/api/jobs/" + firstID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = readAllStr(t, evictedResp)
+		if evictedResp.StatusCode != http.StatusNotFound {
+			t.Fatalf("evicted %s status = %d, want 404", firstID, evictedResp.StatusCode)
+		}
+		for _, kept := range []string{sixthID, lastID} {
+			r, err := capClient.Get(capSrv.URL + "/api/jobs/" + kept)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = readAllStr(t, r)
+			if r.StatusCode != http.StatusOK {
+				t.Fatalf("kept %s status = %d, want 200", kept, r.StatusCode)
+			}
+		}
+	})
+
+	// 5. POST /api/upload multipart/form-data (valid, invalid content-type, oversized > 8 MiB).
+	t.Run("multipart upload", func(t *testing.T) {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		if err := mw.WriteField("user", "alice"); err != nil {
+			t.Fatal(err)
+		}
+		part, err := mw.CreateFormFile("payload", "sample.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := part.Write(bytes.Repeat([]byte("A"), 1024)); err != nil {
+			t.Fatal(err)
+		}
+		if err := mw.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/api/upload", &buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := readAllStr(t, resp)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST /api/upload status = %d, want 200; body=%s", resp.StatusCode, body)
+		}
+		if node := resp.Header.Get("X-Served-By"); !slices.Contains(backendNodes[:], node) {
+			t.Fatalf("POST /api/upload X-Served-By = %q", node)
+		}
+		var upOut struct {
+			Uploaded bool  `json:"uploaded"`
+			Fields   int   `json:"fields"`
+			Bytes    int64 `json:"bytes"`
+		}
+		if err := json.Unmarshal([]byte(body), &upOut); err != nil {
+			t.Fatalf("unmarshal upload %q: %v", body, err)
+		}
+		if !upOut.Uploaded || upOut.Fields != 2 || upOut.Bytes != int64(len("alice")+1024) {
+			t.Fatalf("upload = %+v, want uploaded=true fields=2 bytes=%d", upOut, len("alice")+1024)
+		}
+
+		// Non-multipart content-type returns 400.
+		badResp, _ := postJSON(t, client, srv.URL+"/api/upload", `{"not":"multipart"}`, nil)
+		if badResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("non-multipart status = %d, want 400", badResp.StatusCode)
+		}
+
+		// Oversized multipart (> 8 MiB) returns 413.
+		var bigBuf bytes.Buffer
+		bigMW := multipart.NewWriter(&bigBuf)
+		bigPart, err := bigMW.CreateFormFile("blob", "too-big.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bigPart.Write(bytes.Repeat([]byte("X"), maxUploadBytes+1024)); err != nil {
+			t.Fatal(err)
+		}
+		if err := bigMW.Close(); err != nil {
+			t.Fatal(err)
+		}
+		bigReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/api/upload", &bigBuf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bigReq.Header.Set("Content-Type", bigMW.FormDataContentType())
+		bigResp, err := client.Do(bigReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = readAllStr(t, bigResp)
+		if bigResp.StatusCode != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized upload status = %d, want 413", bigResp.StatusCode)
+		}
+	})
+
+	// 6. Concurrent job creation and polling under -race.
+	t.Run("concurrent jobs race check", func(t *testing.T) {
+		const workers = 12
+		start := make(chan struct{})
+		errCh := make(chan error, workers)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Go(func() {
+				<-start
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/api/jobs", strings.NewReader(`{}`))
+				if err != nil {
+					errCh <- err
+					return
+				}
+				resp, err := client.Do(req)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				raw, rerr := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if rerr != nil || resp.StatusCode != http.StatusAccepted {
+					errCh <- fmt.Errorf("create job: status=%d err=%v", resp.StatusCode, rerr)
+					return
+				}
+				var created struct {
+					JobID string `json:"job_id"`
+				}
+				if err := json.Unmarshal(raw, &created); err != nil {
+					errCh <- err
+					return
+				}
+				for _, want := range []struct {
+					polls  int
+					status string
+				}{
+					{polls: 1, status: "pending"},
+					{polls: 2, status: "ready"},
+				} {
+					gResp, err := client.Get(srv.URL + "/api/jobs/" + created.JobID)
+					if err != nil {
+						errCh <- err
+						return
+					}
+					gRaw, gErr := io.ReadAll(gResp.Body)
+					_ = gResp.Body.Close()
+					if gErr != nil || gResp.StatusCode != http.StatusOK {
+						errCh <- fmt.Errorf("poll %d: status=%d err=%v", want.polls, gResp.StatusCode, gErr)
+						return
+					}
+					var polled struct {
+						Status string `json:"status"`
+						Polls  int    `json:"polls"`
+					}
+					if err := json.Unmarshal(gRaw, &polled); err != nil {
+						errCh <- err
+						return
+					}
+					if polled.Polls != want.polls || polled.Status != want.status {
+						errCh <- fmt.Errorf("poll %+v, want %+v", polled, want)
+						return
+					}
+				}
+				errCh <- nil
+			})
+		}
+		close(start)
+		wg.Wait()
+		for range workers {
+			if err := <-errCh; err != nil {
+				t.Fatalf("concurrent jobs worker failed: %v", err)
+			}
+		}
+	})
 }
