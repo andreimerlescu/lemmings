@@ -1,0 +1,455 @@
+package protocol
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/andreimerlescu/lemmings/v2/internal/discovery"
+	"golang.org/x/net/websocket"
+)
+
+const maxWSHandshakeSniffBytes = 64 << 10
+
+// WSClient is a bounded WebSocket client dialed through discovery.SafeDialContext
+// and discovery.MinTLSConfig.
+//
+// Send and Receive are safe for concurrent use (serialized on separate write
+// and read mutexes). Close is idempotent and unblocks in-flight I/O.
+type WSClient struct {
+	ws             *websocket.Conn
+	safeURL        string
+	auth           AuthConfig
+	maxBodyBytes   int64
+	handshake      CallOutcome
+	upgradeHeaders http.Header
+	peerAddr       string
+	backend        string
+
+	writeMu   sync.Mutex
+	readMu    sync.Mutex
+	closed    atomic.Bool
+	closeOnce sync.Once
+}
+
+// DialWS opens a WebSocket connection to rawURL (ws:// or wss://) strictly
+// through discovery.SafeDialContext and discovery.MinTLSConfig, attaches auth
+// headers and optional cookies, and captures handshake latency, remote PeerAddr,
+// and HTTP 101 upgrade headers for backend resolution.
+func DialWS(ctx context.Context, rawURL string, cookies []*http.Cookie, auth AuthConfig) (*WSClient, error) {
+	if ctx == nil {
+		return nil, errors.New("ws dial: nil context")
+	}
+	if _, err := discovery.ParseEndpointOrigin(rawURL); err != nil {
+		return nil, fmt.Errorf("ws dial: %w", err)
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil || (parsed.Scheme != "ws" && parsed.Scheme != "wss") {
+		return nil, errors.New("ws dial: URL must use ws or wss scheme")
+	}
+	host := parsed.Hostname()
+	if host == "" {
+		return nil, errors.New("ws dial: missing host")
+	}
+	port := parsed.Port()
+	if port == "" {
+		if parsed.Scheme == "wss" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+
+	httpOriginScheme := "http"
+	if parsed.Scheme == "wss" {
+		httpOriginScheme = "https"
+	}
+	originURL := httpOriginScheme + "://" + parsed.Host
+
+	cfg, err := websocket.NewConfig(rawURL, originURL)
+	if err != nil {
+		return nil, fmt.Errorf("ws config: %w", sanitizeURLError(err))
+	}
+	if cfg.Header == nil {
+		cfg.Header = make(http.Header)
+	}
+	authCopy := cloneAuthConfig(auth)
+	applyAuthToHeaderMap(cfg.Header, authCopy)
+	attachCookiesToHeader(cfg.Header, cookies)
+
+	timeout := effectiveTimeout(authCopy.Timeout)
+	dialCtx, cancel := withRequestTimeout(ctx, timeout)
+	defer cancel()
+
+	start := time.Now()
+	safeDial := discovery.SafeDialContext(&net.Dialer{
+		Timeout:   timeout,
+		KeepAlive: 30 * time.Second,
+	})
+	rawConn, err := safeDial(dialCtx, "tcp", net.JoinHostPort(host, port))
+	if err != nil {
+		return nil, fmt.Errorf("ws dial %s: %w", discovery.SafeURL(rawURL), err)
+	}
+
+	peerAddr := ""
+	if rawConn.RemoteAddr() != nil {
+		peerAddr = rawConn.RemoteAddr().String()
+	}
+
+	var netConn net.Conn = rawConn
+	if parsed.Scheme == "wss" {
+		tlsCfg := discovery.MinTLSConfig()
+		tlsCfg.ServerName = host
+		tlsConn := tls.Client(rawConn, tlsCfg)
+		if err := tlsConn.HandshakeContext(dialCtx); err != nil {
+			_ = rawConn.Close() // best-effort cleanup on TLS handshake failure
+			return nil, fmt.Errorf("ws tls handshake %s: %w", discovery.SafeURL(rawURL), err)
+		}
+		cfg.TlsConfig = tlsCfg
+		netConn = tlsConn
+	}
+
+	if dl, ok := dialCtx.Deadline(); ok {
+		_ = netConn.SetDeadline(dl)
+	}
+	stopCancel := context.AfterFunc(dialCtx, func() {
+		_ = netConn.SetDeadline(time.Now())
+	})
+
+	sniffer := newHandshakeSniffConn(netConn, maxWSHandshakeSniffBytes)
+	ws, err := websocket.NewClient(cfg, sniffer)
+	sniffer.stop()
+	stopped := stopCancel()
+	if !stopped || err != nil {
+		if ws != nil {
+			_ = ws.Close()
+		} else {
+			_ = netConn.Close()
+		}
+		if dialCtx.Err() != nil {
+			return nil, fmt.Errorf("ws handshake %s: %w", discovery.SafeURL(rawURL), dialCtx.Err())
+		}
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return nil, fmt.Errorf("ws handshake %s: %w", discovery.SafeURL(rawURL), context.DeadlineExceeded)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("ws handshake %s: %w", discovery.SafeURL(rawURL), sanitizeURLError(err))
+		}
+		return nil, fmt.Errorf("ws handshake %s: cancelled", discovery.SafeURL(rawURL))
+	}
+	_ = netConn.SetDeadline(time.Time{})
+
+	maxBody := effectiveMaxBody(authCopy.MaxBodyBytes)
+	ws.MaxPayloadBytes = int(maxBody)
+
+	statusCode, upgradeHeaders := sniffer.parsedUpgradeResponse()
+	if statusCode == 0 {
+		statusCode = http.StatusSwitchingProtocols
+	}
+	backend := ResolveLBBackend(upgradeHeaders, authCopy.LBHeaders, peerAddr)
+	elapsed := time.Since(start)
+	safeURL := discovery.SafeURL(rawURL)
+
+	return &WSClient{
+		ws:             ws,
+		safeURL:        safeURL,
+		auth:           authCopy,
+		maxBodyBytes:   maxBody,
+		upgradeHeaders: upgradeHeaders,
+		peerAddr:       peerAddr,
+		backend:        backend,
+		handshake: CallOutcome{
+			Protocol:   WS,
+			Operation:  "handshake",
+			URL:        safeURL,
+			StatusCode: statusCode,
+			Duration:   elapsed,
+			TTFB:       elapsed,
+			PeerAddr:   peerAddr,
+			Backend:    backend,
+			Headers:    upgradeHeaders.Clone(),
+		},
+	}, nil
+}
+
+func attachCookiesToHeader(hdr http.Header, cookies []*http.Cookie) {
+	if len(cookies) == 0 {
+		return
+	}
+	dummy := &http.Request{Header: make(http.Header)}
+	for _, ck := range cookies {
+		if ck == nil || ck.Name == "" || hasHeaderControlChars(ck.Name) || hasHeaderControlChars(ck.Value) {
+			continue
+		}
+		dummy.AddCookie(ck)
+	}
+	encoded := dummy.Header.Get("Cookie")
+	if encoded == "" {
+		return
+	}
+	if existing := hdr.Get("Cookie"); existing != "" {
+		hdr.Set("Cookie", existing+"; "+encoded)
+	} else {
+		hdr.Set("Cookie", encoded)
+	}
+}
+
+// HandshakeOutcome returns an independent copy of the WebSocket upgrade
+// handshake outcome, including captured upgrade headers and backend attribution.
+func (c *WSClient) HandshakeOutcome() CallOutcome {
+	out := c.handshake
+	if c.handshake.Headers != nil {
+		out.Headers = c.handshake.Headers.Clone()
+	}
+	return out
+}
+
+// Send writes a single text frame to the WebSocket connection, honoring ctx
+// cancellation and deadlines. Returns bytes written on success.
+func (c *WSClient) Send(ctx context.Context, msg string) (int64, error) {
+	if ctx == nil {
+		return 0, errors.New("ws send: nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if c.closed.Load() {
+		return 0, ErrClientClosed
+	}
+
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	if c.closed.Load() {
+		return 0, ErrClientClosed
+	}
+
+	writeCtx, cancel := withRequestTimeout(ctx, c.auth.Timeout)
+	defer cancel()
+	if dl, ok := writeCtx.Deadline(); ok {
+		_ = c.ws.SetWriteDeadline(dl)
+	}
+	stopCancel := context.AfterFunc(writeCtx, func() {
+		_ = c.ws.SetWriteDeadline(time.Now())
+	})
+
+	err := websocket.Message.Send(c.ws, msg)
+	stopCancel()
+	_ = c.ws.SetWriteDeadline(time.Time{})
+
+	if err != nil {
+		if writeCtx.Err() != nil {
+			return 0, writeCtx.Err()
+		}
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return 0, context.DeadlineExceeded
+		}
+		if c.closed.Load() {
+			return 0, ErrClientClosed
+		}
+		return 0, fmt.Errorf("ws send: %w", err)
+	}
+	return int64(len(msg)), nil
+}
+
+// Receive reads a single WebSocket message frame bounded by AuthConfig.MaxBodyBytes
+// and timeout (or ctx deadline if earlier; defaults to AuthConfig.Timeout when
+// timeout <= 0). Returns the decoded payload string and byte count.
+func (c *WSClient) Receive(ctx context.Context, timeout time.Duration) (string, int64, error) {
+	if ctx == nil {
+		return "", 0, errors.New("ws receive: nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
+	}
+	if c.closed.Load() {
+		return "", 0, ErrClientClosed
+	}
+
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+
+	if c.closed.Load() {
+		return "", 0, ErrClientClosed
+	}
+
+	wait := timeout
+	if wait <= 0 {
+		wait = effectiveTimeout(c.auth.Timeout)
+	}
+	readCtx, cancel := withRequestTimeout(ctx, wait)
+	defer cancel()
+
+	if dl, ok := readCtx.Deadline(); ok {
+		_ = c.ws.SetReadDeadline(dl)
+	}
+	stopCancel := context.AfterFunc(readCtx, func() {
+		_ = c.ws.SetReadDeadline(time.Now())
+	})
+
+	var payload []byte
+	err := websocket.Message.Receive(c.ws, &payload)
+	stopCancel()
+	_ = c.ws.SetReadDeadline(time.Time{})
+
+	if err != nil {
+		if readCtx.Err() != nil {
+			return "", 0, readCtx.Err()
+		}
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return "", 0, context.DeadlineExceeded
+		}
+		if errors.Is(err, websocket.ErrFrameTooLarge) {
+			return "", 0, fmt.Errorf("%w: %w", ErrBodyTooLarge, err)
+		}
+		if c.closed.Load() {
+			return "", 0, ErrClientClosed
+		}
+		return "", 0, fmt.Errorf("ws receive: %w", err)
+	}
+	if int64(len(payload)) > c.maxBodyBytes {
+		return "", int64(len(payload)), ErrBodyTooLarge
+	}
+	return string(payload), int64(len(payload)), nil
+}
+
+// Exchange performs a request/response WebSocket frame exchange.
+//
+// When msg is non-empty, Exchange sends msg first. Unless wait < 0, Exchange
+// then waits for one response frame (using wait, or AuthConfig.Timeout when
+// wait == 0). When expect is non-empty, the received frame must contain expect
+// or Exchange fails with ErrorKind "ws-expect".
+func (c *WSClient) Exchange(ctx context.Context, msg string, wait time.Duration, expect string) CallOutcome {
+	start := time.Now()
+	out := CallOutcome{
+		Protocol:  WS,
+		Operation: "exchange",
+		URL:       c.safeURL,
+		PeerAddr:  c.peerAddr,
+		Backend:   c.backend,
+		Headers:   c.upgradeHeaders.Clone(),
+	}
+
+	if msg != "" {
+		sent, err := c.Send(ctx, msg)
+		if err != nil {
+			out.Duration = time.Since(start)
+			out.Err = err
+			out.ErrorKind = classifyError(err)
+			return out
+		}
+		out.BytesOut = sent
+		out.FramesSent = 1
+	}
+
+	if wait < 0 && expect == "" {
+		out.Duration = time.Since(start)
+		return out
+	}
+
+	reply, recvd, err := c.Receive(ctx, wait)
+	out.Duration = time.Since(start)
+	if err != nil {
+		out.Err = err
+		out.ErrorKind = classifyError(err)
+		return out
+	}
+
+	out.TTFB = out.Duration
+	out.BytesIn = recvd
+	out.FramesRecv = 1
+	out.Body = []byte(reply)
+
+	if expect != "" && !strings.Contains(reply, expect) {
+		out.ErrorKind = "ws-expect"
+		out.Err = fmt.Errorf("ws exchange: reply did not contain expected substring %q", expect)
+		return out
+	}
+	return out
+}
+
+// Close closes the underlying WebSocket connection. Close is idempotent.
+func (c *WSClient) Close() error {
+	var err error
+	c.closeOnce.Do(func() {
+		c.closed.Store(true)
+		if c.ws != nil {
+			err = c.ws.Close()
+		}
+	})
+	return err
+}
+
+// handshakeSniffConn captures the initial HTTP 101 Switching Protocols response
+// header block during websocket.NewClient so upgrade headers (such as
+// X-Served-By) are available for load-balancer backend attribution. Once
+// stopped, Read passes directly through with zero buffering.
+type handshakeSniffConn struct {
+	net.Conn
+	done     atomic.Bool
+	mu       sync.Mutex
+	buf      []byte
+	maxBytes int
+	foundEnd bool
+}
+
+func newHandshakeSniffConn(conn net.Conn, maxBytes int) *handshakeSniffConn {
+	return &handshakeSniffConn{
+		Conn:     conn,
+		maxBytes: maxBytes,
+		buf:      make([]byte, 0, 1024),
+	}
+}
+
+func (s *handshakeSniffConn) Read(p []byte) (int, error) {
+	n, err := s.Conn.Read(p)
+	if n > 0 && !s.done.Load() {
+		s.mu.Lock()
+		if !s.foundEnd && len(s.buf) < s.maxBytes {
+			take := min(n, s.maxBytes-len(s.buf))
+			s.buf = append(s.buf, p[:take]...)
+			if idx := bytes.Index(s.buf, []byte("\r\n\r\n")); idx >= 0 {
+				s.buf = s.buf[:idx+4]
+				s.foundEnd = true
+			}
+		}
+		s.mu.Unlock()
+	}
+	return n, err
+}
+
+func (s *handshakeSniffConn) stop() {
+	s.done.Store(true)
+}
+
+func (s *handshakeSniffConn) parsedUpgradeResponse() (int, http.Header) {
+	s.mu.Lock()
+	raw := bytes.Clone(s.buf)
+	s.buf = nil
+	s.mu.Unlock()
+
+	if len(raw) == 0 {
+		return 0, make(http.Header)
+	}
+	idx := bytes.Index(raw, []byte("\r\n\r\n"))
+	if idx < 0 {
+		return 0, make(http.Header)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(raw[:idx+4])), &http.Request{Method: http.MethodGet})
+	if err != nil || resp == nil {
+		return 0, make(http.Header)
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode, resp.Header.Clone()
+}
