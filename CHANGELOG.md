@@ -3,6 +3,48 @@
 All notable changes to lemmings are recorded here. Versions follow
 [Semantic Versioning](https://semver.org).
 
+## 2.1.0 — 2026-11-28
+
+A major multi-protocol, capacity-benchmarking, and load-balancer diagnostics release: Lemmings expands from HTTP(S) web load simulation to **MCP**, **JSON-RPC 2.0**, **WebSockets**, and **SSE**, adds **automated host capacity discovery** (`lemmings capacity`), introduces **L4/L7 load-balancer fairness & skew analytics**, extends YAML plans with runtime **`extract:` → `{{var}}`** chaining and **`want-json:`**, and advances the JSON report schema to **`schema_version: "2.1"`** with **32 Prometheus metrics**.
+
+### Native Multi-Protocol Support (`internal/protocol`)
+
+- **Model Context Protocol (`MCP`, version `2025-06-18`) across 3 transports:**
+  - **Streamable HTTP (`-mcp-transport streamable-http`):** JSON-RPC 2.0 `POST` with `Accept: application/json, text/event-stream`, `MCP-Protocol-Version`, automatic `Mcp-Session-Id` capture/forwarding, inline JSON and streaming SSE envelope decoding, and best-effort `DELETE` session teardown on close.
+  - **Legacy HTTP+SSE (`-mcp-transport legacy-sse`):** Long-lived `GET` SSE stream with strict same-origin validation (`ErrOffsiteEndpoint`) on server-advertised `event: endpoint` URLs to prevent SSRF, correlated async JSON-RPC replies, and inline HTTP `200` fallback.
+  - **`stdio` (`-mcp-transport stdio`, `-mcp-cmd`, `-mcp-env`):** Shell-free argv parsing (`protocol.SplitCommand`, zero `sh -c`), minimal scrubbed child environment (`PATH` + explicitly allowlisted `-mcp-env` variable names only), bounded `8 KiB` secret-scrubbed stderr ring buffer, and clean stdin-EOF → grace-period → kill → `cmd.Wait` process reaping.
+- **Safe read-only MCP auto-discovery & Graphicle `list_projects` seeding:**
+  - Automatically runs `initialize` → `notifications/initialized` → `tools/list`, skips destructive/mutating tools (`destructiveHint: true`, `readOnlyHint: false`, or conservative mutating name tokens/prefixes) unless `-mcp-allow-writes` or explicit `-mcp-tools` allowlist is set, harvests up to 64 project IDs from `list_projects` when no project hint is supplied, synthesizes valid arguments from JSON Schema (`-mcp-arg` hints → harvested projects → `const`/`default`/`enum`/`examples`/`anyOf`/`oneOf` → safe format/name defaults), probes each candidate once, and optionally discovers up to 32 `resources/read` URIs (`-mcp-include-resources`).
+- **JSON-RPC 2.0 (`-protocol jsonrpc`, `-rpc-method`, `-rpc-params`):** Native HTTP POST and persistent WebSocket JSON-RPC 2.0 execution with ID correlation, unrelated WS notification skipping (up to 64 frames), and `jsonrpc-error` classification.
+- **WebSockets (`-protocol ws`, `-ws-message`, `-ws-expect`):** Dialed strictly through `SafeDialContext` and `MinTLSConfig()` (TLS 1.2+), forwarding matching cookies from `InspectingJar`, sniffing HTTP `101` upgrade headers for load-balancer attribution, and counting sent/received frames.
+- **Server-Sent Events (`-protocol sse`, `-sse-max-events`, `-sse-duration`):** W3C SSE parser (`LF`/`CRLF`/`CR`, BOM strip, multi-line `data:`, persistent `id:`, `retry:`), dedicated Time To First Event (`TTFE` p50/p95), and automatic `Last-Event-ID` resumption across consecutive steps.
+
+### Automated Host Capacity Benchmarking (`internal/capacity`, `lemmings capacity`)
+
+- **Three-phase capacity discovery (`lemmings capacity ...` and `-capacity` / `-cap`):** Runs Phase 1 exponential doubling (`-capacity-start` up to `-capacity-max`), Phase 2 binary-search narrowing (to `-capacity-precision`), and Phase 3 confirmation re-run (`-capacity-confirm`) with configurable probe windows (`-capacity-level`, default `20s`) and pauses (`-capacity-cooldown`, default `2s`).
+- **SLO gates & peak knee detection:** Evaluates each probe level against `-p95-budget` (default `2s` in capacity mode), `-max-failure-rate` (default `0.01`), and optional `-min-plan-pass-rate`, tracks the highest-throughput level (`Peak`) to call out early queueing knees, and produces an actionable headline verdict (`"Your host can handle N concurrent lemmings..."`). Zero-capacity outcomes fail the `"capacity benchmark"` CI gate with exit code `2`.
+- **Non-HTTP saturation pacing & one-shot pre-flight:** Reuses pre-flight URL/MCP discovery across all levels and automatically zeroes think time for non-HTTP protocols when `-think-min`/`-think-max` are not explicitly passed.
+- **Regression gating (`lemmings compare -max-capacity-drop <N>`):** Fails CI with exit code `2` when confirmed capacity drops by more than `N` concurrent lemmings (`0` forbids any drop; `-1` disables).
+
+### Load-Balancer Diagnostics & Multi-Target Pools
+
+- **Multi-target `-hit` pools & `-target-strategy` (`-ts`):** Accepts comma-separated homogeneous endpoint pools (`http`/`https` together, `ws`/`wss` together; `stdio` single target) with `round-robin`, `random`, and `sticky-lemming` selection strategies (`<first-host>-pool` report slugs).
+- **Connection modes (`-conn-mode` / `-cm`):** Choose `reuse` (HTTP/2 + keep-alive), `http1` (HTTP/1.1 + keep-alive), or `fresh` (new TCP/TLS handshake per request, disabling HTTP/2 and keep-alives) to expose L4 vs. L7 connection pinning.
+- **Backend attribution & fairness math (`-lb-header` / `-lbh`):** Resolves backends from explicit `-lb-header` names, common LB headers (`X-Served-By`, `X-Backend`, `X-Backend-Server`, `X-Upstream`, `Fly-Machine-ID`, `X-Served-From`, `Server-Id`), or TCP `PeerAddr`, computing **Jain's Fairness Index**, **Max Skew %**, per-backend hit share/failure/reuse/latency percentiles, and `balanced`/`skewed`/`pinned`/`single` verdicts.
+
+### YAML Plan v2.1 Extensions & Secret-Safe Auth (`S4`)
+
+- **Runtime `extract:` → `{{var}}` chaining (`internal/plan/vars.go`):** Per-lemming single-owner `VarStore` (`64` vars × `16 KiB`, unconditional redaction, CR/LF/NUL rejection, single-pass `{{var}}` & `\{{` escape) extracting from `header`, dotted `json` paths (`LookupJSONPath`), or pre-compiled `regex`, with runtime `discovery.SameOrigin` path validation (`S9`).
+- **JSON assertions (`want-json:`) & protocol step keys:** Added `want-json:` (`path`, `exists`, `is`, `contains`, `not-contains`, `begins-with`, `ends-with`, `is-one`, sensitive JSON path redaction), plan/step `protocol:`, `mcp-method`/`mcp-tool`/`mcp-args`, `rpc-method`/`rpc-params`, `ws-send`/`ws-expect`/`ws-wait`/`ws-close`, and `sse-events`/`sse-duration`/`want-event`.
+- **Secret-safe auth loaders (`internal/secrets`):** Added `-auth-bearer-file` (`-abf`, `0600` TOCTOU-safe check), `-auth-bearer-stdin`, `LEMMINGS_AUTH_BEARER_FILE`, `LEMMINGS_AUTH_BEARER`, `-header-file` (`-hf`, `0600`), `LEMMINGS_HEADER_FILE`, and redacting `secrets.Header` (`json:"-"`). Zero raw secret CLI flags (`S4`).
+
+### Reporting (`schema_version: "2.1"`), Admin Portal, Prometheus & Demo
+
+- **Reports (`schema_version: "2.1"`):** Added additive `capacity` (with inline Synthwave SVG Capacity Curve `CapacitySVG` in HTML reports), `protocol` (server/tool discovery + skipped tools + bounded 256-op table + WS/SSE/TTFE stats), and `load_balancer` (bounded 128-backend table + Jain fairness/skew/verdict) sections across JSON, HTML, and Markdown.
+- **Live Admin Portal (`internal/dashboard`):** Added protocol & capacity header pills plus live `#capacity-section` (Synthwave canvas `#chart-capacity` + level table capped at 256 levels), `#lb-section` (fairness/skew/per-backend bars), and `#proto-section` (per-operation table + WS/SSE counters) — strictly DOM-built with zero `innerHTML` and full CSP/CSRF/HMAC guarantees.
+- **32 Prometheus Metrics (`internal/metrics`):** Added 8 bounded v2.1 metrics (`lemmings_capacity_current_concurrency`, `lemmings_capacity_confirmed_max`, `lemmings_capacity_level_p95_seconds`, `lemmings_capacity_level_rps`, `lemmings_protocol_operations_total`, `lemmings_ws_frames_total`, `lemmings_sse_events_total`, `lemmings_lb_backend_requests_total`) with `256`-op and `128`-backend cardinality caps.
+- **Extended Neon Arcade Demo, Examples, Docs & Fuzzing:** Extended `examples/demo` with `/mcp`, `/mcp/sse`, `/mcp/messages`, `/rpc`, `/ws`, `/events`, `-mcp-slots`, and `-lb-skew`; added 4 new example plans (`graphicle-mcp.yaml`, `rpc-loadbalancer.yaml`, `websocket-arcade.yaml`, `sse-telemetry.yaml`), 3 new guides (`capacity-benchmarking.md`, `protocols-mcp-rpc-ws-sse.md`, `load-balancer-testing.md`), 4 new fuzz targets (`FuzzLookupJSONPath`, `FuzzParseSSEFrame`, `FuzzSynthesizeMCPArgs`, `FuzzSplitCommand` — 17 total), and `make run-mcp`, `make run-capacity`, `make run-rpc`, and `make run-ws`.
+
 ## 2.0.1 ("boardy") — 2026-11-26
 
 ### Waiting-Room Accuracy, Scouts, Forensics & Path Diagnostics

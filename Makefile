@@ -64,9 +64,14 @@ test-fuzz:
 	@echo "── secrets fuzz targets"
 	@$(GO) test $(GOFLAGS) -run='^$$' -fuzz="^FuzzScrubText$$" -fuzztime=$(FUZZTIME) ./internal/secrets
 	@echo "── plan fuzz targets"
-	@for t in FuzzParsePlan FuzzExtractErrorBody FuzzExtractAssets; do \
+	@for t in FuzzParsePlan FuzzExtractErrorBody FuzzExtractAssets FuzzLookupJSONPath; do \
 		echo "   $$t"; \
 		$(GO) test $(GOFLAGS) -run='^$$' -fuzz="^$$t$$" -fuzztime=$(FUZZTIME) ./internal/plan || exit 1; \
+	done
+	@echo "── protocol fuzz targets"
+	@for t in FuzzParseSSEFrame FuzzSynthesizeMCPArgs FuzzSplitCommand; do \
+		echo "   $$t"; \
+		$(GO) test $(GOFLAGS) -run='^$$' -fuzz="^$$t$$" -fuzztime=$(FUZZTIME) ./internal/protocol || exit 1; \
 	done
 	@echo "── swarm fuzz targets"
 	@$(GO) test $(GOFLAGS) -run='^$$' -fuzz="^FuzzDetectWaitingRoom$$" -fuzztime=$(FUZZTIME) ./internal/swarm
@@ -210,6 +215,63 @@ run-plan:
 		-p95-budget 750ms \
 		-save-to bin/reports
 
+.PHONY: run-mcp
+run-mcp:
+	$(GO) run $(CMD_PKG) \
+		-hit http://$(DEMO_ADDR)/mcp \
+		-protocol mcp \
+		-terrain 2 \
+		-pack 6 \
+		-until 20s \
+		-ramp 2s \
+		-lb-header X-Served-By \
+		-capture=false \
+		-save-to bin/reports
+
+.PHONY: run-capacity
+run-capacity:
+	$(GO) run $(CMD_PKG) capacity \
+		-hit http://$(DEMO_ADDR)/mcp \
+		-protocol mcp \
+		-capacity-start 1 \
+		-capacity-max 32 \
+		-capacity-level 5s \
+		-capacity-cooldown 1s \
+		-p95-budget 150ms \
+		-max-failure-rate 0.01 \
+		-lb-header X-Served-By \
+		-capture=false \
+		-save-to bin/reports
+
+.PHONY: run-rpc
+run-rpc:
+	$(GO) run $(CMD_PKG) \
+		-hit http://$(DEMO_ADDR)/rpc \
+		-protocol jsonrpc \
+		-plan examples/plans/rpc-loadbalancer.yaml \
+		-conn-mode fresh \
+		-lb-header X-Served-By \
+		-terrain 2 \
+		-pack 6 \
+		-until 20s \
+		-ramp 2s \
+		-capture=false \
+		-save-to bin/reports
+
+.PHONY: run-ws
+run-ws:
+	$(GO) run $(CMD_PKG) \
+		-hit ws://$(DEMO_ADDR)/ws \
+		-protocol ws \
+		-plan examples/plans/websocket-arcade.yaml \
+		-lb-header X-Served-By \
+		-terrain 2 \
+		-pack 6 \
+		-until 20s \
+		-ramp 2s \
+		-capture=false \
+		-save-to bin/reports
+
 $(PLATFORMS):
 	@mkdir -p $(BIN_DIR)
 	CGO_ENABLED=0 GOOS=$(call os,$@) GOARCH=$(call arch,$@) \
@@ -249,4 +311,8 @@ help:
 	@echo "    make run            send 72 lemmings to Neon Arcade and open the portal"
 	@echo "    make run-forensics  run forensics plan with browser Scout & -review hold"
 	@echo "    make run-plan       walk the Neon Arcade auth plan with CI gates"
+	@echo "    make run-mcp        run auto-discovered MCP benchmark against /mcp"
+	@echo "    make run-capacity   discover sustainable MCP concurrency against /mcp"
+	@echo "    make run-rpc        run JSON-RPC 2.0 + LB diagnostics plan against /rpc"
+	@echo "    make run-ws         run stateful WebSocket plan against /ws"
 	@echo ""

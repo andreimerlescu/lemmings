@@ -1,0 +1,55 @@
+# WebSocket stateful frame-exchange workflow against Neon Arcade (/ws).
+#
+# Start Neon Arcade in terminal 1:
+#   make demo
+#
+# Run in terminal 2 (or via `make run-ws`):
+#   lemmings \
+#     -hit ws://127.0.0.1:8080/ws \
+#     -protocol ws \
+#     -plan examples/plans/websocket-arcade.yaml \
+#     -lb-header X-Served-By \
+#     -terrain 2 -pack 6 -until 20s -ramp 2s \
+#     -save-to ./reports
+
+name: websocket-arcade
+weight: 1
+stop-on-fail: true
+loop: true
+protocol: ws
+plan:
+  - name: join-cabinet
+    path: /ws
+    ws-send: '{"action":"join","game":"outrun"}'
+    ws-expect: outrun
+    ws-wait: 2s
+    extract:
+      - name: ws_node
+        json: node
+    want-json:
+      - path: echo.action
+        is: join
+      - path: echo.game
+        is: outrun
+      - path: node
+        begins-with: arcade-node-
+
+  - name: ws-jsonrpc-ping
+    path: /ws
+    ws-send: '{"jsonrpc":"2.0","id":1,"method":"arcade.ping"}'
+    ws-expect: '"pong":true'
+    ws-wait: 2s
+    want-json:
+      - path: jsonrpc
+        is: "2.0"
+      - path: result.pong
+        is: "true"
+
+  - name: farewell-and-close
+    path: /ws
+    ws-send: "signoff:{{ws_node}}"
+    ws-expect: "signoff:"
+    ws-wait: 2s
+    ws-close: true
+    want-body:
+      - contains: "signoff:"
