@@ -124,7 +124,7 @@ func (vs *VarStore) Interpolate(s string) (string, error) {
 		return s, nil
 	}
 	var b strings.Builder
-	b.Grow(len(s))
+	b.Grow(min(len(s), maxInterpolatedBytes))
 	n := len(s)
 	for i := 0; i < n; {
 		if s[i] == '\\' && i+2 < n && s[i+1] == '{' && s[i+2] == '{' {
@@ -268,7 +268,7 @@ func (vs *VarStore) Render(s string, ctx *EvalContext) (string, error) {
 		return s, nil
 	}
 	var b strings.Builder
-	b.Grow(len(s))
+	b.Grow(min(len(s), maxInterpolatedBytes))
 	n := len(s)
 	for i := 0; i < n; {
 		if s[i] == '\\' && i+2 < n && s[i+1] == '{' && s[i+2] == '{' {

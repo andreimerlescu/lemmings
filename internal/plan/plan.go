@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/andreimerlescu/lemmings/v2/internal/discovery"
 	"gopkg.in/yaml.v3"
@@ -34,7 +35,9 @@ const (
 	maxPlanReadBytes     int64 = 64 << 20 // 64 MiB ceiling
 	planReadBytesPerItem int64 = 4096
 
-	MaxMultipartFileBytes int64 = 8 << 20 // 8 MiB ceiling per multipart file or synthetic bytes part
+	MaxMultipartFields          = 64       // maximum multipart fields per step
+	MaxMultipartFileBytes int64 = 8 << 20  // 8 MiB ceiling per multipart file or synthetic bytes part
+	MaxMultipartBodyBytes int64 = 32 << 20 // 32 MiB aggregate ceiling across all multipart fields in a step
 	DefaultPollInterval         = 500 * time.Millisecond
 	minPollInterval             = 10 * time.Millisecond
 	maxPollTimeout              = 5 * time.Minute
@@ -1200,8 +1203,24 @@ func loadPlanFile(file, hit string, maxItems int) ([]*Plan, error) {
 
 func resolveMultipartFiles(planName string, items []PlanItem, planDir string) error {
 	for i := range items {
+		if len(items[i].Multipart) > MaxMultipartFields {
+			return fmt.Errorf("plan %q step %q: multipart cannot exceed %d fields (got %d)", planName, items[i].Name, MaxMultipartFields, len(items[i].Multipart))
+		}
+		var totalBytes int64
 		for j := range items[i].Multipart {
 			mf := &items[i].Multipart[j]
+			if mf.Bytes < 0 {
+				return fmt.Errorf("plan %q step %q: multipart[%d] %q bytes must be >= 0", planName, items[i].Name, j, mf.Name)
+			}
+			valBytes := int64(len(mf.Value))
+			if valBytes > MaxMultipartBodyBytes-totalBytes {
+				return fmt.Errorf("plan %q step %q: multipart total payload exceeds maximum of %d bytes", planName, items[i].Name, MaxMultipartBodyBytes)
+			}
+			totalBytes += valBytes
+			if mf.Bytes > MaxMultipartBodyBytes-totalBytes {
+				return fmt.Errorf("plan %q step %q: multipart total payload exceeds maximum of %d bytes", planName, items[i].Name, MaxMultipartBodyBytes)
+			}
+			totalBytes += mf.Bytes
 			if mf.File == "" {
 				continue
 			}
@@ -1210,7 +1229,16 @@ func resolveMultipartFiles(planName string, items []PlanItem, planDir string) er
 			if err != nil {
 				return err
 			}
+			fi, statErr := fh.Stat()
 			_ = fh.Close()
+			if statErr != nil {
+				return fmt.Errorf("%s: stat %q: %w", label, mf.File, statErr)
+			}
+			fileBytes := fi.Size()
+			if fileBytes < 0 || fileBytes > MaxMultipartBodyBytes-totalBytes {
+				return fmt.Errorf("plan %q step %q: multipart total payload exceeds maximum of %d bytes", planName, items[i].Name, MaxMultipartBodyBytes)
+			}
+			totalBytes += fileBytes
 			mf.File = resolved
 		}
 	}
@@ -1768,6 +1796,15 @@ func convertAndValidateItem(planName, planProto, defaultPrefix string, idx int, 
 			if hasControlChars(md.Key) {
 				return PlanItem{}, fmt.Errorf("plan %q step %q: grpc-metadata[%d] key must not contain CR, LF, or NUL", planName, stepName, j)
 			}
+			if strings.IndexFunc(md.Key, unicode.IsSpace) >= 0 {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: grpc-metadata[%d] key must not contain whitespace", planName, stepName, j)
+			}
+			if strings.HasPrefix(md.Key, ":") {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: grpc-metadata[%d] key %q must not start with ':'", planName, stepName, j, md.Key)
+			}
+			if strings.EqualFold(md.Key, "host") {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: grpc-metadata[%d] cannot override Host metadata", planName, stepName, j)
+			}
 			val, err := expandEnvStrict(md.Value)
 			if err != nil {
 				return PlanItem{}, fmt.Errorf("plan %q step %q: grpc-metadata[%d] %q: %w", planName, stepName, j, md.Key, err)
@@ -1882,7 +1919,11 @@ func convertAndValidateItem(planName, planProto, defaultPrefix string, idx int, 
 		if len(*ri.Multipart) == 0 {
 			return PlanItem{}, fmt.Errorf("plan %q step %q: multipart must contain at least 1 field", planName, stepName)
 		}
+		if len(*ri.Multipart) > MaxMultipartFields {
+			return PlanItem{}, fmt.Errorf("plan %q step %q: multipart cannot exceed %d fields (got %d)", planName, stepName, MaxMultipartFields, len(*ri.Multipart))
+		}
 		multipart = make([]MultipartField, len(*ri.Multipart))
+		var totalMultipartBytes int64
 		for j, rm := range *ri.Multipart {
 			if strings.TrimSpace(rm.Name) == "" {
 				return PlanItem{}, fmt.Errorf("plan %q step %q: multipart[%d] name must not be empty", planName, stepName, j)
@@ -1933,6 +1974,15 @@ func convertAndValidateItem(planName, planProto, defaultPrefix string, idx int, 
 					}
 				}
 			}
+			valBytes := int64(len(val))
+			if valBytes > MaxMultipartBodyBytes-totalMultipartBytes {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: multipart total payload exceeds maximum of %d bytes", planName, stepName, MaxMultipartBodyBytes)
+			}
+			totalMultipartBytes += valBytes
+			if rm.Bytes > MaxMultipartBodyBytes-totalMultipartBytes {
+				return PlanItem{}, fmt.Errorf("plan %q step %q: multipart total payload exceeds maximum of %d bytes", planName, stepName, MaxMultipartBodyBytes)
+			}
+			totalMultipartBytes += rm.Bytes
 			multipart[j] = MultipartField{
 				Name:        rm.Name,
 				Value:       val,

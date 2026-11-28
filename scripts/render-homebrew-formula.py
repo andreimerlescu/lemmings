@@ -21,6 +21,7 @@ FORMULA_LICENSE = "Apache-2.0"
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$")
 SHA256_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
+FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def read_default_version(version_file: str = DEFAULT_VERSION_FILE) -> str:
@@ -48,8 +49,25 @@ def validate_repo(repo: str) -> str:
     return cleaned
 
 
+def validate_filename(raw: str) -> str:
+    """Validate a release asset filename against a strict allowlist (S9).
+
+    Rejects Ruby interpolation syntax (#{...}), quotes, whitespace, slashes,
+    parent-directory traversal (..), and control characters.
+    """
+    filename = raw.strip()
+    if (
+        not filename
+        or filename in (".", "..")
+        or ".." in filename
+        or not FILENAME_RE.fullmatch(filename)
+    ):
+        raise ValueError(f"unsafe filename {raw!r}")
+    return filename
+
+
 def parse_checksums(path: str) -> dict[str, str]:
-    """Parse a sha256sum / shasum -a 256 manifest into {basename: hex_sha256}."""
+    """Parse a sha256sum / shasum -a 256 manifest into {filename: hex_sha256}."""
     entries: dict[str, str] = {}
     with open(path, "r", encoding="utf-8") as fh:
         for lineno, line in enumerate(fh, start=1):
@@ -60,9 +78,10 @@ def parse_checksums(path: str) -> dict[str, str]:
             if not match:
                 raise ValueError(f"{path}:{lineno}: unrecognized SHA-256 entry")
             digest = match.group(1).lower()
-            filename = os.path.basename(match.group(2).strip())
-            if not filename or any(ch in filename for ch in ('"', "'", "\n", "\r", "\\")):
-                raise ValueError(f"{path}:{lineno}: unsafe filename {filename!r}")
+            try:
+                filename = validate_filename(match.group(2))
+            except ValueError as exc:
+                raise ValueError(f"{path}:{lineno}: {exc}") from exc
             entries[filename] = digest
     return entries
 
@@ -186,9 +205,9 @@ def render_binary_formula(
         f'  homepage "{homepage}"',
         f'  version "{version}"',
         f'  license "{FORMULA_LICENSE}"',
-        f'  head "{head_url}", branch: "main"',
         "",
         "  head do",
+        f'    url "{head_url}", branch: "main"',
         '    depends_on "go" => :build',
         "  end",
         "",
@@ -213,6 +232,7 @@ def render_binary_formula(
             if not entry:
                 continue
             filename, digest, is_archive = entry
+            filename = validate_filename(filename)
             lines.append(f"    {arch_dsl} do")
             if is_archive:
                 lines.append(f'      url "{release_base}/{filename}"')

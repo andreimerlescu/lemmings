@@ -523,4 +523,23 @@ func TestVarStore_Render_EdgeCasesAndBounds(t *testing.T) {
 	if string(in["b"].([]byte)) != "raw" {
 		t.Fatal("RenderAny aliased []byte")
 	}
+
+	// Oversized input containing template delimiters fails cleanly at maxInterpolatedBytes
+	// without over-growing the builder beyond maxInterpolatedBytes.
+	oversized := strings.Repeat("a", maxInterpolatedBytes+16) + "{{x}}"
+	if _, err := vs.Interpolate(oversized); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("Interpolate(oversized) error = %v, want max size error", err)
+	}
+	if _, err := vs.Render(oversized, nil); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("Render(oversized) error = %v, want max size error", err)
+	}
+
+	// Exact maxInterpolatedBytes output succeeds for both Interpolate and Render.
+	exact := strings.Repeat("a", maxInterpolatedBytes-2) + "{{x}}"
+	if got, err := vs.Interpolate(exact); err != nil || len(got) != maxInterpolatedBytes {
+		t.Fatalf("Interpolate(exact) = (len=%d, err=%v), want (len=%d, nil)", len(got), err, maxInterpolatedBytes)
+	}
+	if got, err := vs.Render(exact, nil); err != nil || len(got) != maxInterpolatedBytes {
+		t.Fatalf("Render(exact) = (len=%d, err=%v), want (len=%d, nil)", len(got), err, maxInterpolatedBytes)
+	}
 }
