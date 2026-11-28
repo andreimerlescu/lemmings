@@ -430,7 +430,7 @@ func TestInspectingJar_RFC6265ScopingCapDeterministicReplayAndHasActiveCookie(t 
 }
 
 func TestNewLemmingTransport_NetguardAndMinTLS(t *testing.T) {
-	tr := newLemmingTransport()
+	tr := newLemmingTransport("")
 	if tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion != tls.VersionTLS12 {
 		t.Fatalf("expected TLSClientConfig MinVersion TLS 1.2, got %+v", tr.TLSClientConfig)
 	}
@@ -2604,6 +2604,694 @@ plan:
 	if len(capRogue.reqs) != 1 || capRogue.reqs[0].Session.NavigationMode != "rogue" || capRogue.reqs[0].Session.Role != RoleRogue || capRogue.reqs[0].SkipBrowserReplay {
 		t.Errorf("rogue forensics request mismatch: %+v", capRogue.reqs)
 	}
+}
+
+func TestPlan_ExpandedFeatures_FeedersGeneratorsSetupTeardownIfRetryPollMultipart(t *testing.T) {
+	t.Run("CSV feeders unique/circular/per-lemming and built-in generators", func(t *testing.T) {
+		var (
+			mu             sync.Mutex
+			uniqueEmails   []string
+			circularIDs    []string
+			perLemmingRows = make(map[string][]string)
+			seenUUIDs      = make(map[string]bool)
+			seenMeta       []string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			switch r.URL.Path {
+			case "/unique":
+				uniqueEmails = append(uniqueEmails, r.URL.Query().Get("email"))
+				seenUUIDs[r.Header.Get("X-Req-UUID")] = true
+				seenMeta = append(seenMeta, r.Header.Get("X-Meta"))
+			case "/circular":
+				circularIDs = append(circularIDs, r.URL.Query().Get("id"))
+			case "/per-lemming":
+				lem := r.URL.Query().Get("lem")
+				perLemmingRows[lem] = append(perLemmingRows[lem], r.URL.Query().Get("user"))
+			}
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"ok":true}`)
+		}))
+		defer srv.Close()
+
+		// 1. Unique feeder with 3 rows and 5 lemmings -> 3 succeed, 2 exit cleanly with ExitFeederExhausted.
+		dir := t.TempDir()
+		csvPath := filepath.Join(dir, "users.csv")
+		if err := os.WriteFile(csvPath, []byte("email,tier\na@example.test,pro\nb@example.test,free\nc@example.test,pro\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		planPath := filepath.Join(dir, "unique.yaml")
+		planYAML := `
+name: unique-feeder-plan
+feeders:
+  - name: users
+    file: users.csv
+    mode: unique
+plan:
+  - name: register
+    path: /unique?email={{feed.users.email}}&n={{rand_int 10 20}}
+    with-headers:
+      - key: X-Req-UUID
+        value: "{{uuid}}"
+      - key: X-Meta
+        value: "L{{lemming_num}}-S{{step_num}}-I{{iter_num}}-T{{feed.users.tier}}"
+    want-status: 200
+`
+		if err := os.WriteFile(planPath, []byte(planYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		sink := &sliceLifeSink{}
+		cfg := DefaultConfig()
+		cfg.Hit = srv.URL + "/"
+		cfg.PlanFile = planPath
+		cfg.RogueRate = 0
+		cfg.Terrain = 1
+		cfg.Pack = 5
+		cfg.Limit = 5
+		cfg.Until = 5 * time.Second
+
+		sw, err := New(t.Context(), cfg, Options{LifeSink: sink})
+		if err != nil {
+			t.Fatalf("New(unique feeder): %v", err)
+		}
+		if err := sw.Run(t.Context()); err != nil {
+			t.Fatalf("Run(unique feeder): %v", err)
+		}
+
+		if got := sw.Metrics().FailedVisits.Load(); got != 0 {
+			t.Errorf("FailedVisits = %d, want 0", got)
+		}
+		if got := sw.Metrics().PlanLemmingsFailed.Load(); got != 0 {
+			t.Errorf("PlanLemmingsFailed = %d, want 0 (ExitFeederExhausted is not a failure)", got)
+		}
+		if got := sw.Metrics().PlanLemmingsPassed.Load(); got != 3 {
+			t.Errorf("PlanLemmingsPassed = %d, want 3", got)
+		}
+
+		exhausted := 0
+		completed := 0
+		for _, ll := range sink.snapshot() {
+			switch ll.ExitReason {
+			case ExitFeederExhausted:
+				exhausted++
+				if ll.Error != nil || ll.FailedVisits != 0 {
+					t.Errorf("exhausted lemming should not have error/failures: err=%v failed=%d", ll.Error, ll.FailedVisits)
+				}
+			case ExitPlanComplete:
+				completed++
+			}
+		}
+		if completed != 3 || exhausted != 2 {
+			t.Errorf("completed=%d exhausted=%d, want 3 and 2", completed, exhausted)
+		}
+
+		mu.Lock()
+		gotEmails := slices.Clone(uniqueEmails)
+		uuidCount := len(seenUUIDs)
+		gotMeta := slices.Clone(seenMeta)
+		mu.Unlock()
+		slices.Sort(gotEmails)
+		if !slices.Equal(gotEmails, []string{"a@example.test", "b@example.test", "c@example.test"}) {
+			t.Errorf("unique feeder emails = %v, want [a b c]", gotEmails)
+		}
+		if uuidCount != 3 {
+			t.Errorf("expected 3 unique generated UUIDs, got %d", uuidCount)
+		}
+		for _, m := range gotMeta {
+			if !strings.Contains(m, "-S1-I1-") {
+				t.Errorf("unexpected generator metadata %q (want -S1-I1-)", m)
+			}
+		}
+
+		// 2. Circular feeder with Loop: true wraps around cleanly across iterations.
+		circCSV := filepath.Join(dir, "items.csv")
+		if err := os.WriteFile(circCSV, []byte("id\nitem-1\nitem-2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		circPlanPath := filepath.Join(dir, "circ.yaml")
+		circYAML := `
+name: circular-plan
+loop: true
+feeders:
+  - name: items
+    file: items.csv
+    mode: circular
+plan:
+  - name: fetch-item
+    path: /circular?id={{feed.items.id}}&iter={{iter_num}}
+    want-status: 200
+`
+		if err := os.WriteFile(circPlanPath, []byte(circYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		circCfg := DefaultConfig()
+		circCfg.Hit = srv.URL + "/"
+		circCfg.PlanFile = circPlanPath
+		circCfg.RogueRate = 0
+		circCfg.Terrain = 1
+		circCfg.Pack = 1
+		circCfg.Limit = 1
+		circCfg.MaxPages = 4
+		circCfg.Until = 5 * time.Second
+
+		swCirc, err := New(t.Context(), circCfg, Options{})
+		if err != nil {
+			t.Fatalf("New(circular): %v", err)
+		}
+		if err := swCirc.Run(t.Context()); err != nil {
+			t.Fatalf("Run(circular): %v", err)
+		}
+		mu.Lock()
+		gotCirc := slices.Clone(circularIDs)
+		mu.Unlock()
+		if !slices.Equal(gotCirc, []string{"item-1", "item-2", "item-1", "item-2"}) {
+			t.Errorf("circular feeder IDs = %v, want [item-1 item-2 item-1 item-2]", gotCirc)
+		}
+
+		// 3. Per-lemming feeder pins each lemming to its deterministic row across iterations.
+		plPlanPath := filepath.Join(dir, "per-lemming.yaml")
+		plYAML := `
+name: per-lemming-plan
+loop: true
+feeders:
+  - name: users
+    file: users.csv
+    mode: per-lemming
+plan:
+  - name: ping
+    path: /per-lemming?lem={{lemming_num}}&user={{feed.users.email}}
+    want-status: 200
+`
+		if err := os.WriteFile(plPlanPath, []byte(plYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		plCfg := DefaultConfig()
+		plCfg.Hit = srv.URL + "/"
+		plCfg.PlanFile = plPlanPath
+		plCfg.RogueRate = 0
+		plCfg.Terrain = 1
+		plCfg.Pack = 2
+		plCfg.Limit = 2
+		plCfg.MaxPages = 3
+		plCfg.Until = 5 * time.Second
+
+		swPL, err := New(t.Context(), plCfg, Options{})
+		if err != nil {
+			t.Fatalf("New(per-lemming): %v", err)
+		}
+		if err := swPL.Run(t.Context()); err != nil {
+			t.Fatalf("Run(per-lemming): %v", err)
+		}
+		mu.Lock()
+		l1 := slices.Clone(perLemmingRows["1"])
+		l2 := slices.Clone(perLemmingRows["2"])
+		mu.Unlock()
+		if !slices.Equal(l1, []string{"a@example.test", "a@example.test", "a@example.test"}) {
+			t.Errorf("per-lemming #1 rows = %v, want 3x a@example.test", l1)
+		}
+		if !slices.Equal(l2, []string{"b@example.test", "b@example.test", "b@example.test"}) {
+			t.Errorf("per-lemming #2 rows = %v, want 3x b@example.test", l2)
+		}
+	})
+
+	t.Run("setup and teardown lifecycle, fail-fast, and cancel-safe teardown", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			order       []string
+			setupHits   atomic.Int64
+			workerHits  atomic.Int64
+			teardownHit atomic.Int64
+			failSetup   atomic.Bool
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/":
+				w.Header().Set("Content-Type", "text/plain")
+				_, _ = fmt.Fprint(w, "root")
+			case "/setup":
+				setupHits.Add(1)
+				if failSetup.Load() {
+					http.Error(w, "setup boom", http.StatusInternalServerError)
+					return
+				}
+				mu.Lock()
+				order = append(order, "setup")
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, `{"session_id":"sess-abc","lease_id":"lease-99"}`)
+			case "/work":
+				if r.Header.Get("X-Lease-ID") != "lease-99" {
+					http.Error(w, "missing setup lease", http.StatusUnauthorized)
+					return
+				}
+				workerHits.Add(1)
+				mu.Lock()
+				order = append(order, "work")
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, `{"ok":true}`)
+			case "/teardown/sess-abc":
+				if r.Method != http.MethodDelete || r.Header.Get("X-Lease-ID") != "lease-99" {
+					http.Error(w, "bad teardown", http.StatusBadRequest)
+					return
+				}
+				teardownHit.Add(1)
+				mu.Lock()
+				order = append(order, "teardown")
+				mu.Unlock()
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		yamlDoc := `
+name: lifecycle-plan
+setup:
+  - name: create-session
+    path: /setup
+    method: POST
+    extract:
+      - name: session_id
+        json: session_id
+      - name: setup_lease
+        json: lease_id
+plan:
+  - name: do-work
+    path: /work
+    with-headers:
+      - key: X-Lease-ID
+        value: "{{setup_lease}}"
+    want-json:
+      - path: ok
+        is: "true"
+teardown:
+  - name: destroy-session
+    path: /teardown/{{session_id}}
+    method: DELETE
+    with-headers:
+      - key: X-Lease-ID
+        value: "{{setup_lease}}"
+    want-status: 204
+`
+		plans, err := plan.ParsePlanYAML(strings.NewReader(yamlDoc), "lifecycle", srv.URL, 10)
+		if err != nil {
+			t.Fatalf("ParsePlanYAML: %v", err)
+		}
+		suite, err := plan.NewSuite(plans)
+		if err != nil {
+			t.Fatalf("NewSuite: %v", err)
+		}
+
+		// Happy path: setup runs once first, 4 concurrent lemmings share frozen vars, teardown runs once last.
+		cfg := DefaultConfig()
+		cfg.Hit = srv.URL + "/"
+		cfg.Plan = suite
+		cfg.RogueRate = 0
+		cfg.Terrain = 1
+		cfg.Pack = 4
+		cfg.Limit = 4
+		cfg.Until = 5 * time.Second
+
+		sw, err := New(t.Context(), cfg, Options{})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := sw.Run(t.Context()); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if setupHits.Load() != 1 || workerHits.Load() != 4 || teardownHit.Load() != 1 {
+			t.Errorf("hits setup=%d work=%d teardown=%d, want 1, 4, 1",
+				setupHits.Load(), workerHits.Load(), teardownHit.Load())
+		}
+		if sw.Metrics().PlanLemmingsPassed.Load() != 4 || sw.Metrics().FailedVisits.Load() != 0 {
+			t.Errorf("passed=%d failed=%d, want 4 and 0",
+				sw.Metrics().PlanLemmingsPassed.Load(), sw.Metrics().FailedVisits.Load())
+		}
+		mu.Lock()
+		gotOrder := slices.Clone(order)
+		mu.Unlock()
+		if len(gotOrder) != 6 || gotOrder[0] != "setup" || gotOrder[len(gotOrder)-1] != "teardown" {
+			t.Errorf("lifecycle order = %v, want setup first and teardown last", gotOrder)
+		}
+
+		// Fail-fast path: setup fails -> Run returns error and 0 worker requests execute.
+		failSetup.Store(true)
+		workerHits.Store(0)
+		teardownHit.Store(0)
+		swFail, err := New(t.Context(), cfg, Options{})
+		if err != nil {
+			t.Fatalf("New(fail setup): %v", err)
+		}
+		if err := swFail.Run(t.Context()); err == nil {
+			t.Fatal("expected Swarm.Run to fail fast when plan setup fails")
+		}
+		if workerHits.Load() != 0 {
+			t.Errorf("workerHits after failed setup = %d, want 0", workerHits.Load())
+		}
+
+		// Cancel-resilient teardown: cancelling parent ctx mid-run still executes teardown.
+		failSetup.Store(false)
+		teardownHit.Store(0)
+		runCtx, cancelRun := context.WithCancel(t.Context())
+		defer cancelRun()
+
+		cancelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/":
+				w.Header().Set("Content-Type", "text/plain")
+				_, _ = fmt.Fprint(w, "root")
+			case "/setup":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, `{"session_id":"sess-c","lease_id":"lease-c"}`)
+			case "/work":
+				cancelRun()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, `{"ok":true}`)
+			case "/teardown/sess-c":
+				teardownHit.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer cancelSrv.Close()
+
+		cPlans, err := plan.ParsePlanYAML(strings.NewReader(yamlDoc), "cancel-td", cancelSrv.URL, 10)
+		if err != nil {
+			t.Fatalf("ParsePlanYAML(cancel-td): %v", err)
+		}
+		cSuite, err := plan.NewSuite(cPlans)
+		if err != nil {
+			t.Fatalf("NewSuite(cancel-td): %v", err)
+		}
+		cCfg := DefaultConfig()
+		cCfg.Hit = cancelSrv.URL + "/"
+		cCfg.Plan = cSuite
+		cCfg.RogueRate = 0
+		cCfg.Terrain = 1
+		cCfg.Pack = 1
+		cCfg.Limit = 1
+		cCfg.Until = 5 * time.Second
+		swCancel, err := New(runCtx, cCfg, Options{})
+		if err != nil {
+			t.Fatalf("New(cancel-td): %v", err)
+		}
+		if err := swCancel.Run(runCtx); err != nil {
+			t.Fatalf("Run(cancel-td): %v", err)
+		}
+		if teardownHit.Load() != 1 {
+			t.Errorf("teardownHit after cancelled run = %d, want 1", teardownHit.Load())
+		}
+	})
+
+	t.Run("if guard, retry recovery, poll-until readiness and timeout, and multipart upload", func(t *testing.T) {
+		var (
+			adminHits        atomic.Int64
+			flakyAttempts    atomic.Int64
+			badReqAttempts   atomic.Int64
+			pollAttempts     atomic.Int64
+			gotMultipartBody struct {
+				mu          sync.Mutex
+				contentType string
+				title       string
+				fileData    string
+				fileName    string
+				padLen      int
+				padName     string
+			}
+		)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/":
+				w.Header().Set("Content-Type", "text/plain")
+				_, _ = fmt.Fprint(w, "root")
+			case "/whoami":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, `{"role":"viewer","tag":"v21"}`)
+			case "/admin":
+				adminHits.Add(1)
+				http.Error(w, "forbidden", http.StatusForbidden)
+			case "/flaky":
+				if flakyAttempts.Add(1) < 3 {
+					http.Error(w, "try again", http.StatusServiceUnavailable)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, `{"recovered":"yes-3"}`)
+			case "/bad-req":
+				badReqAttempts.Add(1)
+				http.Error(w, "bad input", http.StatusBadRequest)
+			case "/job/status":
+				if pollAttempts.Add(1) < 3 {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprint(w, `{"state":"pending"}`)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, `{"state":"ready","output":"artifact-77"}`)
+			case "/job/never":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, `{"state":"pending"}`)
+			case "/upload":
+				gotMultipartBody.mu.Lock()
+				gotMultipartBody.contentType = r.Header.Get("Content-Type")
+				gotMultipartBody.mu.Unlock()
+				if err := r.ParseMultipartForm(4 << 20); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				title := r.FormValue("title")
+				fh, fhdr, err := r.FormFile("doc")
+				if err != nil {
+					http.Error(w, "missing doc", http.StatusBadRequest)
+					return
+				}
+				docBytes, _ := io.ReadAll(fh)
+				_ = fh.Close()
+
+				ph, phdr, err := r.FormFile("pad")
+				if err != nil {
+					http.Error(w, "missing pad", http.StatusBadRequest)
+					return
+				}
+				padBytes, _ := io.ReadAll(ph)
+				_ = ph.Close()
+
+				gotMultipartBody.mu.Lock()
+				gotMultipartBody.title = title
+				gotMultipartBody.fileData = string(docBytes)
+				gotMultipartBody.fileName = fhdr.Filename
+				gotMultipartBody.padLen = len(padBytes)
+				gotMultipartBody.padName = phdr.Filename
+				gotMultipartBody.mu.Unlock()
+
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, `{"uploaded":true}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		dir := t.TempDir()
+		uploadFile := filepath.Join(dir, "sample.txt")
+		if err := os.WriteFile(uploadFile, []byte("hello-multipart-file"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		planPath := filepath.Join(dir, "expanded.yaml")
+		planYAML := `
+name: expanded-flow
+stop-on-fail: true
+plan:
+  - name: whoami
+    path: /whoami
+    extract:
+      - name: role
+        json: role
+      - name: tag
+        json: tag
+  - name: admin-only
+    path: /admin
+    if: '{{role}} == "admin"'
+  - name: flaky-retry
+    path: /flaky
+    if: 'exists {{role}} && {{role}} == "viewer"'
+    retry:
+      attempts: 3
+      backoff: 5ms
+      max-backoff: 20ms
+      on-status: "503"
+    want-status: 200
+    extract:
+      - name: rec
+        json: recovered
+  - name: poll-ready
+    path: /job/status
+    poll-until:
+      timeout: 2s
+      interval: 10ms
+      want-status: 200
+      want-json:
+        - path: state
+          is: ready
+    want-json:
+      - path: output
+        is: artifact-77
+    extract:
+      - name: job_out
+        json: output
+  - name: upload-multipart
+    path: /upload
+    method: POST
+    multipart:
+      - name: title
+        value: "doc-{{tag}}-{{rec}}-{{job_out}}"
+      - name: doc
+        file: sample.txt
+        filename: "report-{{tag}}.txt"
+        content-type: text/plain
+      - name: pad
+        bytes: 512
+        filename: "pad-{{lemming_num}}.bin"
+    want-json:
+      - path: uploaded
+        is: "true"
+`
+		if err := os.WriteFile(planPath, []byte(planYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		sink := &sliceLifeSink{}
+		cfg := DefaultConfig()
+		cfg.Hit = srv.URL + "/whoami"
+		cfg.PlanFile = planPath
+		cfg.RogueRate = 0
+		cfg.Terrain = 1
+		cfg.Pack = 1
+		cfg.Limit = 1
+		cfg.Until = 5 * time.Second
+
+		sw, err := New(t.Context(), cfg, Options{LifeSink: sink})
+		if err != nil {
+			t.Fatalf("New(expanded): %v", err)
+		}
+		if err := sw.Run(t.Context()); err != nil {
+			t.Fatalf("Run(expanded): %v", err)
+		}
+
+		if sw.Metrics().PlanLemmingsPassed.Load() != 1 || sw.Metrics().FailedVisits.Load() != 0 {
+			t.Fatalf("expanded plan failed: passed=%d failed=%d logs=%+v",
+				sw.Metrics().PlanLemmingsPassed.Load(), sw.Metrics().FailedVisits.Load(), sink.snapshot())
+		}
+		if adminHits.Load() != 0 {
+			t.Errorf("guarded /admin step was hit %d times, want 0", adminHits.Load())
+		}
+		if flakyAttempts.Load() != 3 {
+			t.Errorf("flakyAttempts = %d, want 3", flakyAttempts.Load())
+		}
+		if pollAttempts.Load() != 3 {
+			t.Errorf("pollAttempts = %d, want 3", pollAttempts.Load())
+		}
+
+		logs := sink.snapshot()
+		if len(logs) != 1 || len(logs[0].Visits) != 5 {
+			t.Fatalf("expected 1 LifeLog with 5 step visits (including skipped), got %+v", logs)
+		}
+		if !logs[0].Visits[1].Skipped || logs[0].Visits[1].Failed {
+			t.Errorf("admin-only visit: Skipped=%v Failed=%v, want true, false",
+				logs[0].Visits[1].Skipped, logs[0].Visits[1].Failed)
+		}
+
+		gotMultipartBody.mu.Lock()
+		ct := gotMultipartBody.contentType
+		title := gotMultipartBody.title
+		fileData := gotMultipartBody.fileData
+		fileName := gotMultipartBody.fileName
+		padLen := gotMultipartBody.padLen
+		padName := gotMultipartBody.padName
+		gotMultipartBody.mu.Unlock()
+
+		if !strings.HasPrefix(ct, "multipart/form-data; boundary=") {
+			t.Errorf("multipart Content-Type = %q, want multipart/form-data; boundary=...", ct)
+		}
+		if title != "doc-v21-yes-3-artifact-77" {
+			t.Errorf("multipart title = %q, want doc-v21-yes-3-artifact-77", title)
+		}
+		if fileData != "hello-multipart-file" || fileName != "report-v21.txt" {
+			t.Errorf("multipart file data=%q name=%q, want hello-multipart-file / report-v21.txt", fileData, fileName)
+		}
+		if padLen != 512 || padName != "pad-1.bin" {
+			t.Errorf("multipart pad len=%d name=%q, want 512 / pad-1.bin", padLen, padName)
+		}
+
+		// Verify non-retryable status (400 with on-status: 503) does NOT retry,
+		// and poll-until timeout fails cleanly with ErrorKind == "poll-timeout".
+		negYAML := `
+name: neg-retry-poll
+stop-on-fail: false
+plan:
+  - name: no-retry-400
+    path: /bad-req
+    retry:
+      attempts: 4
+      backoff: 5ms
+      on-status: "503"
+    want-status: 200
+  - name: poll-timeout
+    path: /job/never
+    poll-until:
+      timeout: 50ms
+      interval: 10ms
+      want-json:
+        - path: state
+          is: ready
+`
+		negPlans, err := plan.ParsePlanYAML(strings.NewReader(negYAML), "neg", srv.URL, 10)
+		if err != nil {
+			t.Fatalf("ParsePlanYAML(neg): %v", err)
+		}
+		negSuite, err := plan.NewSuite(negPlans)
+		if err != nil {
+			t.Fatalf("NewSuite(neg): %v", err)
+		}
+
+		negSink := &sliceLifeSink{}
+		negCfg := DefaultConfig()
+		negCfg.Hit = srv.URL + "/"
+		negCfg.Plan = negSuite
+		negCfg.RogueRate = 0
+		negCfg.Terrain = 1
+		negCfg.Pack = 1
+		negCfg.Limit = 1
+		negCfg.Until = 5 * time.Second
+
+		swNeg, err := New(t.Context(), negCfg, Options{LifeSink: negSink})
+		if err != nil {
+			t.Fatalf("New(neg): %v", err)
+		}
+		if err := swNeg.Run(t.Context()); err != nil {
+			t.Fatalf("Run(neg): %v", err)
+		}
+		if badReqAttempts.Load() != 1 {
+			t.Errorf("badReqAttempts = %d, want 1 (400 must not trigger on-status: 503 retry)", badReqAttempts.Load())
+		}
+		negLogs := negSink.snapshot()
+		if len(negLogs) != 1 || len(negLogs[0].Visits) != 2 {
+			t.Fatalf("unexpected negLogs: %+v", negLogs)
+		}
+		pollVisit := negLogs[0].Visits[1]
+		if !pollVisit.Failed || pollVisit.Cancelled || pollVisit.ErrorKind != "poll-timeout" {
+			t.Errorf("poll timeout visit: Failed=%v Cancelled=%v ErrorKind=%q, want true, false, poll-timeout",
+				pollVisit.Failed, pollVisit.Cancelled, pollVisit.ErrorKind)
+		}
+	})
 }
 
 func BenchmarkDetectWaitingRoom(b *testing.B) {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/andreimerlescu/lemmings/v2/internal/discovery"
 	"github.com/andreimerlescu/lemmings/v2/internal/events"
 	"github.com/andreimerlescu/lemmings/v2/internal/forensics"
+	"github.com/andreimerlescu/lemmings/v2/internal/plan"
 	"github.com/andreimerlescu/lemmings/v2/internal/protocol"
 	"github.com/andreimerlescu/lemmings/v2/internal/secrets"
 	"github.com/andreimerlescu/sema"
@@ -53,6 +55,11 @@ type Metrics struct {
 	WSFramesSent       atomic.Int64
 	WSFramesRecv       atomic.Int64
 	SSEEvents          atomic.Int64
+	RateScheduled      atomic.Int64
+	RateCompleted      atomic.Int64
+	RateDropped        atomic.Int64
+	RateActiveWorkers  atomic.Int64
+	RatePeakWorkers    atomic.Int64
 }
 
 func (m *Metrics) recordDeath(ll *LifeLog) {
@@ -67,7 +74,7 @@ func (m *Metrics) recordDeath(ll *LifeLog) {
 	case RolePlan:
 		if ll.PlanPassed {
 			m.PlanLemmingsPassed.Add(1)
-		} else {
+		} else if ll.ExitReason != ExitFeederExhausted || ll.FailedVisits > 0 || ll.Error != nil {
 			m.PlanLemmingsFailed.Add(1)
 		}
 	case RoleRogue:
@@ -80,7 +87,7 @@ func (m *Metrics) recordDeath(ll *LifeLog) {
 // detected), and CancelledVisits, and skip HTTP status classes so partial
 // shutdown reads never distort status distributions.
 func (m *Metrics) RecordVisit(v *Visit) {
-	if v == nil {
+	if v == nil || v.Skipped {
 		return
 	}
 	m.TotalVisits.Add(1)
@@ -183,6 +190,7 @@ type Swarm struct {
 	fpKey         []byte
 	nextNumber    atomic.Int64
 	targetCounter atomic.Int64
+	setupVars     map[string]map[string]string // frozen read-only setup vars per plan name (R1/C2)
 	onProgress    func(string)
 	startedAt     time.Time
 }
@@ -235,6 +243,7 @@ func New(ctx context.Context, cfg Config, opts Options) (*Swarm, error) {
 			pool, err = discovery.BuildURLPool(ctx, firstTarget, discovery.BuildOptions{
 				Crawl:      cfg.Crawl,
 				CrawlDepth: cfg.CrawlDepth,
+				TLSConfig:  cfg.TLSConfig,
 				OnProgress: opts.OnProgress,
 			})
 			if err != nil {
@@ -251,7 +260,7 @@ func New(ctx context.Context, cfg Config, opts Options) (*Swarm, error) {
 			opts.OnProgress(fmt.Sprintf("discovering MCP workload at %s...", discovery.SafeURL(firstTarget)))
 		}
 		probeHTTP := &http.Client{
-			Transport: newLemmingTransport(cfg.ConnMode),
+			Transport: NewHTTPTransport(cfg.ConnMode, cfg.TLSConfig),
 		}
 		defer probeHTTP.CloseIdleConnections()
 
@@ -289,7 +298,40 @@ func New(ctx context.Context, cfg Config, opts Options) (*Swarm, error) {
 		}
 	}
 
+	if cfg.Protocol == protocol.GRPC && cfg.Plan == nil && strings.TrimSpace(cfg.GRPCMethod) == "" && cfg.GRPCWorkload == nil {
+		if opts.OnProgress != nil {
+			opts.OnProgress(fmt.Sprintf("discovering gRPC workload at %s...", discovery.SafeURL(firstTarget)))
+		}
+		probeClient, err := protocol.NewGRPCClient(protocol.GRPCClientConfig{
+			Target:    firstTarget,
+			Plaintext: cfg.GRPCPlaintext,
+			Auth:      cfg.AuthConfig(),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("grpc probe client: %w", err)
+		}
+		workload, discErr := protocol.DiscoverGRPCWorkload(ctx, probeClient, cfg.GRPCAllowWrites)
+		_ = probeClient.Close()
+		if discErr != nil {
+			return nil, discErr
+		}
+		if len(workload.Kept) == 0 {
+			return nil, fmt.Errorf("grpc discovery at %s found no runnable unary methods (%d services, %d skipped; pass -grpc-method or -grpc-allow-writes)",
+				discovery.SafeURL(firstTarget), len(workload.Services), len(workload.Skipped))
+		}
+		cfg.GRPCWorkload = workload
+		if opts.OnProgress != nil {
+			opts.OnProgress(fmt.Sprintf(
+				"discovered gRPC target (%d services): %d kept, %d skipped",
+				len(workload.Services), len(workload.Kept), len(workload.Skipped),
+			))
+		}
+	}
+
 	primarySize := int(min(cfg.Terrain*cfg.Pack, primaryChanCap))
+	if cfg.IsRateMode() {
+		primarySize = min(max(effectiveRateMaxWorkers(cfg), primarySize), primaryChanCap)
+	}
 	if primarySize < 1 {
 		primarySize = 1
 	}
@@ -351,6 +393,10 @@ func (s *Swarm) Config() Config { return s.cfg }
 // supplied in Config.MCPWorkload), or nil when not running in auto-MCP mode.
 func (s *Swarm) MCPWorkload() *protocol.MCPWorkload { return s.cfg.MCPWorkload }
 
+// GRPCWorkload returns the immutable gRPC workload discovered via reflection
+// during New (or supplied in Config.GRPCWorkload), or nil when not active.
+func (s *Swarm) GRPCWorkload() *protocol.GRPCWorkload { return s.cfg.GRPCWorkload }
+
 // Pool returns the indexed URLPool.
 func (s *Swarm) Pool() *discovery.URLPool { return s.pool }
 
@@ -388,8 +434,10 @@ func (s *Swarm) SendLifeLog(ll LifeLog) {
 	}
 }
 
-// Run launches terrains according to cfg.RampShape, starts optional browser
-// Scouts, drains all LifeLogs, and joins every owned goroutine before returning.
+// Run launches terrains according to cfg.RampShape (or the open-model arrival
+// rate scheduler when cfg.IsRateMode()), executes plan setup/teardown hooks,
+// starts optional browser Scouts, drains all LifeLogs, and joins every owned
+// goroutine before returning.
 func (s *Swarm) Run(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -402,6 +450,25 @@ func (s *Swarm) Run(ctx context.Context) error {
 	s.startedAt = time.Now()
 	s.events.Emit(events.Event{Kind: events.SwarmStarted, OccurredAt: s.startedAt})
 
+	var (
+		setupStores    map[string]*plan.VarStore
+		completedSetup map[string]bool
+	)
+	if s.cfg.Plan != nil {
+		var setupErr error
+		setupStores, completedSetup, setupErr = s.runPlanSetup(runCtx)
+		if setupErr != nil {
+			s.runPlanTeardown(ctx, setupStores, completedSetup)
+			s.events.Emit(events.Event{Kind: events.SwarmDone})
+			return setupErr
+		}
+		if len(s.setupVars) > 0 {
+			for _, tr := range s.terrains {
+				tr.setupVars = s.setupVars
+			}
+		}
+	}
+
 	var collectorWg sync.WaitGroup
 	collectorWg.Add(1)
 	go func() {
@@ -410,9 +477,9 @@ func (s *Swarm) Run(ctx context.Context) error {
 	}()
 
 	// Start optional real-browser Scouts concurrently alongside the HTTP swarm.
-	// When HTTP lemmings are active (Pack > 0), Scouts stay alive across the full
-	// ramp and peak load until all terrains finish, instead of exiting after one
-	// -until window at the start of the ramp.
+	// When HTTP lemmings are active (Pack > 0) or in open-model rate mode,
+	// Scouts stay alive across the full run until all workers finish, instead of
+	// exiting after one -until window at the start of the ramp.
 	scoutCtx, cancelScouts := context.WithCancel(runCtx)
 	defer cancelScouts()
 	var scoutWg sync.WaitGroup
@@ -420,7 +487,7 @@ func (s *Swarm) Run(ctx context.Context) error {
 	if allowScouts && s.cfg.Scouts > 0 && s.forensics != nil {
 		if cdp, ok := s.forensics.Capturer().(*forensics.CDPCapturer); ok {
 			scoutUntil := time.Duration(0)
-			if s.cfg.Pack == 0 {
+			if s.cfg.Pack == 0 && !s.cfg.IsRateMode() {
 				scoutUntil = s.cfg.Until
 			}
 			scoutHit := s.cfg.Hit
@@ -446,24 +513,33 @@ func (s *Swarm) Run(ctx context.Context) error {
 		}
 	}
 
-	if err := s.ramp(runCtx); err != nil {
-		cancel()
-		scoutWg.Wait()
-		close(s.primary)
-		collectorWg.Wait()
-		return fmt.Errorf("ramp error: %w", err)
+	var runErr error
+	if s.cfg.IsRateMode() {
+		runErr = s.runRateMode(runCtx)
+	} else {
+		if err := s.ramp(runCtx); err != nil {
+			cancel()
+			scoutWg.Wait()
+			close(s.primary)
+			collectorWg.Wait()
+			if s.cfg.Plan != nil {
+				s.runPlanTeardown(ctx, setupStores, nil)
+			}
+			return fmt.Errorf("ramp error: %w", err)
+		}
+
+		var terrainWg sync.WaitGroup
+		for _, t := range s.terrains {
+			terrainWg.Add(1)
+			go func(tr *Terrain) {
+				defer terrainWg.Done()
+				tr.Wait()
+			}(t)
+		}
+		terrainWg.Wait()
 	}
 
-	var terrainWg sync.WaitGroup
-	for _, t := range s.terrains {
-		terrainWg.Add(1)
-		go func(tr *Terrain) {
-			defer terrainWg.Done()
-			tr.Wait()
-		}(t)
-	}
-	terrainWg.Wait()
-	if s.cfg.Pack > 0 {
+	if s.cfg.Pack > 0 || s.cfg.IsRateMode() {
 		cancelScouts()
 	}
 	scoutWg.Wait()
@@ -471,8 +547,158 @@ func (s *Swarm) Run(ctx context.Context) error {
 	close(s.primary)
 	collectorWg.Wait()
 
+	if s.cfg.Plan != nil {
+		s.runPlanTeardown(ctx, setupStores, nil)
+	}
+
 	s.events.Emit(events.Event{Kind: events.SwarmDone})
-	return nil
+	return runErr
+}
+
+func (s *Swarm) newLifecycleLemming(p *plan.Plan, vars *plan.VarStore) (*Lemming, *http.Client, error) {
+	jar, err := NewInspectingJar(s.fpKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	timeout := s.cfg.RequestTimeout
+	if timeout <= 0 {
+		timeout = DefaultRequestTimeout
+	}
+	client := &http.Client{
+		Jar:       jar,
+		Timeout:   timeout,
+		Transport: NewHTTPTransport(s.cfg.ConnMode, s.cfg.TLSConfig),
+	}
+	lem := NewLemming(0, 0, 0, s.cfg, s.pool, client, jar, nil, nil, nil)
+	lem.assignedPlan = p
+	lem.identity.PlanName = p.Name
+	lem.targetCounter = &s.targetCounter
+	lem.iterNum = 1
+	if vars != nil {
+		lem.vars = vars.Clone()
+	} else {
+		lem.vars = plan.NewVarStore()
+	}
+	return lem, client, nil
+}
+
+func (s *Swarm) runPlanSetup(ctx context.Context) (map[string]*plan.VarStore, map[string]bool, error) {
+	if s.cfg.Plan == nil {
+		return nil, nil, nil
+	}
+	stores := make(map[string]*plan.VarStore)
+	frozenAll := make(map[string]map[string]string)
+	completed := make(map[string]bool)
+
+	for _, p := range s.cfg.Plan.Plans {
+		if p == nil || len(p.Setup) == 0 {
+			continue
+		}
+		lem, client, err := s.newLifecycleLemming(p, nil)
+		if err != nil {
+			return stores, completed, fmt.Errorf("plan %q setup init: %w", p.Name, err)
+		}
+
+		setupErr := func() error {
+			defer client.CloseIdleConnections()
+			defer lem.closeClients()
+			for i := range p.Setup {
+				step := &p.Setup[i]
+				proto := lem.effectiveProtocol(step)
+				target := lem.selectBaseTargetForProtocol(proto)
+				visit, _, _, _, _ := lem.hitStep(ctx, target, step, i+1)
+				if visit.Skipped {
+					continue
+				}
+				if visit.Cancelled {
+					return fmt.Errorf("plan %q setup step %q cancelled", p.Name, step.Name)
+				}
+				if visit.Failed || visit.Error != nil {
+					return fmt.Errorf("plan %q setup step %q failed: %s", p.Name, step.Name, WhyFailed(&visit))
+				}
+				if step.Chill != nil && *step.Chill > 0 {
+					if !lem.sleepContext(ctx, *step.Chill) {
+						return fmt.Errorf("plan %q setup step %q cancelled during chill", p.Name, step.Name)
+					}
+				}
+			}
+			return nil
+		}()
+		if setupErr != nil {
+			return stores, completed, setupErr
+		}
+
+		stores[p.Name] = lem.vars.Clone()
+		frozen := make(map[string]string)
+		for _, step := range p.Setup {
+			for _, ex := range step.Extract {
+				if val, ok := lem.vars.Get(ex.Name); ok {
+					frozen[ex.Name] = val
+				}
+			}
+		}
+		if len(frozen) > 0 {
+			frozenAll[p.Name] = frozen
+		}
+		completed[p.Name] = true
+	}
+
+	if len(frozenAll) > 0 {
+		s.setupVars = frozenAll
+	}
+	return stores, completed, nil
+}
+
+// runPlanTeardown executes each plan's teardown steps once after workers finish
+// using a bounded 30s detached context so cleanup runs even after cancellation.
+// When onlyPlans is non-nil, only plans present in onlyPlans are torn down.
+func (s *Swarm) runPlanTeardown(ctx context.Context, setupStores map[string]*plan.VarStore, onlyPlans map[string]bool) {
+	if s.cfg.Plan == nil {
+		return
+	}
+	tdCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+
+	for _, p := range s.cfg.Plan.Plans {
+		if p == nil || len(p.Teardown) == 0 {
+			continue
+		}
+		if onlyPlans != nil && !onlyPlans[p.Name] {
+			continue
+		}
+		var baseVars *plan.VarStore
+		if setupStores != nil {
+			baseVars = setupStores[p.Name]
+		}
+		lem, client, err := s.newLifecycleLemming(p, baseVars)
+		if err != nil {
+			if s.onProgress != nil {
+				s.onProgress(fmt.Sprintf("plan %q teardown init failed: %v", p.Name, err))
+			}
+			continue
+		}
+		func() {
+			defer client.CloseIdleConnections()
+			defer lem.closeClients()
+			for i := range p.Teardown {
+				step := &p.Teardown[i]
+				proto := lem.effectiveProtocol(step)
+				target := lem.selectBaseTargetForProtocol(proto)
+				visit, _, _, _, _ := lem.hitStep(tdCtx, target, step, i+1)
+				if visit.Skipped {
+					continue
+				}
+				if (visit.Failed || visit.Cancelled || visit.Error != nil) && s.onProgress != nil {
+					s.onProgress(fmt.Sprintf("plan %q teardown step %q failed: %s", p.Name, step.Name, WhyFailed(&visit)))
+				}
+				if step.Chill != nil && *step.Chill > 0 {
+					if !lem.sleepContext(tdCtx, *step.Chill) {
+						return
+					}
+				}
+			}
+		}()
+	}
 }
 
 func (s *Swarm) ramp(ctx context.Context) error {
