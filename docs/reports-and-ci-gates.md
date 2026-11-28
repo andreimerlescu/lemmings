@@ -1,6 +1,6 @@
 # Reports, Delivery & CI Gates
 
-Every Lemmings run produces a complete multi-format report bundle containing aggregate latency distributions, per-path breakdowns, timeline charts, waiting-room statistics, notable lemmings, and all redacted **Error Forensics artifacts** (including screenshots and admin triage verdicts).
+Every Lemmings run produces a complete multi-format report bundle containing aggregate latency distributions, per-path breakdowns, timeline charts, waiting-room statistics, notable lemmings, **v2.1 Capacity Benchmark curves, Protocol Operations tables, Load-Balancer Distribution analytics**, and all redacted **Error Forensics artifacts** (including screenshots and admin triage verdicts).
 
 ![Lemmings HTML Report](images/report.jpg)
 
@@ -12,23 +12,31 @@ For every target directory or S3 prefix, Lemmings writes:
 
 | File | Description |
 | --- | --- |
-| `<name>.html` | Self-contained Synthwave '84 dark/light interactive report with inline SVG traffic/latency charts, `PlanReport` (plan cohort pass rate, rogue cohort breakdown, and per-persona ordered `PlanStepReport` tables when `-plan` is set), separated Page vs. Asset class tables, enriched Waiting Room / Concert pass & ban metrics, Browser Scout totals, notable lemmings, prominent `DATA DROPPED` integrity warnings when backpressure drops occur, and inline base64 screenshots on local reports (capped at `12 MiB`; omitted on remote S3/email reports by default unless `-include-remote-screenshots` is passed, where email uses a `2 MiB` cap). |
-| `<name>.md` | GitHub-friendly Markdown report with ASCII sparklines, `mdCell`-escaped tables (including `PlanReport` persona & ordered step tables), adaptive `mdFence`-escaped error body excerpts, extracted error details, JS console summaries, and relative image links (`./<name>.artifacts/<id>.jpg`) on local reports (and remote S3/email reports when `-include-remote-screenshots` is passed) so screenshots render directly in PRs and repositories. |
-| `<name>.json` | Machine-readable report (`schema_version: "2.0"`) for CI pipelines, archival, and `lemmings compare`. Contains exact counters (`lemmings_started`, `lemmings_completed`, `lemmings_not_started`), high-precision percentiles (`exactGlobalSamples = 8192`, `exactPathSamples = 1024`, then `<= 0.5%` 4096-bin `uint64` histogram), `PlanReport` (cohort pass rate, rogue cohort, and per-persona ordered `PlanStepReport` tables), `assets`, `waiting_room`, `concert`, `scouts`, gates, and forensics metadata (`image_path` when screenshots are delivered, `sha256`, triage verdicts, console entries, extracted errors) with **zero base64 blobs** and **zero plan `with-*`/`body` inputs or raw cookie values** (note: error body and console text scrubbing is best-effort regex matching). |
+| `<name>.html` | Self-contained Synthwave '84 dark/light interactive report with inline SVG traffic/latency charts, **inline SVG Capacity Curve** (`CapacitySVG` with Confirmed Max, Peak Knee, and dashed SLO line when capacity mode ran), **Protocol Operations** table (with MCP server/discovered/skipped tools, WS frames, SSE events & TTFE), **Load-Balancer Distribution** table (Jain's Fairness Index, Max Skew %, balance verdict, per-backend share/reuse/p95), `PlanReport` (plan cohort pass rate, rogue cohort breakdown, and per-persona ordered `PlanStepReport` tables), separated Page vs. Asset class tables, Waiting Room / Concert pass & ban metrics, Browser Scout totals, notable lemmings, `DATA DROPPED` integrity warnings, and inline base64 screenshots on local reports (`12 MiB` cap; omitted on remote S3/email reports by default unless `-include-remote-screenshots` is passed, where email uses a `2 MiB` cap). |
+| `<name>.md` | GitHub-friendly Markdown report with ASCII sparklines, `mdCell`-escaped tables (**Capacity Benchmark**, **Protocol Operations** + **Skipped Tools**, **Load-Balancer Distribution**, **Plan Execution**, **Per-Path Breakdown**), adaptive `mdFence`-escaped error body excerpts, extracted error details, JS console summaries, and relative image links (`./<name>.artifacts/<id>.jpg`) on local reports (and remote S3/email reports when `-include-remote-screenshots` is passed). |
+| `<name>.json` | Machine-readable report (`schema_version: "2.1"`) for CI pipelines, archival, and `lemmings compare`. Contains exact counters (`lemmings_started`, `lemmings_completed`, `lemmings_not_started`), high-precision percentiles (`exactGlobalSamples = 8192`, `exactPathSamples = 1024`, then `<= 0.5%` 4096-bin `uint64` histogram), additive `capacity`, `protocol`, and `load_balancer` sections, `plan`, `assets`, `waiting_room`, `concert`, `scouts`, gates, and forensics metadata with **zero base64 blobs**, **zero auth credentials (`AuthBearer`/`ExtraHeaders`/`MCPCmd`/`MCPArgs`)**, and **zero plan `with-*`/`body` inputs or raw cookie values**. |
 | `<name>.artifacts/<id>.jpg` | Standalone compressed screenshot images written beside Local reports (and uploaded to S3 only when `-include-remote-screenshots` is passed). |
+
+### v2.1 Report Sections (`schema_version: "2.1"`)
+
+The `2.1` JSON schema is strictly additive over `2.0` (`omitempty` sections appear only when active):
+
+- **`capacity` (`*capacity.Summary`):** `options`, `best`, `peak`, `levels[]` (per-level concurrency, visits, errors, failure_rate, plan_pass_rate, p50/p95/p99, rps, passed, phase, reason, duration_ns, backend_skew), `at_max`, `fell_back`, `unconfirmed`, `interrupted`, `recommended_max`, and `verdict`.
+- **`protocol` (`*ProtocolReport`):** `name`, `transport`, `server_name`, `server_version`, `protocol_version`, `discovered_tools[]`, `skipped_tools[]` (`name` + `reason`), `operations[]` (bounded at `256` unique operations + `[other operations]`, with `hits`, `failed`, `fail_rate`, `bytes`, `p50_ns`, `p95_ns`, `p99_ns`), `ws_frames_sent`, `ws_frames_recv`, `sse_events`, `ttfe_p50_ns`, `ttfe_p95_ns`.
+- **`load_balancer` (`*LBReport`):** `strategy`, `conn_mode`, `headers[]`, `backends_count`, `jain_fairness`, `max_skew_percent`, `balance_verdict` (`balanced`, `skewed`, `pinned`, `single`), and `backends[]` (bounded at `128` unique backends + `[other backends]`, with `hits`, `share_percent`, `failed`, `fail_rate`, `reused_percent`, `p50_ns`, `p95_ns`, `p99_ns`).
 
 ### Report Naming
 
-By default, reports are named `lemmings.YYYY.MM.DD.<domain>` under `<save-to>/lemmings/<domain>/`.
+By default, reports are named `lemmings.YYYY.MM.DD.<domain>` under `<save-to>/lemmings/<domain>/` (for multi-target `-hit` pools, `<domain>` is `<first-host>-pool`).
 
 - **`-unique-report` (`-ur`):** Uses UTC timestamp `lemmings.YYYY.MM.DD.HHMMSSZ.<domain>` so multiple runs on the same day never overwrite each other.
-- **`-report-name <slug>` (`-rn`):** Sets an explicit filename slug matching `[a-zA-Z0-9._-]+` (no `..` or path separators), e.g., `-report-name release-2.4.0-rc1`.
+- **`-report-name <slug>` (`-rn`):** Sets an explicit filename slug matching `[a-zA-Z0-9._-]+` (no `..` or path separators), e.g., `-report-name release-2.1.0-rc1`.
 
 ### Streaming Per-Visit Trace (`-trace-file`)
 
 Pass `-trace-file /path/to/visits.jsonl` to stream every individual visit (pages, `-assets` fetches, and browser Scout navigations) as newline-delimited JSON while the swarm runs:
 - Created with `O_CREATE|O_EXCL` and permissions **`0600`** — Lemmings never overwrites an existing trace file.
-- Records `kind` (`"page"`, `"asset"`, `"scout"`), `asset_class`, `queue_polls`, `queue_admitted`, `concert_admit`, `room_ticket`, and `banned` alongside status, latency, and check failure metadata (never writing plan `with-*` or `body` values).
+- Records `kind` (`"page"`, `"asset"`, `"scout"`), `asset_class`, `queue_polls`, `queue_admitted`, `concert_admit`, `room_ticket`, and `banned` alongside status, latency, and check failure metadata (never writing auth tokens, `VarStore` values, or plan `with-*`/`body` inputs).
 - Every URL in the trace is passed through `discovery.SafeURL` (stripping credentials, query strings, and fragments).
 - Any dropped trace entries (`trace_dropped > 0`) trigger a prominent `DATA DROPPED` integrity warning in the CLI summary and reports.
 
@@ -52,7 +60,7 @@ AWS_REGION=us-east-1 lemmings -hit https://staging.example.com/ \
 ### 3. Hardened SMTP Email (`mailto:ops@example.com?cc=dev@example.com&subject=Nightly%20Run`)
 Sends a MIME `multipart/mixed` email with the inline HTML report plus the Markdown report attached. Because screenshots are not scrubbed, inline screenshots are **omitted by default** on emailed reports; pass `-include-remote-screenshots` to embed screenshots (capped at `2 MiB` for SMTP deliverability).
 
-> **Security Note (v2.0):** Lemmings never accepts an SMTP password as a CLI flag so credentials never appear in `ps aux` or shell history. Provide SMTP credentials via `-smtp-pass-file` (must be `0600`), `-smtp-pass-stdin`, `LEMMINGS_SMTP_PASS_FILE`, or `LEMMINGS_SMTP_PASS`.
+> **Security Note (`S4`):** Lemmings never accepts an SMTP password as a CLI flag so credentials never appear in `ps aux` or shell history. Provide SMTP credentials via `-smtp-pass-file` (must be `0600`), `-smtp-pass-stdin`, `LEMMINGS_SMTP_PASS_FILE`, or `LEMMINGS_SMTP_PASS`.
 
 ```bash
 chmod 600 ~/.config/lemmings/smtp.pass
@@ -73,7 +81,7 @@ lemmings -hit https://staging.example.com/ \
 
 ## CI Gates
 
-Fail a build automatically (exit code `2`) if reliability, plan cohort pass rate, or tail latency breaches your SLO:
+Fail a build automatically (exit code `2`) if reliability, plan cohort pass rate, capacity, or tail latency breaches your SLO:
 
 ```bash
 lemmings -hit https://staging.example.com/ \
@@ -89,23 +97,25 @@ lemmings -hit https://staging.example.com/ \
 
 | Gate Flag | Default | Condition to Pass |
 | --- | --- | --- |
-| `-max-failure-rate` (`-mfr`) | `-1` *(disabled)* | Observed `failed_visits / (total_visits - cancelled_visits) <= value` (`0..1`). |
-| `-p95-budget` (`-p95`) | `0` *(disabled)* | Observed global `p95` **page** visit latency `<= duration` (excludes admitted waiting-room wait and `-assets` fetches; includes `queue-timeout` visits that starved in line). |
+| `-max-failure-rate` (`-mfr`) | `-1` *(disabled; `0.01` in capacity mode)* | Observed `failed_visits / (total_visits - cancelled_visits) <= value` (`0..1`). |
+| `-p95-budget` (`-p95`) | `0` *(disabled; `2s` in capacity mode)* | Observed global `p95` visit latency `<= duration` (excludes admitted waiting-room wait and `-assets` fetches; includes `queue-timeout` visits that starved in line). |
 | `-min-plan-pass-rate` (`-mppr`) | `-1` *(disabled)* | Observed plan cohort pass share `PlanPassed / PlanLemmings >= value` (`0..1`). Requires `-plan` (rogue lemmings are tracked separately in `PlanReport` and do not affect this ratio). |
 | `-min-queue-held` (`-mqh`) | `0` *(disabled)* | Observed `waiting_room.held >= value`. Fails vacuously green fast-lane runs when the waiting room never actually filled. |
 | `-max-queue-wait` (`-mqw`) | `0` *(disabled)* | Observed `waiting_room.p95_wait <= duration` (includes both admitted and `DiedInLine` waits). |
+| Capacity benchmark *(automatic in capacity mode)* | `>= 1` lemming | In `lemmings capacity` / `-capacity` mode, if even `-capacity-start` misses the SLO (and the search was not interrupted), `capacity.recommended_max == 0` fails the `"capacity benchmark"` gate with exit code `2`. |
 
 ---
 
 ## Regression Comparison (`lemmings compare`)
 
-Compare a baseline JSON report against a candidate release JSON report to catch latency regressions, rescued-rate drops, and newly introduced error signatures:
+Compare a baseline JSON report against a candidate release JSON report to catch latency regressions, rescued-rate drops, **capacity drops**, and newly introduced error signatures:
 
 ```bash
 lemmings compare \
   -max-failure-delta 0.01 \
   -max-p95-delta 100ms \
   -max-rescued-drop 2.0 \
+  -max-capacity-drop 2 \
   reports/baseline.json reports/candidate.json
 ```
 
@@ -116,11 +126,12 @@ lemmings compare \
 | `-max-failure-delta` | `-1` *(disabled)* | Exit `2` if `candidate.failure_rate - baseline.failure_rate` exceeds this share (`0..1`). |
 | `-max-p95-delta` | `0` *(disabled)* | Exit `2` if `candidate.p95 - baseline.p95` exceeds this duration (e.g. `100ms`). |
 | `-max-rescued-drop` | `-1` *(disabled)* | Exit `2` if `baseline.rescued_percent - candidate.rescued_percent` exceeds this many percentage points. |
-| `-json` | `false` | Emit structured JSON diff to stdout instead of a terminal table. |
+| `-max-capacity-drop` | `-1` *(disabled)* | Exit `2` if `baseline.capacity.recommended_max - candidate.capacity.recommended_max` exceeds this many concurrent lemmings (`0` forbids any drop; skipped when baseline has no capacity summary). |
+| `-json` | `false` | Emit structured JSON diff (`CompareResult`) to stdout instead of a terminal table. |
 | `-tty` / `-color` | `true` | Control terminal formatting and colors. |
 
 Output includes:
-- Overall deltas for `rescued %`, `failure rate`, `p50`, `p95`, `p99`, `asset_p95_delta_ms`, and `queue_held_delta` (backward-compatible with older JSON reports).
+- Overall deltas for `rescued %`, `failure rate`, `p50`, `p95`, `p99`, `asset_p95_delta_ms`, `queue_held_delta`, and `old_capacity` → `new_capacity` (`capacity_delta`, backward-compatible with v2.0 JSON reports).
 - **New error signatures (`+`)** and **Resolved error signatures (`-`)** diffed by forensic `Fingerprint`.
 - Top 10 paths sorted by p95 latency regression.
 
@@ -171,19 +182,23 @@ jobs:
           path: ./lemmings-out
 ```
 
-### GitLab CI (with Regression Compare)
+### GitLab CI (Capacity Regression Gate)
 
 ```yaml
-load-test:
+capacity-gate:
   image: golang:1.26
   script:
     - go install github.com/andreimerlescu/lemmings/v2/cmd/lemmings@latest
-    - lemmings -hit "$STAGING_URL" -terrain 5 -pack 10 -until 30s -ramp 5s
-        -max-failure-rate 0.02 -p95-budget 750ms -tty=false
+    - lemmings capacity
+        -hit "$STAGING_MCP_URL"
+        -protocol mcp
+        -capacity-start 1 -capacity-max 64 -capacity-level 20s
+        -p95-budget 2s -max-failure-rate 0.01
+        -capture=false -tty=false
         -report-name candidate -save-to ./reports
     - |
       if [ -f baseline/candidate.json ]; then
-        lemmings compare -max-p95-delta 150ms -max-failure-delta 0.01 \
+        lemmings compare -max-capacity-drop 2 -max-p95-delta 150ms -max-failure-delta 0.01 \
           baseline/candidate.json reports/lemmings/*/candidate.json
       fi
   artifacts:

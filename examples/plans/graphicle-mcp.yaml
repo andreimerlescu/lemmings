@@ -1,0 +1,84 @@
+# Graphicle / MCP Streamable HTTP workflow for Lemmings v2.1.0.
+#
+# Supply your API token through a mode-0600 file or stdin — NEVER paste a
+# bearer token onto a command line or embed a real key inside this YAML file:
+#
+#   chmod 600 ~/.config/lemmings/graphicle.token
+#   lemmings \
+#     -hit https://mcp.graphicle.dev/mcp \
+#     -protocol mcp \
+#     -plan examples/plans/graphicle-mcp.yaml \
+#     -auth-bearer-file ~/.config/lemmings/graphicle.token \
+#     -terrain 2 -pack 5 -until 30s -ramp 5s \
+#     -save-to ./reports
+#
+# Or run automated host capacity discovery with the same plan:
+#
+#   lemmings capacity \
+#     -hit https://mcp.graphicle.dev/mcp \
+#     -protocol mcp \
+#     -plan examples/plans/graphicle-mcp.yaml \
+#     -auth-bearer-file ~/.config/lemmings/graphicle.token \
+#     -capacity-start 1 -capacity-max 64 -capacity-level 20s \
+#     -p95-budget 2s -max-failure-rate 0.01 \
+#     -save-to ./reports
+#
+# Tip: Adjust the `extract[0].json` path below if your MCP server returns
+# project IDs under `result.projects.0.id` instead of
+# `result.structuredContent.projects.0.id` (or use `regex:` against
+# `result.content.0.text`).
+
+name: graphicle-mcp-workflow
+weight: 1
+stop-on-fail: true
+loop: true
+protocol: mcp
+plan:
+  - name: list-tools
+    mcp-method: tools/list
+    want-status: 200
+    want-json:
+      - path: jsonrpc
+        is: "2.0"
+      - path: result.tools.0.name
+        exists: true
+
+  - name: list-projects
+    mcp-tool: list_projects
+    mcp-args: {}
+    want-status: 200
+    want-json:
+      - path: jsonrpc
+        is: "2.0"
+      - path: result.isError
+        exists: false
+    extract:
+      - name: project_id
+        json: result.structuredContent.projects.0.id
+
+  - name: recall-project
+    mcp-tool: recall_project
+    mcp-args:
+      project_id: "{{project_id}}"
+    want-status: 200
+    want-json:
+      - path: jsonrpc
+        is: "2.0"
+      - path: result.isError
+        exists: false
+      - path: result.content.0.text
+        exists: true
+
+  - name: query-graph
+    mcp-tool: query_graph
+    mcp-args:
+      project_id: "{{project_id}}"
+      query: "main"
+    want-status: 200
+    want-json:
+      - path: jsonrpc
+        is: "2.0"
+      - path: result.isError
+        exists: false
+      - path: result.content.0.text
+        exists: true

@@ -1,6 +1,6 @@
 # Plans, Personas, Navigation & Page Checks
 
-Lemmings v2.0.0 unifies visitor navigation, multi-method HTTP scripting (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`), weighted multi-persona suites, automatic rogue traffic, and deep response assertions into one strict **YAML `-plan` engine** — while continuing to verify page health, optional same-origin static assets (`-assets`), and Concert waiting rooms automatically.
+Lemmings v2.1.0 unifies visitor navigation, multi-method HTTP scripting (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`), **native multi-protocol steps (MCP, JSON-RPC 2.0, WebSocket, and SSE)**, **runtime variable extraction (`extract:` → `{{var}}`)**, **JSON path assertions (`want-json:`)**, weighted multi-persona suites, automatic rogue traffic, and deep response assertions into one strict **YAML `-plan` engine** — while continuing to verify page health, optional same-origin static assets (`-assets`), and Concert waiting rooms automatically.
 
 > **Upgrading from v1.0?** Legacy `-journey` (`-j`), JSON journeys, `internal/journey/`, `examples/journeys/`, and `docs/journeys-and-checks.md` were removed in v2.0.0 and replaced by `-plan` (`-pl`), YAML plans, `internal/plan/`, `examples/plans/`, and this guide.
 
@@ -64,6 +64,7 @@ Top-level keys for a single persona file:
 | `weight` | `int` | `1` | Relative traffic share (`>= 1`; `0` defaults to `1`; negative values fail validation). |
 | `stop-on-fail` | `bool` | `false` | When `true`, any failed step terminates that lemming immediately with exit reason `plan-failed`. |
 | `loop` | `bool` | `false` | When `true`, lemmings repeat the plan from step 1 until `-until` or `-max-pages` expires. |
+| `protocol` | `string` | `""` *(inherit CLI)* | Optional plan-wide default protocol: `http`, `mcp`, `jsonrpc`, `ws`, or `sse`. Individual steps may override it via step-level `protocol:` or protocol-specific fields (`mcp-*`, `rpc-*`, `ws-*`, `sse-*`). |
 | `plan` | `[]PlanItem` | *(required)* | Ordered list of `1..max-plan-items` steps. Mutually exclusive with top-level `plans:`. |
 
 ```yaml
@@ -165,8 +166,9 @@ where `TotalWeight = sum(plan.Weight)`. Slots map linearly across cumulative wei
 | Field | Type | Default | Rules & Behavior |
 | --- | --- | --- | --- |
 | `name` | `string` | `step-N` | Step label shown in `PlanStepReport`, Admin Portal, traces, and forensics. Defaults to 1-indexed `step-1`, `step-2`, etc. |
-| `path` | `string` | *(required)* | Relative path (`/checkout?game=outrun`) or full same-origin URL resolved against `-hit`. Off-origin URLs fail at startup. |
-| `method` | `string` | `GET` | Case-insensitive; normalized uppercase. Allowed: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`. |
+| `path` | `string` | *(required for HTTP; optional for non-HTTP)* | Relative path (`/checkout?game=outrun`) or full same-origin URL resolved against `-hit`. Optional for `mcp`, `jsonrpc`, `ws`, and `sse` steps (when omitted, uses the target URL from `-hit`). Supports runtime `{{var}}` interpolation with load-time and runtime same-origin enforcement (`S9`). |
+| `protocol` | `string` | *(inferred)* | Step protocol (`http`, `mcp`, `jsonrpc`, `ws`, `sse`). Automatically inferred from `mcp-tool`/`mcp-method` → `mcp`, `rpc-method` → `jsonrpc`, `ws-send`/`ws-expect`/`ws-close` → `ws`, or `sse-events`/`sse-duration`/`want-event` → `sse`; otherwise falls back to step `protocol` → plan `protocol` → CLI `-protocol` → `http`. |
+| `method` | `string` | `GET` | Case-insensitive; normalized uppercase (HTTP steps). Allowed: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`. |
 | `chill` | duration string | *(omitted)* | Go duration string (`30s`, `500ms`, `0s`, `1m30s`; rejects negative). Pauses **after** this step completes, overriding `-think-min`/`-think-max`. When omitted, falls back to randomized think time. After the final step of a non-looping plan (`loop: false`), the pause is skipped *unless* `chill` is explicitly set on that final step. |
 | `follow-redirects` | `bool` | `true` *(auto `false` for `3xx`)* | Controls whether HTTP `3xx` redirects are followed on this step. Automatically defaults to `false` when `want-status` expects **exclusively** `3xx` codes (`301`, `"301,302"`, `"3xx"`), allowing direct assertion on status + `Location` header. Explicit `true` or `false` always wins. |
 | `stop-on-fail` | `bool` | plan `stop-on-fail` | Overrides plan-level `stop-on-fail` for this individual step. When effective `stop-on-fail` is `true` and the step fails, the lemming stops immediately with exit reason `plan-failed`. |
@@ -320,14 +322,78 @@ want-body:
 
 ---
 
+## v2.1 Multi-Protocol & Runtime Variable Extensions
+
+### Runtime Variable Extraction (`extract:`) & `{{var}}` Interpolation
+
+Each lemming maintains an isolated, single-owner `VarStore` (bounded at **64 variables**, **16 KiB** per value, **4 MiB** max interpolated output, unconditional redaction across `fmt`/`json`/`slog`). Extract values from any HTTP, MCP, JSON-RPC, WebSocket, or SSE step and chain them into later steps:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `name` | `string` | Required variable identifier matching `[A-Za-z_][A-Za-z0-9_]*`. |
+| `header` | `string` | Extract from response header (case-insensitive, first non-empty value). Mutually exclusive with `json` and `regex`. |
+| `json` | `string` | Extract from JSON response body using a dotted path (`result.tools.0.name`, `data.id`, `result`). Supports object keys and non-negative decimal array indices; scalars are unquoted/stringified, objects/arrays serialize as compact JSON. Mutually exclusive with `header` and `regex`. |
+| `regex` | `string` | Regular expression compiled once at plan load time against response body; captures submatch group 1 if present, else full match. Mutually exclusive with `header` and `json`. |
+| `optional` | `bool` | Default `false`. When `false`, a missing/empty match fails the `extract:<name>` check; when `true`, absence passes without setting the variable. |
+
+- **Where `{{var}}` is expanded:** `path`, `with-headers`, `with-cookies`, `with-body`, `body`, `mcp-args` (recursively deep-copied without mutating shared templates), `rpc-params` (recursively deep-copied), and `ws-send`.
+- **Single-pass & escape rules:** Expansion runs left-to-right in a single pass (substituted values are never re-expanded). Write `\{{` for a literal `{{`. Unset `{{var}}` references fail closed naming only the missing variable name.
+- **Security invariants (`S5`, `S9`):** Extracted values containing CR, LF, or NUL are rejected; `CheckResult.Detail` always records `"extracted (value redacted)"`; dynamic `path` templates forbid leading `{{`, `//`, `\`, or templated authority and are re-validated with `discovery.SameOrigin` after runtime interpolation.
+
+```yaml
+- name: create-or-echo
+  path: /rpc
+  rpc-method: arcade.echo
+  rpc-params:
+    game: outrun
+  extract:
+    - name: served_by
+      header: X-Served-By
+    - name: echoed_game
+      json: result.game
+- name: query-leaderboard
+  path: /rpc
+  rpc-method: arcade.leaderboard
+  rpc-params:
+    game: "{{echoed_game}}"
+```
+
+### JSON Path Assertions (`want-json:`)
+
+Evaluate dotted JSON paths (`LookupJSONPath`) against any JSON response body (HTTP JSON APIs, MCP responses, JSON-RPC replies, WebSocket JSON frames, or SSE event data):
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `path` | `string` | Required dotted path (`result.pong`, `result.scores.0.player`, `result.isError`). |
+| `exists` | `bool` | Optional boolean. Set `exists: false` to assert a path is absent (cannot combine `exists: false` with positive value matchers). |
+| `is` | `string` | Exact stringified value match (booleans `"true"`/`"false"`, numbers as exact JSON representation, `null` as `"null"`). |
+| `contains` | `string` | Stringified value must contain substring. |
+| `not-contains` | `string` | Stringified value must not contain substring. |
+| `begins-with` | `string` | Prefix match. |
+| `ends-with` | `string` | Suffix match. |
+| `is-one` | `string` or `[]string` | Exact match against any allowed option (YAML list or comma-separated string). |
+
+> **Sensitive JSON Path Redaction:** Any `want-json` path containing `token`, `secret`, `password`, `passwd`, `api_key`, `api-key`, `apikey`, `cookie`, `session`, `credential`, `private_key`, `private-key`, `jwt`, or `authorization` automatically redacts actual values from `CheckResult.Detail`.
+
+### Protocol Step Fields (`mcp-*`, `rpc-*`, `ws-*`, `sse-*`)
+
+| Protocol | Step Fields | Behavior |
+| --- | --- | --- |
+| **MCP** | `mcp-method`, `mcp-tool`, `mcp-args` | Each lemming automatically runs `initialize` + `notifications/initialized` once per target and reuses `Mcp-Session-Id` / legacy-SSE / `stdio` transport. Use `mcp-method: tools/list` (or `resources/list`, `ping`) for raw MCP RPCs, or `mcp-tool: <name>` with `mcp-args: { ... }` for `tools/call`. Both `${ENV_VAR}` (startup) and `{{var}}` (runtime) expand inside `mcp-args`. |
+| **JSON-RPC 2.0** | `rpc-method`, `rpc-params` | Dispatches a JSON-RPC 2.0 request over HTTP POST (`http(s)://`) or persistent WebSocket (`ws(s)://`). `rpc-params` accepts objects, arrays, or scalars and supports `${ENV_VAR}` and `{{var}}` expansion. |
+| **WebSocket** | `ws-send`, `ws-expect`, `ws-wait`, `ws-close` | Reuses one `WSClient` per lemming per target. Sends `ws-send` text frame (supports `${ENV_VAR}` and `{{var}}`), waits up to `ws-wait` (duration string; `0s` without `ws-expect` sends without waiting for a reply), checks `ws-expect` substring on reply frame, and closes the socket cleanly when `ws-close: true` (a step with only `ws-close: true` closes the open socket cleanly). |
+| **SSE** | `sse-events`, `sse-duration`, `want-event` | Opens an HTTP(S) `text/event-stream` stream (automatically carrying `Last-Event-ID` from prior SSE steps), reads up to `sse-events` events and/or `sse-duration` window, records TTFE, asserts `want-event` event name, and evaluates `want-body`/`want-json`/`extract` against the last received event's `data` payload. |
+
+---
+
 ## Secrets, `${ENV_VAR}` Expansion & SEC-10 Hardening
 
-1. **Environment variable interpolation:** `${ENV_VAR}` (matching `${[A-Za-z_][A-Za-z0-9_]*}`) is expanded in `with-cookies` values, `with-headers` values, `with-body` values, and `body`.
+1. **Startup environment variable interpolation:** `${ENV_VAR}` (matching `${[A-Za-z_][A-Za-z0-9_]*}`) is expanded at startup in `with-cookies`, `with-headers`, `with-body`, `body`, `mcp-args`, `rpc-params`, and `ws-send`.
 2. **Literal `$` escape:** Write `$$` anywhere you need a literal dollar sign (`$$19.99` → `$19.99`, `$${RAW}` → `${RAW}`).
 3. **Fail-closed expansion:** If any referenced `${ENV_VAR}` is unset, Lemmings exits `1` immediately naming the missing variable (never printing values).
-4. **Zero secret persistence (`SEC-10`):** `with-cookies`, `with-headers`, `with-body`, and `body` are tagged `json:"-"` and excluded from JSON/HTML/Markdown reports, JSONL trace files, and Admin Portal APIs.
-5. **Safe Error Forensics for mutating steps:** Failed **non-GET** steps (or steps carrying a request body) automatically capture **HTTP-only forensics** (session state, cookie jar status, lemming `#number`, extracted error body, and check failures) and skip headless CDP replay so Chromium never fires a bogus `GET` request at a mutating `POST`/`PUT`/`DELETE` endpoint. Failed `GET` steps without a body retain full CDP screenshot + JS console replay.
-6. **Real-Browser Scouts (`-scouts N`):** Scouts automatically replay a GET-only `-plan` suite; if any plan in the suite contains a non-GET step (`Suite.HasNonGET()`), Scouts automatically fall back to browsing the indexed `URLPool`.
+4. **Zero secret persistence (`SEC-10`):** `with-cookies`, `with-headers`, `with-body`, `body`, `mcp-args`, `rpc-params`, `ws-send`, and `VarStore` are excluded from JSON/HTML/Markdown reports, JSONL trace files, and Admin Portal APIs (`json:"-"`). For target-wide API tokens and headers, prefer `-auth-bearer-file` (`0600`) or `-header-file` (`0600`).
+5. **Safe Error Forensics for mutating & non-HTTP steps:** Failed **non-GET** HTTP steps, steps carrying a request body, and non-HTTP protocol steps automatically capture **HTTP-only forensics** and skip headless CDP replay.
+6. **Real-Browser Scouts (`-scouts N`):** Scouts automatically replay a GET-only HTTP `-plan` suite; if any plan contains a non-GET or non-HTTP step (`Suite.HasNonGET()`), Scouts automatically fall back to browsing the indexed `URLPool`.
 
 ---
 
@@ -777,27 +843,33 @@ plan:
 
 ---
 
-## Bundled Example Plans (Neon Arcade)
+## Bundled Example Plans (Neon Arcade & Graphicle MCP)
 
-Lemmings ships five ready-to-run YAML plans under [`examples/plans/`](../examples/plans/) targeting Neon Arcade (`make demo`):
+Lemmings ships nine ready-to-run YAML plans under [`examples/plans/`](../examples/plans/) covering HTTP personas, forensics, MCP, JSON-RPC 2.0, WebSockets, and SSE:
 
-| File | Purpose |
-| --- | --- |
-| [`examples/plans/neon-arcade-auth.yaml`](../examples/plans/neon-arcade-auth.yaml) | Exercises stateful session/cookie authentication flows and cookie assertions against Neon Arcade (run with `make run-plan`). |
-| [`examples/plans/neon-arcade-personas.yaml`](../examples/plans/neon-arcade-personas.yaml) | Multi-persona weighted suite (`plans:`) demonstrating weighted cohorts and rogue split. |
-| [`examples/plans/buy-tokens.yaml`](../examples/plans/buy-tokens.yaml) | Ordered checkout and token purchase funnel with waiting-room traversal and soft-error checks. |
-| [`examples/plans/forensics-demo.yaml`](../examples/plans/forensics-demo.yaml) | Exercises healthy pages, `/tokens` soft errors, `/api/tokens` structured JSON `500` responses, and `/arcade-glitch` client-side JS crashes (run with `make run-forensics`). |
-| [`examples/plans/known-bad.yaml`](../examples/plans/known-bad.yaml) | Intentional failure suite demonstrating `404`, blank-page, and redirect diagnostics. |
+| File | Protocol | Purpose |
+| --- | --- | --- |
+| [`examples/plans/neon-arcade-auth.yaml`](../examples/plans/neon-arcade-auth.yaml) | `http` | Stateful session/cookie authentication flow and cookie assertions against Neon Arcade (`make run-plan`). |
+| [`examples/plans/neon-arcade-personas.yaml`](../examples/plans/neon-arcade-personas.yaml) | `http` | Multi-persona weighted suite (`plans:`) demonstrating weighted cohorts and rogue split. |
+| [`examples/plans/buy-tokens.yaml`](../examples/plans/buy-tokens.yaml) | `http` | Ordered checkout and token purchase funnel with waiting-room traversal and soft-error checks. |
+| [`examples/plans/forensics-demo.yaml`](../examples/plans/forensics-demo.yaml) | `http` | Healthy pages, `/tokens` soft errors, `/api/tokens` structured JSON `500` responses, and `/arcade-glitch` client-side JS crashes (`make run-forensics`). |
+| [`examples/plans/known-bad.yaml`](../examples/plans/known-bad.yaml) | `http` | Intentional failure suite demonstrating `404`, blank-page, and redirect diagnostics. |
+| [`examples/plans/graphicle-mcp.yaml`](../examples/plans/graphicle-mcp.yaml) | `mcp` | Graphicle / MCP Streamable HTTP workflow chaining `tools/list` → `list_projects` (`extract:` `project_id`) → `recall_project` & `query_graph` (`{{project_id}}`) with `want-json` checks and `-auth-bearer-file`. |
+| [`examples/plans/rpc-loadbalancer.yaml`](../examples/plans/rpc-loadbalancer.yaml) | `jsonrpc` | JSON-RPC 2.0 + LB diagnostics workflow against Neon Arcade `/rpc` (`arcade.ping`, `arcade.echo` extracting `X-Served-By` + `result`, `arcade.leaderboard` with `want-json`; `make run-rpc`). |
+| [`examples/plans/websocket-arcade.yaml`](../examples/plans/websocket-arcade.yaml) | `ws` | Stateful WebSocket workflow against Neon Arcade `/ws` (`ws-send`, `ws-expect`, `ws-wait`, `ws-close`, `extract:`, `want-json`; `make run-ws`). |
+| [`examples/plans/sse-telemetry.yaml`](../examples/plans/sse-telemetry.yaml) | `sse` | SSE telemetry stream against Neon Arcade `/events` (`sse-events: 3`, `want-event: score`, `want-body`, `want-json`, automatic `Last-Event-ID` resumption). |
 
 ```bash
-# Terminal 1 — launch Neon Arcade demo target
+# Terminal 1 — launch Neon Arcade demo target (HTTP + /mcp + /mcp/sse + /rpc + /ws + /events)
 make demo
 
-# Terminal 2 — walk the Neon Arcade auth plan with CI gates
-make run-plan
-
-# Or run the forensics showcase with a browser Scout and -review hold
-make run-forensics
+# Terminal 2 — try any bundled workflow
+make run-plan        # HTTP auth plan with CI gates
+make run-forensics   # Forensics plan + browser Scout + -review hold
+make run-mcp         # Auto-discovered MCP benchmark against /mcp
+make run-capacity    # Automated capacity discovery against /mcp
+make run-rpc         # JSON-RPC 2.0 + LB diagnostics against /rpc
+make run-ws          # WebSocket frame-exchange plan against /ws
 ```
 
 ---

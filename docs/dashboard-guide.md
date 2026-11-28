@@ -29,6 +29,11 @@ At startup, Lemmings generates a cryptographically random 256-bit boot token and
 - **Data Integrity Banner:** Automatically alerts in the header whenever `dropped_logs > 0` or `forensics.dropped_queue > 0` under backpressure.
 - **Animated Lemmings Stage:** Up to 160 active visitors drop from the entrance hatch onto the synthwave terrain and visually react to every page (`2xx` hop, `3xx` bounce, `4xx`/check stumble, `5xx` knockback, transport glitch, waiting room queue badge, exit hatch).
 - **Plan Execution Section (`#plan-section`):** Dedicated card section below the stage (shown when `-plan` is active) displaying plan cohort pass rate, passed/failed counts, rogue cohort count, and per-persona progress.
+- **Protocol Badge & Live Capacity / LB / Protocol Panels (v2.1):**
+  - Header protocol badge (`HTTP`, `MCP`, `JSON-RPC`, `WS`, `SSE`, plus `CAPACITY` pill in capacity mode).
+  - **Live Capacity Search Panel (`#capacity-section`):** Streams every `events.CapacityLevel` and `events.CapacityDone` update (capped at 256 levels, preserved on browser refresh via `/api/state`), plotting Concurrency vs. p95 Latency & RPS on a Synthwave canvas (`#chart-capacity`) alongside a live level table and verdict headline.
+  - **Load-Balancer Distribution Panel (`#lb-section`):** Displays live Jain's Fairness Index, Max Skew %, and per-backend share bars, hits, failures, and p95 latency whenever backend attribution is active.
+  - **Protocol Operations Panel (`#proto-section`):** Live per-operation table (Operation, Hits, Failed, P95) plus WebSocket frames sent/received and SSE event badges for non-HTTP runs.
 - **Follow a Lemming:** Click any lemming on the stage (or press `f`) to open the **Lemming Inspector**, showing its sequential `#Number`, name, assigned persona/plan (or rogue mode), browser persona, language, every visited path, status, TTFB, redirect hops, queue wait, exit reason (including `plan-failed`), and direct links to any captured error artifact.
 - **Live Charts & Terrain Map:** Real-time traffic/failure/alive/latency curves, per-terrain ramp grid, busiest paths table, and a rate-limited **Happenings** event feed.
 
@@ -97,8 +102,8 @@ When the swarm finishes:
 | --- | --- | --- |
 | `/` | `GET` | Login page (unauthenticated) or Admin Portal HTML (authenticated). |
 | `/auth` | `POST` | Validates boot token (`application/x-www-form-urlencoded`), sets HMAC session cookie, rate-limited (`429` after 15 failures/min per remote IP from `r.RemoteAddr` ignoring `X-Forwarded-For`, capped at 1024 tracked IPs, plus a 60/min global ceiling). |
-| `/events` | `GET` | Server-Sent Events stream (`frame`, `metrics`, `artifact`, `artifact_review`). |
-| `/metrics` | `GET` | Live JSON counter snapshot (`alive`, `lemmings_started`, `completed`, `failed`, `plan_passed`, `plan_failed`, `rogue_lemmings`, `total_visits`, `asset_requests`, `asset_failed`, `asset_denied_403`, `asset_bytes`, `waiting_room`, `queue_polls`, `bans_429`, `bans_403`, `scout_visits`, `scout_failures`, status classes, drop counters). |
+| `/events` | `GET` | Server-Sent Events stream (`frame`, `metrics`, `artifact`, `artifact_review`, `capacity_level`, `capacity_done`). |
+| `/metrics` | `GET` | Live JSON counter snapshot (`alive`, `lemmings_started`, `completed`, `failed`, `plan_passed`, `plan_failed`, `rogue_lemmings`, `total_visits`, `asset_requests`, `asset_failed`, `asset_denied_403`, `asset_bytes`, `waiting_room`, `queue_polls`, `bans_429`, `bans_403`, `scout_visits`, `scout_failures`, `ws_frames_sent`, `ws_frames_recv`, `sse_events`, status classes, drop counters). |
 | `/replay` | `GET` | Recent ring-buffer event history for cold-join browser tabs. |
 | `/api/state` | `GET` | Complete stage snapshot, feed, metrics, and forensics stats. |
 | `/api/lemming?id=...` | `GET` | Full visit-by-visit life log for one lemming. |

@@ -1,0 +1,83 @@
+# JSON-RPC 2.0 + Load-Balancer diagnostics workflow against Neon Arcade (/rpc).
+#
+# Start Neon Arcade in terminal 1:
+#   make demo
+#   # Or simulate a skewed backend pool:
+#   # go run ./examples/demo -addr 127.0.0.1:8080 -lb-skew 0.65
+#
+# Run in terminal 2 (or via `make run-rpc`):
+#   lemmings \
+#     -hit http://127.0.0.1:8080/rpc \
+#     -protocol jsonrpc \
+#     -plan examples/plans/rpc-loadbalancer.yaml \
+#     -conn-mode fresh \
+#     -lb-header X-Served-By \
+#     -terrain 2 -pack 6 -until 20s -ramp 2s \
+#     -save-to ./reports
+
+name: rpc-loadbalancer
+weight: 1
+stop-on-fail: true
+loop: true
+protocol: jsonrpc
+plan:
+  - name: arcade-ping
+    path: /rpc
+    rpc-method: arcade.ping
+    want-status: 200
+    want-headers:
+      - key: X-Served-By
+        begins-with: arcade-node-
+    want-json:
+      - path: jsonrpc
+        is: "2.0"
+      - path: result.pong
+        is: "true"
+      - path: result.node
+        begins-with: arcade-node-
+
+  - name: arcade-echo
+    path: /rpc
+    rpc-method: arcade.echo
+    rpc-params:
+      game: outrun
+      probe: lb-check
+    want-status: 200
+    want-headers:
+      - key: X-Served-By
+        begins-with: arcade-node-
+    extract:
+      - name: served_by
+        header: X-Served-By
+      - name: echoed_result
+        json: result
+      - name: echoed_game
+        json: result.game
+    want-json:
+      - path: jsonrpc
+        is: "2.0"
+      - path: result.game
+        is: outrun
+      - path: result.probe
+        is: lb-check
+
+  - name: arcade-leaderboard
+    path: /rpc
+    rpc-method: arcade.leaderboard
+    rpc-params:
+      game: "{{echoed_game}}"
+    want-status: 200
+    want-headers:
+      - key: X-Served-By
+        begins-with: arcade-node-
+    want-json:
+      - path: jsonrpc
+        is: "2.0"
+      - path: result.game
+        is: outrun
+      - path: result.node
+        begins-with: arcade-node-
+      - path: result.scores.0.player
+        is: AAA
+      - path: result.scores.0.score
+        is: "999999"
