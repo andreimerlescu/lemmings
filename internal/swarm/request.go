@@ -22,6 +22,7 @@ import (
 
 	"github.com/andreimerlescu/lemmings/v2/internal/discovery"
 	"github.com/andreimerlescu/lemmings/v2/internal/plan"
+	"github.com/andreimerlescu/lemmings/v2/internal/protocol"
 )
 
 const (
@@ -75,6 +76,8 @@ type fetchResponse struct {
 	cookieNames []string
 	hops        []ResponseHop
 	timing      RequestTiming
+	peerAddr    string
+	backend     string
 	retryAfter  time.Duration
 	elapsed     time.Duration
 	finishedAt  time.Time
@@ -87,6 +90,8 @@ func (r *fetchResponse) applyTo(v *Visit) {
 	v.FinalURL = r.finalURL
 	v.CookieNames = r.cookieNames
 	v.Timing = r.timing
+	v.PeerAddr = r.peerAddr
+	v.Backend = r.backend
 	v.RetryAfter = r.retryAfter
 	v.Error = r.err
 }
@@ -213,6 +218,7 @@ func (l *Lemming) fetch(ctx context.Context, rawURL string, step *plan.PlanItem)
 	if len(bodyBytes) > 0 && defaultCT != "" {
 		req.Header.Set("Content-Type", defaultCT)
 	}
+	protocol.ApplyAuthHeaders(req, l.authConfig())
 	if step != nil {
 		for _, h := range step.WithHeaders {
 			if strings.EqualFold(strings.TrimSpace(h.Key), "Host") {
@@ -282,7 +288,8 @@ func (l *Lemming) fetch(ctx context.Context, rawURL string, step *plan.PlanItem)
 		err = fmt.Errorf("do request: %w", err)
 	}
 
-	r.timing = tr.result()
+	r.timing, r.peerAddr = tr.result()
+	r.backend = protocol.ResolveLBBackend(r.headers, l.cfg.LBHeaders, r.peerAddr)
 	r.finishedAt = time.Now()
 	r.elapsed = time.Since(start)
 	r.err = err
@@ -294,6 +301,7 @@ type timingTrace struct {
 	start                       time.Time
 	dnsStart, connStart, tlsBeg time.Time
 	t                           RequestTiming
+	peerAddr                    string
 }
 
 func (tt *timingTrace) trace() *httptrace.ClientTrace {
@@ -319,6 +327,9 @@ func (tt *timingTrace) trace() *httptrace.ClientTrace {
 		GotConn: func(info httptrace.GotConnInfo) {
 			tt.mu.Lock()
 			tt.t.Reused = info.Reused
+			if info.Conn != nil && info.Conn.RemoteAddr() != nil {
+				tt.peerAddr = info.Conn.RemoteAddr().String()
+			}
 			tt.mu.Unlock()
 		},
 		GotFirstResponseByte: func() {
@@ -329,10 +340,10 @@ func (tt *timingTrace) trace() *httptrace.ClientTrace {
 	}
 }
 
-func (tt *timingTrace) result() RequestTiming {
+func (tt *timingTrace) result() (RequestTiming, string) {
 	tt.mu.Lock()
 	defer tt.mu.Unlock()
-	return tt.t
+	return tt.t, tt.peerAddr
 }
 
 // AppendHops appends response hops up to maxHops.

@@ -1,0 +1,444 @@
+package swarm
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/andreimerlescu/lemmings/v2/internal/events"
+	"github.com/andreimerlescu/lemmings/v2/internal/plan"
+	"github.com/andreimerlescu/lemmings/v2/internal/protocol"
+	"github.com/andreimerlescu/lemmings/v2/internal/secrets"
+	"golang.org/x/net/websocket"
+)
+
+func TestNewLemmingTransport_ConnModes(t *testing.T) {
+	trReuse := newLemmingTransport(ConnModeReuse)
+	if trReuse.DisableKeepAlives || !trReuse.ForceAttemptHTTP2 || trReuse.MaxIdleConns <= 0 {
+		t.Errorf("unexpected reuse transport: DisableKeepAlives=%v ForceH2=%v MaxIdleConns=%d",
+			trReuse.DisableKeepAlives, trReuse.ForceAttemptHTTP2, trReuse.MaxIdleConns)
+	}
+
+	trFresh := newLemmingTransport(ConnModeFresh)
+	if !trFresh.DisableKeepAlives || trFresh.ForceAttemptHTTP2 || trFresh.MaxIdleConns != -1 {
+		t.Errorf("unexpected fresh transport: DisableKeepAlives=%v ForceH2=%v MaxIdleConns=%d",
+			trFresh.DisableKeepAlives, trFresh.ForceAttemptHTTP2, trFresh.MaxIdleConns)
+	}
+
+	trHTTP1 := newLemmingTransport(ConnModeHTTP1)
+	if trHTTP1.DisableKeepAlives || trHTTP1.ForceAttemptHTTP2 || trHTTP1.TLSNextProto == nil {
+		t.Errorf("unexpected http1 transport: DisableKeepAlives=%v ForceH2=%v TLSNextProto=%v",
+			trHTTP1.DisableKeepAlives, trHTTP1.ForceAttemptHTTP2, trHTTP1.TLSNextProto)
+	}
+}
+
+func TestJSONRPC_ConnModeFreshVsReuse(t *testing.T) {
+	runMode := func(t *testing.T, mode string) (uniqueRemoteAddrs int, reusedVisits int) {
+		t.Helper()
+		var (
+			mu    sync.Mutex
+			addrs = make(map[string]struct{})
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			addrs[r.RemoteAddr] = struct{}{}
+			mu.Unlock()
+
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Served-By", "rpc-box-1")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"method": req.Method},
+			})
+		}))
+		defer srv.Close()
+
+		sink := &sliceLifeSink{}
+		cfg := DefaultConfig()
+		cfg.Hit = srv.URL + "/rpc"
+		cfg.Protocol = protocol.JSONRPC
+		cfg.RPCMethod = "math.ping"
+		cfg.RPCParams = `{"n":1}`
+		cfg.ConnMode = mode
+		cfg.Terrain = 1
+		cfg.Pack = 1
+		cfg.Limit = 1
+		cfg.MaxPages = 5
+		cfg.Until = 5 * time.Second
+
+		sw, err := New(context.Background(), cfg, Options{LifeSink: sink})
+		if err != nil {
+			t.Fatalf("New(%s): %v", mode, err)
+		}
+		if err := sw.Run(context.Background()); err != nil {
+			t.Fatalf("Run(%s): %v", mode, err)
+		}
+		if got := sw.Metrics().FailedVisits.Load(); got != 0 {
+			t.Fatalf("mode %s had %d failed visits", mode, got)
+		}
+		for _, ll := range sink.snapshot() {
+			for _, v := range ll.Visits {
+				if v.Timing.Reused {
+					reusedVisits++
+				}
+			}
+		}
+		mu.Lock()
+		uniqueRemoteAddrs = len(addrs)
+		mu.Unlock()
+		return uniqueRemoteAddrs, reusedVisits
+	}
+
+	reuseConns, reuseCount := runMode(t, ConnModeReuse)
+	if reuseConns != 1 || reuseCount < 4 {
+		t.Errorf("ConnModeReuse: uniqueConns=%d (want 1), reusedVisits=%d (want >=4)", reuseConns, reuseCount)
+	}
+
+	freshConns, freshCount := runMode(t, ConnModeFresh)
+	if freshConns != 5 || freshCount != 0 {
+		t.Errorf("ConnModeFresh: uniqueConns=%d (want 5), reusedVisits=%d (want 0)", freshConns, freshCount)
+	}
+}
+
+func TestJSONRPC_MultiTarget_RoundRobinStickyAndLBHeader(t *testing.T) {
+	newRPCBackend := func(backendName string, hits *atomic.Int64) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Node-Id", backendName)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  backendName,
+			})
+		}))
+	}
+
+	var hitsA, hitsB atomic.Int64
+	srvA := newRPCBackend("backend-alpha", &hitsA)
+	defer srvA.Close()
+	srvB := newRPCBackend("backend-beta", &hitsB)
+	defer srvB.Close()
+
+	multiHit := srvA.URL + "/rpc, " + srvB.URL + "/rpc"
+
+	t.Run("round-robin balances across backends and tracks LBHeader", func(t *testing.T) {
+		hitsA.Store(0)
+		hitsB.Store(0)
+
+		bus := events.NewBus()
+		evLog := events.NewLog(128)
+		bus.Subscribe(evLog.AsSubscriber())
+		sink := &sliceLifeSink{}
+
+		cfg := DefaultConfig()
+		cfg.Hit = multiHit
+		cfg.TargetStrategy = TargetStrategyRoundRobin
+		cfg.LBHeaders = []string{"X-Node-Id"}
+		cfg.RPCMethod = "math.add"
+		cfg.RPCParams = `[1,2]`
+		cfg.Terrain = 1
+		cfg.Pack = 2
+		cfg.Limit = 2
+		cfg.MaxPages = 4
+		cfg.Until = 5 * time.Second
+
+		sw, err := New(context.Background(), cfg, Options{Bus: bus, LifeSink: sink})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := sw.Run(context.Background()); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+
+		if hitsA.Load() != 4 || hitsB.Load() != 4 {
+			t.Errorf("round-robin hits: A=%d B=%d, want 4 and 4", hitsA.Load(), hitsB.Load())
+		}
+		if sw.Metrics().FailedVisits.Load() != 0 {
+			t.Errorf("FailedVisits = %d, want 0", sw.Metrics().FailedVisits.Load())
+		}
+
+		backendCounts := map[string]int{}
+		for _, ll := range sink.snapshot() {
+			for _, v := range ll.Visits {
+				if v.Protocol != protocol.JSONRPC || v.Operation != "rpc:math.add" {
+					t.Errorf("unexpected visit: proto=%q op=%q", v.Protocol, v.Operation)
+				}
+				if v.PeerAddr == "" {
+					t.Error("expected non-empty PeerAddr")
+				}
+				backendCounts[v.Backend]++
+			}
+		}
+		if backendCounts["backend-alpha"] != 4 || backendCounts["backend-beta"] != 4 {
+			t.Errorf("visit backend counts = %v, want alpha:4 beta:4", backendCounts)
+		}
+
+		evBackends := map[string]int{}
+		for _, ev := range evLog.Snapshot() {
+			if ev.Kind == events.VisitComplete {
+				evBackends[ev.Backend]++
+			}
+		}
+		if evBackends["backend-alpha"] != 4 || evBackends["backend-beta"] != 4 {
+			t.Errorf("event backend counts = %v, want alpha:4 beta:4", evBackends)
+		}
+	})
+
+	t.Run("sticky-lemming pins each lemming to one backend", func(t *testing.T) {
+		hitsA.Store(0)
+		hitsB.Store(0)
+
+		sink := &sliceLifeSink{}
+		cfg := DefaultConfig()
+		cfg.Hit = multiHit
+		cfg.TargetStrategy = TargetStrategyStickyLemming
+		cfg.LBHeaders = []string{"X-Node-Id"}
+		cfg.RPCMethod = "math.add"
+		cfg.Terrain = 1
+		cfg.Pack = 4
+		cfg.Limit = 4
+		cfg.MaxPages = 3
+		cfg.Until = 5 * time.Second
+
+		sw, err := New(context.Background(), cfg, Options{LifeSink: sink})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := sw.Run(context.Background()); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+
+		if hitsA.Load() != 6 || hitsB.Load() != 6 {
+			t.Errorf("sticky-lemming hits: A=%d B=%d, want 6 and 6", hitsA.Load(), hitsB.Load())
+		}
+		for _, ll := range sink.snapshot() {
+			seen := map[string]bool{}
+			for _, v := range ll.Visits {
+				seen[v.Backend] = true
+			}
+			if len(seen) != 1 {
+				t.Errorf("lemming #%d hit multiple backends under sticky-lemming: %v", ll.Identity.Number, seen)
+			}
+			wantBackend := "backend-alpha"
+			if (ll.Identity.Number-1)%2 == 1 {
+				wantBackend = "backend-beta"
+			}
+			if !seen[wantBackend] {
+				t.Errorf("lemming #%d hit %v, want %q", ll.Identity.Number, seen, wantBackend)
+			}
+		}
+	})
+
+	t.Run("random strategy succeeds across multi-target pool", func(t *testing.T) {
+		sink := &sliceLifeSink{}
+		cfg := DefaultConfig()
+		cfg.Hit = multiHit
+		cfg.TargetStrategy = TargetStrategyRandom
+		cfg.LBHeaders = []string{"X-Node-Id"}
+		cfg.RPCMethod = "math.add"
+		cfg.Terrain = 1
+		cfg.Pack = 2
+		cfg.Limit = 2
+		cfg.MaxPages = 8
+		cfg.Until = 5 * time.Second
+
+		sw, err := New(context.Background(), cfg, Options{LifeSink: sink})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := sw.Run(context.Background()); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if sw.Metrics().TotalVisits.Load() != 16 || sw.Metrics().FailedVisits.Load() != 0 {
+			t.Errorf("TotalVisits=%d FailedVisits=%d", sw.Metrics().TotalVisits.Load(), sw.Metrics().FailedVisits.Load())
+		}
+	})
+}
+
+func TestHTTP_AuthHeadersStepOverrideAndLBBackend(t *testing.T) {
+	var seenAuth, seenCustom, seenOverride atomic.Value
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/global":
+			seenAuth.Store(r.Header.Get("Authorization"))
+			seenCustom.Store(r.Header.Get("X-Tenant"))
+			w.Header().Set("X-Backend-Node", "http-edge-9")
+			w.Header().Set("Content-Type", "text/plain")
+			fmt.Fprint(w, "ok-global")
+		case "/override":
+			seenOverride.Store(r.Header.Get("X-Tenant"))
+			// No LB header -> must fall back to PeerAddr!
+			w.Header().Set("Content-Type", "text/plain")
+			fmt.Fprint(w, "ok-override")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	yamlDoc := `
+name: auth-lb
+plan:
+  - name: global
+    path: /global
+  - name: override
+    path: /override
+    with-headers:
+      - key: X-Tenant
+        value: tenant-override
+`
+	plans, err := plan.ParsePlanYAML(strings.NewReader(yamlDoc), "auth", srv.URL, 10)
+	if err != nil {
+		t.Fatalf("ParsePlanYAML: %v", err)
+	}
+	suite, err := plan.NewSuite(plans)
+	if err != nil {
+		t.Fatalf("NewSuite: %v", err)
+	}
+
+	sink := &sliceLifeSink{}
+	cfg := DefaultConfig()
+	cfg.Hit = srv.URL + "/global"
+	cfg.Terrain = 1
+	cfg.Pack = 1
+	cfg.Limit = 1
+	cfg.Until = 5 * time.Second
+	cfg.Plan = suite
+	cfg.RogueRate = 0
+	cfg.AuthBearer = secrets.New("fake-http-bearer-val")
+	cfg.ExtraHeaders = []secrets.Header{{Key: "X-Tenant", Value: secrets.New("tenant-global")}}
+	cfg.LBHeaders = []string{"X-Backend-Node"}
+
+	sw, err := New(context.Background(), cfg, Options{LifeSink: sink})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := sw.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if got, _ := seenAuth.Load().(string); got != "Bearer fake-http-bearer-val" {
+		t.Errorf("Authorization = %q, want Bearer fake-http-bearer-val", got)
+	}
+	if got, _ := seenCustom.Load().(string); got != "tenant-global" {
+		t.Errorf("X-Tenant on /global = %q, want tenant-global", got)
+	}
+	if got, _ := seenOverride.Load().(string); got != "tenant-override" {
+		t.Errorf("X-Tenant on /override = %q, want tenant-override", got)
+	}
+
+	logs := sink.snapshot()
+	if len(logs) != 1 || len(logs[0].Visits) != 2 {
+		t.Fatalf("unexpected logs: %+v", logs)
+	}
+	v1, v2 := logs[0].Visits[0], logs[0].Visits[1]
+	if v1.Backend != "http-edge-9" || v1.PeerAddr == "" {
+		t.Errorf("v1 Backend=%q PeerAddr=%q, want http-edge-9 + non-empty PeerAddr", v1.Backend, v1.PeerAddr)
+	}
+	if v2.PeerAddr == "" || v2.Backend != v2.PeerAddr {
+		t.Errorf("v2 without LB header: Backend=%q PeerAddr=%q, want Backend==PeerAddr", v2.Backend, v2.PeerAddr)
+	}
+}
+
+func TestJSONRPC_OverWebSocket_Persistent(t *testing.T) {
+	var handshakes atomic.Int64
+
+	wsServer := websocket.Server{
+		Handshake: func(cfg *websocket.Config, req *http.Request) error {
+			if cfg.Header == nil {
+				cfg.Header = make(http.Header)
+			}
+			cfg.Header.Set("X-Served-By", "ws-rpc-1")
+			return nil
+		},
+		Handler: func(conn *websocket.Conn) {
+			handshakes.Add(1)
+			defer conn.Close()
+			for {
+				var raw string
+				if err := websocket.Message.Receive(conn, &raw); err != nil {
+					return
+				}
+				var req struct {
+					ID     json.RawMessage `json:"id"`
+					Method string          `json:"method"`
+				}
+				if err := json.Unmarshal([]byte(raw), &req); err != nil {
+					return
+				}
+				resp, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"pong": req.Method},
+				})
+				if err := websocket.Message.Send(conn, string(resp)); err != nil {
+					return
+				}
+			}
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Served-By", "ws-rpc-1")
+		wsServer.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/rpc"
+	cfg := DefaultConfig()
+	cfg.Hit = wsURL
+	cfg.RPCMethod = "eth_blockNumber"
+	cfg.Terrain = 1
+	cfg.Pack = 2
+	cfg.Limit = 2
+	cfg.MaxPages = 3
+	cfg.Until = 5 * time.Second
+
+	sw, err := New(context.Background(), cfg, Options{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if sw.Config().Protocol != protocol.JSONRPC {
+		t.Fatalf("Protocol = %q, want jsonrpc", sw.Config().Protocol)
+	}
+	if err := sw.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if got := handshakes.Load(); got != 2 {
+		t.Errorf("WS handshakes = %d, want 2 (persistent per lemming)", got)
+	}
+	if got := sw.Metrics().TotalVisits.Load(); got != 6 {
+		t.Errorf("TotalVisits = %d, want 6", got)
+	}
+	if got := sw.Metrics().FailedVisits.Load(); got != 0 {
+		t.Errorf("FailedVisits = %d, want 0", got)
+	}
+	if got := sw.Metrics().WSFramesSent.Load(); got != 6 || sw.Metrics().WSFramesRecv.Load() != 6 {
+		t.Errorf("WSFramesSent=%d WSFramesRecv=%d, want 6 and 6",
+			sw.Metrics().WSFramesSent.Load(), sw.Metrics().WSFramesRecv.Load())
+	}
+}

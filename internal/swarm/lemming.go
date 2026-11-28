@@ -18,12 +18,14 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/andreimerlescu/lemmings/v2/internal/discovery"
 	"github.com/andreimerlescu/lemmings/v2/internal/events"
 	"github.com/andreimerlescu/lemmings/v2/internal/forensics"
 	"github.com/andreimerlescu/lemmings/v2/internal/plan"
+	"github.com/andreimerlescu/lemmings/v2/internal/protocol"
 )
 
 var userAgents = []string{
@@ -216,6 +218,14 @@ type Visit struct {
 	ConcertAdmit  bool
 	RoomTicket    bool
 	Banned        bool
+	Protocol      string
+	Operation     string
+	PeerAddr      string
+	Backend       string
+	FramesSent    int64
+	FramesRecv    int64
+	SSEEvents     int64
+	TTFE          time.Duration
 }
 
 // EffectiveLatency returns server Latency, falling back to Duration when unset.
@@ -234,6 +244,9 @@ func FailedVisit(v *Visit) bool {
 		return false
 	case v.Failed:
 		return true
+	}
+	if v.Protocol != "" && v.Protocol != protocol.HTTP {
+		return len(v.Page.Checks) == 0 && (v.Error != nil || v.StatusCode >= 400)
 	}
 	return len(v.Page.Checks) == 0 && (v.Error != nil || v.StatusCode < 200 || v.StatusCode >= 400)
 }
@@ -258,7 +271,10 @@ func WhyFailed(v *Visit) string {
 		}
 	}
 	if FailedVisit(v) {
-		return fmt.Sprintf("status %d", v.StatusCode)
+		if v.StatusCode > 0 {
+			return fmt.Sprintf("status %d", v.StatusCode)
+		}
+		return "visit failed"
 	}
 	return ""
 }
@@ -330,6 +346,19 @@ type Lemming struct {
 	trail      []string
 	step       int
 	assetCache map[string]bool
+
+	// Multi-target and multi-protocol single-owner state (owned exclusively by
+	// the Lemming.Run goroutine and closed in defer l.closeClients()).
+	targetCounter  *atomic.Int64
+	localTargetSeq int64
+	vars           *plan.VarStore
+	mcpClient      *protocol.MCPClient
+	mcpTarget      string
+	wsClient       *protocol.WSClient
+	wsTarget       string
+	rpcWSClient    *protocol.JSONRPCClient
+	sseClient      *protocol.SSEClient
+	lastEventID    string
 }
 
 // NewLemming constructs a Lemming. client carries the lemming's private cookie jar
@@ -366,13 +395,18 @@ func NewLemming(
 		forensics:  coord,
 		rng:        rand.New(rand.NewSource(seed)),
 		assetCache: make(map[string]bool),
+		vars:       plan.NewVarStore(),
 	}
 	l.identity.UserAgent = userAgents[l.rng.Intn(len(userAgents))]
 	l.identity.Language = acceptLanguages[l.rng.Intn(len(acceptLanguages))]
 	if cfg.Plan != nil && len(cfg.Plan.Plans) > 0 {
 		rogueRate := cfg.RogueRate
 		if rogueRate < 0 {
-			rogueRate = 0.05
+			if cfg.IsNonHTTP() || cfg.Plan.HasNonHTTP() {
+				rogueRate = 0
+			} else {
+				rogueRate = 0.05
+			}
 		}
 		if IsRogueLemming(number, rogueRate) {
 			l.identity.Role = RoleRogue
@@ -396,6 +430,7 @@ func (l *Lemming) Identity() Identity { return l.identity }
 func (l *Lemming) Run(parent context.Context) LifeLog {
 	ctx, cancel := context.WithTimeout(parent, l.cfg.Until)
 	defer cancel()
+	defer l.closeClients()
 
 	stepsTotal := 0
 	if l.assignedPlan != nil {
@@ -516,8 +551,8 @@ func (l *Lemming) finalCookieNames() []string {
 	if cookieJar == nil {
 		return nil
 	}
-	hitURL, err := url.Parse(l.cfg.Hit)
-	if err != nil || hitURL.Scheme == "" || hitURL.Host == "" {
+	hitURL, err := url.Parse(l.firstTarget())
+	if err != nil || (hitURL.Scheme != "http" && hitURL.Scheme != "https") || hitURL.Host == "" {
 		return nil
 	}
 	cookies := cookieJar.Cookies(hitURL)
@@ -578,12 +613,18 @@ func (l *Lemming) submitForensics(ll *LifeLog, v *Visit, step *plan.PlanItem, bo
 		origin = l.pool.Origin
 	}
 	if origin == "" {
-		origin, _ = discovery.ParseOrigin(l.cfg.Hit)
+		origin, _ = discovery.ParseEndpointOrigin(targetURL)
+	}
+	if origin == "" {
+		origin, _ = discovery.ParseEndpointOrigin(l.firstTarget())
 	}
 
 	var skipBrowserReplay bool
 	var skipBrowserReason string
 	switch {
+	case v.Protocol != "" && v.Protocol != protocol.HTTP:
+		skipBrowserReplay = true
+		skipBrowserReason = fmt.Sprintf("CDP replay skipped for %s protocol; captured HTTP-only forensics", v.Protocol)
 	case v.Method != "" && v.Method != http.MethodGet:
 		skipBrowserReplay = true
 		skipBrowserReason = "CDP replay skipped for non-GET request; captured HTTP-only forensics"
@@ -648,14 +689,22 @@ func (l *Lemming) next(visited int64) (string, *plan.PlanItem, int, bool) {
 		step := &p.Items[l.step]
 		stepIdx := l.step + 1
 		l.step++
-		return discovery.ResolveURL(l.cfg.Hit, step.Path), step, stepIdx, true
+		proto := l.effectiveProtocol(step)
+		return l.selectBaseTargetForProtocol(proto), step, stepIdx, true
+	}
+	if l.cfg.IsNonHTTP() {
+		return l.selectBaseTargetForProtocol(l.effectiveProtocol(nil)), nil, 0, true
 	}
 	if l.cfg.Navigation == plan.NavigationLinks {
 		if visited == 0 {
-			return l.cfg.Hit, nil, 0, true
+			return l.pickTarget(), nil, 0, true
 		}
 		if len(l.links) > 0 {
-			return l.links[l.rng.Intn(len(l.links))], nil, 0, true
+			link := l.links[l.rng.Intn(len(l.links))]
+			if len(l.targets()) > 1 {
+				return retargetURL(link, l.pickTarget(), l.firstTarget()), nil, 0, true
+			}
+			return link, nil, 0, true
 		}
 	}
 	return l.pickURL(), nil, 0, true
@@ -715,12 +764,18 @@ func (l *Lemming) remember(ll *LifeLog, v *Visit, links []string) {
 			PlanName:      v.PlanName,
 			StepIndex:     v.StepIndex,
 			Role:          v.Role,
+			Protocol:      v.Protocol,
+			Operation:     v.Operation,
+			Backend:       v.Backend,
+			FramesSent:    v.FramesSent,
+			FramesRecv:    v.FramesRecv,
+			SSEEvents:     v.SSEEvents,
 			Payload:       v,
 			Err:           v.Error,
 		})
 	}
 
-	if !v.Cancelled && v.FinalURL != "" {
+	if !v.Cancelled && v.FinalURL != "" && (v.Protocol == "" || v.Protocol == protocol.HTTP) {
 		l.referrer = v.FinalURL
 		l.links = links
 	}
@@ -755,6 +810,35 @@ func (l *Lemming) hit(ctx context.Context, targetURL string, step *plan.PlanItem
 }
 
 func (l *Lemming) hitStep(ctx context.Context, targetURL string, step *plan.PlanItem, stepIdx int) (Visit, []string, []byte, http.Header, string) {
+	proto := l.effectiveProtocol(step)
+	if step != nil {
+		interpStep, err := l.interpolateStep(step)
+		if err != nil {
+			return l.failedPreFlightVisit(proto, targetURL, step, stepIdx, "var-interpolate", "interpolate", err), nil, nil, nil, ""
+		}
+		resolved, err := resolveStepTargetURL(targetURL, interpStep.Path, proto)
+		if err != nil {
+			return l.failedPreFlightVisit(proto, discovery.SafeURL(targetURL), interpStep, stepIdx, ErrorKind(err), "origin", err), nil, nil, nil, ""
+		}
+		targetURL = resolved
+		step = interpStep
+	}
+
+	switch proto {
+	case protocol.MCP:
+		return l.hitMCP(ctx, targetURL, step, stepIdx)
+	case protocol.JSONRPC:
+		return l.hitJSONRPC(ctx, targetURL, step, stepIdx)
+	case protocol.WS:
+		return l.hitWS(ctx, targetURL, step, stepIdx)
+	case protocol.SSE:
+		return l.hitSSE(ctx, targetURL, step, stepIdx)
+	default:
+		return l.hitHTTP(ctx, targetURL, step, stepIdx)
+	}
+}
+
+func (l *Lemming) hitHTTP(ctx context.Context, targetURL string, step *plan.PlanItem, stepIdx int) (Visit, []string, []byte, http.Header, string) {
 	expected := ""
 	if l.pool != nil {
 		expected = l.pool.Checksums[targetURL]
@@ -767,6 +851,8 @@ func (l *Lemming) hitStep(ctx context.Context, targetURL string, step *plan.Plan
 		LemmingID:     l.identity.ID,
 		LemmingNumber: l.identity.Number,
 		Method:        method,
+		Protocol:      protocol.HTTP,
+		Operation:     method + " " + discovery.PathOf(targetURL),
 		PlanName:      l.identity.PlanName,
 		StepIndex:     stepIdx,
 		Role:          l.identity.Role,
@@ -852,6 +938,7 @@ func (l *Lemming) hitStep(ctx context.Context, targetURL string, step *plan.Plan
 			Cookies:     activeCookies,
 			Step:        step,
 			Base:        finalURL,
+			Protocol:    protocol.HTTP,
 		})
 		links = filterSiteLinks(links)
 		visit.Page.LinkCount = len(links)
@@ -861,6 +948,12 @@ func (l *Lemming) hitStep(ctx context.Context, targetURL string, step *plan.Plan
 				Passed: visit.Expected != "" && visit.Match,
 				Detail: "body must match the index-time checksum (-strict-checksum)",
 			})
+		}
+		if step != nil && len(step.Extract) > 0 {
+			if l.vars == nil {
+				l.vars = plan.NewVarStore()
+			}
+			visit.Page.Checks = append(visit.Page.Checks, l.vars.Extract(step.Extract, headers, body)...)
 		}
 	}
 	visit.Failed = !visit.Cancelled && (visit.Failed || visit.Error != nil || visit.Page.FailedChecks() > 0)
@@ -1104,6 +1197,7 @@ func (l *Lemming) pollQueueStatus(ctx context.Context, pollURL string) ([]byte, 
 	req.Header.Set("User-Agent", l.identity.UserAgent)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Accept-Language", l.identity.Language)
+	protocol.ApplyAuthHeaders(req, l.authConfig())
 
 	client := *l.client
 	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
@@ -1275,6 +1369,7 @@ func (l *Lemming) fetchAsset(
 	if pageURL != "" {
 		req.Header.Set("Referer", discovery.SafeURL(pageURL))
 	}
+	protocol.ApplyAuthHeaders(req, l.authConfig())
 
 	client := *l.client
 	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
@@ -1450,17 +1545,20 @@ func (l *Lemming) emitQueuePoll(pollURL string, status, position, polls int, dur
 
 func (l *Lemming) pickURL() string {
 	if l.pool == nil || len(l.pool.URLs) == 0 {
-		return l.cfg.Hit
+		return l.pickTarget()
 	}
 	n := len(l.pool.URLs)
 	off := l.rng.Intn(n)
 	for i := range n {
 		candidate := l.pool.URLs[(off+i)%n]
 		if !isConcertInternalURL(candidate) {
+			if len(l.targets()) > 1 {
+				return retargetURL(candidate, l.pickTarget(), l.firstTarget())
+			}
 			return candidate
 		}
 	}
-	return l.cfg.Hit
+	return l.pickTarget()
 }
 
 // DetectWaitingRoomResponse inspects an HTTP response for Concert and legacy
