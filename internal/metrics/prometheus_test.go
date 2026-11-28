@@ -4,11 +4,14 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/andreimerlescu/lemmings/v2/internal/events"
 	"github.com/andreimerlescu/lemmings/v2/internal/swarm"
@@ -263,5 +266,509 @@ func TestPrometheusObserver_PlanAndRogueCohortMetrics(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing expected metric %q\nfull metrics:\n%s", want, text)
 		}
+	}
+}
+
+func scrapeMetrics(t *testing.T, addr string) string {
+	t.Helper()
+	resp, err := http.Get(fmt.Sprintf("http://%s/metrics", addr))
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /metrics body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200", resp.StatusCode)
+	}
+	return string(body)
+}
+
+func gatherLabelCounts(t *testing.T, obs *PrometheusObserver, metricName, labelName string) (map[string]float64, float64) {
+	t.Helper()
+	families, err := obs.Registry().Gather()
+	if err != nil {
+		t.Fatalf("Registry().Gather(): %v", err)
+	}
+	for _, mf := range families {
+		if mf.GetName() != metricName {
+			continue
+		}
+		counts := make(map[string]float64)
+		var total float64
+		for _, m := range mf.GetMetric() {
+			var labelVal string
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == labelName {
+					labelVal = lp.GetValue()
+					break
+				}
+			}
+			if !utf8.ValidString(labelVal) {
+				t.Errorf("%s label %q is not valid UTF-8: %q", metricName, labelName, labelVal)
+			}
+			if len(labelVal) > maxLabelBytes {
+				t.Errorf("%s label %q exceeds %d bytes: len=%d", metricName, labelName, maxLabelBytes, len(labelVal))
+			}
+			v := m.GetCounter().GetValue()
+			counts[labelVal] += v
+			total += v
+		}
+		return counts, total
+	}
+	t.Fatalf("metric family %q not found in registry", metricName)
+	return nil, 0
+}
+
+func gatherGaugeValue(t *testing.T, obs *PrometheusObserver, metricName string) float64 {
+	t.Helper()
+	families, err := obs.Registry().Gather()
+	if err != nil {
+		t.Fatalf("Registry().Gather(): %v", err)
+	}
+	for _, mf := range families {
+		if mf.GetName() == metricName {
+			metrics := mf.GetMetric()
+			if len(metrics) == 0 {
+				t.Fatalf("metric family %q has no samples", metricName)
+			}
+			return metrics[0].GetGauge().GetValue()
+		}
+	}
+	t.Fatalf("metric family %q not found in registry", metricName)
+	return 0
+}
+
+func gatherCounterValue(t *testing.T, obs *PrometheusObserver, metricName string) float64 {
+	t.Helper()
+	families, err := obs.Registry().Gather()
+	if err != nil {
+		t.Fatalf("Registry().Gather(): %v", err)
+	}
+	for _, mf := range families {
+		if mf.GetName() == metricName {
+			metrics := mf.GetMetric()
+			if len(metrics) == 0 {
+				t.Fatalf("metric family %q has no samples", metricName)
+			}
+			return metrics[0].GetCounter().GetValue()
+		}
+	}
+	t.Fatalf("metric family %q not found in registry", metricName)
+	return 0
+}
+
+func TestPrometheusObserver_V21CapacityProtocolStreamingAndLBMetrics(t *testing.T) {
+	bus := events.NewBus()
+	defer bus.Close()
+
+	obs := NewPrometheusObserver(swarm.Config{
+		MetricsPort:     0,
+		MetricsURLLabel: "none",
+	})
+	if err := obs.Attach(context.Background(), bus); err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	t.Cleanup(func() { _ = obs.Detach() })
+
+	// Capacity mode progression: second CapacityLevel must overwrite first; CapacityDone sets confirmed max.
+	bus.Emit(events.Event{
+		Kind:        events.CapacityLevel,
+		Concurrency: 25,
+		P95:         120 * time.Millisecond,
+		RPS:         150.5,
+		LevelPassed: true,
+		LevelPhase:  "ramp",
+	})
+	bus.Emit(events.Event{
+		Kind:        events.CapacityLevel,
+		Concurrency: 50,
+		P95:         250 * time.Millisecond,
+		RPS:         312.25,
+		LevelPassed: false,
+		LevelPhase:  "bisect",
+	})
+	bus.Emit(events.Event{
+		Kind:        events.CapacityDone,
+		Concurrency: 40,
+	})
+
+	// Allowlisted protocols across ok, failed, cancelled outcomes, plus normalization and fallback to "other".
+	bus.Emit(events.Event{
+		Kind:       events.VisitComplete,
+		StatusCode: 200,
+		Protocol:   "http",
+		Operation:  "GET /api/items",
+		Backend:    "edge-a",
+	})
+	bus.Emit(events.Event{
+		Kind:       events.VisitComplete,
+		StatusCode: 200,
+		Protocol:   " MCP ",
+		Operation:  "tools/call:search",
+		Backend:    "edge-b",
+	})
+	bus.Emit(events.Event{
+		Kind:       events.VisitError,
+		StatusCode: 502,
+		Failed:     true,
+		Protocol:   "jsonrpc",
+		Operation:  "rpc:eth_blockNumber",
+		Backend:    "edge-a",
+	})
+	bus.Emit(events.Event{
+		Kind:       events.VisitComplete,
+		StatusCode: 101,
+		Protocol:   "ws",
+		Operation:  "ws:/stream",
+		Backend:    "ws-1",
+		FramesSent: 3,
+		FramesRecv: 5,
+	})
+	// Cancelled WS visit: must record protocol outcome="cancelled", frames, backend, and cancelled_visits,
+	// without incrementing failed_visits or visits status class.
+	bus.Emit(events.Event{
+		Kind:       events.VisitError,
+		StatusCode: 500,
+		Failed:     true,
+		Cancelled:  true,
+		Protocol:   "ws",
+		Operation:  "ws:/stream",
+		Backend:    "ws-1",
+		FramesSent: 2,
+		FramesRecv: 1,
+	})
+	bus.Emit(events.Event{
+		Kind:       events.VisitComplete,
+		StatusCode: 200,
+		Protocol:   "sse",
+		Operation:  "sse:/events",
+		Backend:    "sse-1",
+		SSEEvents:  7,
+	})
+	bus.Emit(events.Event{
+		Kind:      events.VisitError,
+		Cancelled: true,
+		Protocol:  "sse",
+		Operation: "sse:/events",
+		SSEEvents: 4,
+	})
+	// Unallowlisted protocol -> "other"; empty protocol with operation -> "other"; empty operation -> "unknown".
+	bus.Emit(events.Event{
+		Kind:       events.VisitComplete,
+		StatusCode: 200,
+		Protocol:   "grpc-untrusted-label",
+		Operation:  "CheckHealth",
+	})
+	bus.Emit(events.Event{
+		Kind:       events.VisitComplete,
+		StatusCode: 200,
+		Protocol:   "",
+		Operation:  "custom-op",
+	})
+	bus.Emit(events.Event{
+		Kind:       events.VisitComplete,
+		StatusCode: 200,
+		Protocol:   "mcp",
+		Operation:  "",
+	})
+	// Plain HTTP visit without Protocol or Operation, with zero/negative frame & SSE counts:
+	// must NOT emit protocol_operations or add negative frames/SSE or empty backend.
+	bus.Emit(events.Event{
+		Kind:       events.VisitComplete,
+		StatusCode: 200,
+		FramesSent: -5,
+		FramesRecv: 0,
+		SSEEvents:  -2,
+		Backend:    "   ",
+	})
+
+	text := scrapeMetrics(t, obs.Addr())
+	for _, want := range []string{
+		`lemmings_capacity_current_concurrency 50`,
+		`lemmings_capacity_confirmed_max 40`,
+		`lemmings_capacity_level_p95_seconds 0.25`,
+		`lemmings_capacity_level_rps 312.25`,
+		`lemmings_protocol_operations_total{operation="GET /api/items",outcome="ok",protocol="http"} 1`,
+		`lemmings_protocol_operations_total{operation="tools/call:search",outcome="ok",protocol="mcp"} 1`,
+		`lemmings_protocol_operations_total{operation="rpc:eth_blockNumber",outcome="failed",protocol="jsonrpc"} 1`,
+		`lemmings_protocol_operations_total{operation="ws:/stream",outcome="ok",protocol="ws"} 1`,
+		`lemmings_protocol_operations_total{operation="ws:/stream",outcome="cancelled",protocol="ws"} 1`,
+		`lemmings_protocol_operations_total{operation="sse:/events",outcome="ok",protocol="sse"} 1`,
+		`lemmings_protocol_operations_total{operation="sse:/events",outcome="cancelled",protocol="sse"} 1`,
+		`lemmings_protocol_operations_total{operation="CheckHealth",outcome="ok",protocol="other"} 1`,
+		`lemmings_protocol_operations_total{operation="custom-op",outcome="ok",protocol="other"} 1`,
+		`lemmings_protocol_operations_total{operation="unknown",outcome="ok",protocol="mcp"} 1`,
+		`lemmings_ws_frames_total{direction="sent"} 5`,
+		`lemmings_ws_frames_total{direction="recv"} 6`,
+		`lemmings_sse_events_total 11`,
+		`lemmings_lb_backend_requests_total{backend="edge-a"} 2`,
+		`lemmings_lb_backend_requests_total{backend="edge-b"} 1`,
+		`lemmings_lb_backend_requests_total{backend="ws-1"} 2`,
+		`lemmings_lb_backend_requests_total{backend="sse-1"} 1`,
+		`lemmings_cancelled_visits_total 2`,
+		`lemmings_failed_visits_total 1`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing expected metric line %q\nfull metrics:\n%s", want, text)
+		}
+	}
+
+	for _, forbidden := range []string{
+		`grpc-untrusted-label`,
+		`backend=""`,
+		`backend="   "`,
+	} {
+		if strings.Contains(text, forbidden) {
+			t.Errorf("forbidden label %q appeared in /metrics output", forbidden)
+		}
+	}
+
+	// Negative / NaN capacity values clamp cleanly to 0 rather than producing negative/NaN gauges.
+	bus.Emit(events.Event{
+		Kind:        events.CapacityLevel,
+		Concurrency: -10,
+		P95:         -5 * time.Millisecond,
+		RPS:         math.NaN(),
+	})
+	bus.Emit(events.Event{
+		Kind:        events.CapacityDone,
+		Concurrency: -1,
+	})
+	textAfterClamp := scrapeMetrics(t, obs.Addr())
+	for _, want := range []string{
+		`lemmings_capacity_current_concurrency 0`,
+		`lemmings_capacity_confirmed_max 0`,
+		`lemmings_capacity_level_p95_seconds 0`,
+		`lemmings_capacity_level_rps 0`,
+	} {
+		if !strings.Contains(textAfterClamp, want) {
+			t.Errorf("clamped capacity metric %q missing\nfull metrics:\n%s", want, textAfterClamp)
+		}
+	}
+
+	// Detach must stop subsequent bus events from mutating metrics; double Detach is idempotent.
+	if err := obs.Detach(); err != nil {
+		t.Fatalf("Detach: %v", err)
+	}
+	if err := obs.Detach(); err != nil {
+		t.Fatalf("second Detach: %v", err)
+	}
+	bus.Emit(events.Event{Kind: events.CapacityDone, Concurrency: 999})
+	if got := gatherGaugeValue(t, obs, "lemmings_capacity_confirmed_max"); got != 0 {
+		t.Errorf("CapacityDone after Detach mutated gauge: got %v, want 0", got)
+	}
+}
+
+func TestPrometheusObserver_V21CardinalityCapsSequentialAndHostileLabels(t *testing.T) {
+	bus := events.NewBus()
+	defer bus.Close()
+
+	obs := NewPrometheusObserver(swarm.Config{
+		MetricsPort:     0,
+		MetricsURLLabel: "none",
+	})
+	if err := obs.Attach(context.Background(), bus); err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	t.Cleanup(func() { _ = obs.Detach() })
+
+	// Explicit "[other]" must not consume a cardinality slot.
+	bus.Emit(events.Event{Kind: events.VisitComplete, Protocol: "mcp", Operation: overflowLabel, Backend: overflowLabel})
+
+	// Emit exactly 256 unique operations, then 10 overflow operations, then repeat op-0.
+	const overflowOps = 10
+	for i := range maxOperationLabelCardinality + overflowOps {
+		bus.Emit(events.Event{
+			Kind:      events.VisitComplete,
+			Protocol:  "mcp",
+			Operation: fmt.Sprintf("op-%03d", i),
+		})
+	}
+	bus.Emit(events.Event{Kind: events.VisitComplete, Protocol: "mcp", Operation: "op-000"})
+
+	// Emit exactly 128 unique backends, then 12 overflow backends, then repeat backend-0.
+	const overflowBackends = 12
+	for i := range maxBackendLabelCardinality + overflowBackends {
+		bus.Emit(events.Event{
+			Kind:    events.VisitComplete,
+			Backend: fmt.Sprintf("backend-%03d", i),
+		})
+	}
+	bus.Emit(events.Event{Kind: events.VisitComplete, Backend: "backend-000"})
+
+	// Hostile labels: invalid UTF-8 and oversized (>256 byte) strings must not panic and stay capped.
+	bus.Emit(events.Event{
+		Kind:      events.VisitComplete,
+		Protocol:  "ws",
+		Operation: string([]byte{0xff, 0xfe}) + strings.Repeat("x", 400),
+		Backend:   string([]byte{0xff, 0xfe}) + strings.Repeat("y", 400),
+	})
+
+	uniqueOps, totalOpCount := gatherLabelCounts(t, obs, "lemmings_protocol_operations_total", "operation")
+	// 256 distinct named ops + "[other]" = 257 label values total.
+	if got, want := len(uniqueOps), maxOperationLabelCardinality+1; got != want {
+		t.Errorf("unique operation labels = %d, want %d (256 + %q)", got, want, overflowLabel)
+	}
+	if got, want := uniqueOps["op-000"], float64(2); got != want {
+		t.Errorf("op-000 count = %v, want %v (existing op must stay tracked after cap)", got, want)
+	}
+	if _, exists := uniqueOps["op-256"]; exists {
+		t.Errorf("overflow operation op-256 must not appear as its own label")
+	}
+	// Overflow bucket: 1 explicit "[other]" + 10 overflow ops + 1 hostile label = 12.
+	if got, want := uniqueOps[overflowLabel], float64(1+overflowOps+1); got != want {
+		t.Errorf("operation %q count = %v, want %v", overflowLabel, got, want)
+	}
+	if got, want := totalOpCount, float64(1+maxOperationLabelCardinality+overflowOps+1+1); got != want {
+		t.Errorf("total protocol operation count = %v, want %v", got, want)
+	}
+
+	uniqueBackends, totalBackendCount := gatherLabelCounts(t, obs, "lemmings_lb_backend_requests_total", "backend")
+	// 128 distinct named backends + "[other]" = 129 label values total.
+	if got, want := len(uniqueBackends), maxBackendLabelCardinality+1; got != want {
+		t.Errorf("unique backend labels = %d, want %d (128 + %q)", got, want, overflowLabel)
+	}
+	if got, want := uniqueBackends["backend-000"], float64(2); got != want {
+		t.Errorf("backend-000 count = %v, want %v (existing backend must stay tracked after cap)", got, want)
+	}
+	if _, exists := uniqueBackends["backend-128"]; exists {
+		t.Errorf("overflow backend backend-128 must not appear as its own label")
+	}
+	// Overflow bucket: 1 explicit "[other]" + 12 overflow backends + 1 hostile label = 14.
+	if got, want := uniqueBackends[overflowLabel], float64(1+overflowBackends+1); got != want {
+		t.Errorf("backend %q count = %v, want %v", overflowLabel, got, want)
+	}
+	if got, want := totalBackendCount, float64(1+maxBackendLabelCardinality+overflowBackends+1+1); got != want {
+		t.Errorf("total backend request count = %v, want %v", got, want)
+	}
+}
+
+func TestPrometheusObserver_V21ConcurrentCardinalityAndScrapeRace(t *testing.T) {
+	bus := events.NewBus()
+	defer bus.Close()
+
+	obs := NewPrometheusObserver(swarm.Config{
+		MetricsPort:     0,
+		MetricsURLLabel: "path",
+	})
+	if err := obs.Attach(context.Background(), bus); err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	t.Cleanup(func() { _ = obs.Detach() })
+
+	const (
+		workers       = 16
+		opsPerWorker  = 25 // 400 unique operations > 256 cap
+		bePerWorker   = 12 // 192 unique backends > 128 cap
+		totalEmitOps  = workers * opsPerWorker
+		totalEmitBack = workers * bePerWorker
+	)
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+
+	// Concurrent event producers saturating operation, backend, WS, SSE, and capacity metrics.
+	for w := range workers {
+		wg.Go(func() {
+			<-start
+			for i := range opsPerWorker {
+				op := fmt.Sprintf("worker-%02d-op-%02d", w, i)
+				backend := ""
+				if i < bePerWorker {
+					backend = fmt.Sprintf("worker-%02d-be-%02d", w, i)
+				}
+				bus.Emit(events.Event{
+					Kind:       events.VisitComplete,
+					URL:        fmt.Sprintf("http://127.0.0.1/w/%d/%d", w, i),
+					StatusCode: 200,
+					Duration:   time.Millisecond,
+					Protocol:   "mcp",
+					Operation:  op,
+					Backend:    backend,
+					FramesSent: 1,
+					FramesRecv: 2,
+					SSEEvents:  3,
+				})
+			}
+			bus.Emit(events.Event{
+				Kind:        events.CapacityLevel,
+				Concurrency: (w + 1) * 10,
+				P95:         time.Duration(w+1) * 10 * time.Millisecond,
+				RPS:         float64((w + 1) * 20),
+			})
+			bus.Emit(events.Event{
+				Kind:        events.CapacityDone,
+				Concurrency: (w + 1) * 5,
+			})
+		})
+	}
+
+	// Concurrent registry gathers and HTTP /metrics scrapes during live writes.
+	for range 3 {
+		wg.Go(func() {
+			<-start
+			for range 10 {
+				if _, err := obs.Registry().Gather(); err != nil {
+					t.Errorf("concurrent Gather: %v", err)
+				}
+			}
+		})
+	}
+	wg.Go(func() {
+		<-start
+		client := &http.Client{Timeout: 5 * time.Second}
+		url := fmt.Sprintf("http://%s/metrics", obs.Addr())
+		for range 5 {
+			resp, err := client.Get(url)
+			if err != nil {
+				t.Errorf("concurrent GET /metrics: %v", err)
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("concurrent GET /metrics status = %d, want 200", resp.StatusCode)
+			}
+		}
+	})
+
+	close(start)
+	wg.Wait()
+
+	uniqueOps, opTotal := gatherLabelCounts(t, obs, "lemmings_protocol_operations_total", "operation")
+	if got, want := len(uniqueOps), maxOperationLabelCardinality+1; got != want {
+		t.Errorf("concurrent unique operation labels = %d, want %d", got, want)
+	}
+	if got, want := uniqueOps[overflowLabel], float64(totalEmitOps-maxOperationLabelCardinality); got != want {
+		t.Errorf("concurrent operation %q count = %v, want %v", overflowLabel, got, want)
+	}
+	if got, want := opTotal, float64(totalEmitOps); got != want {
+		t.Errorf("concurrent total protocol ops = %v, want %v", got, want)
+	}
+
+	uniqueBackends, beTotal := gatherLabelCounts(t, obs, "lemmings_lb_backend_requests_total", "backend")
+	if got, want := len(uniqueBackends), maxBackendLabelCardinality+1; got != want {
+		t.Errorf("concurrent unique backend labels = %d, want %d", got, want)
+	}
+	if got, want := uniqueBackends[overflowLabel], float64(totalEmitBack-maxBackendLabelCardinality); got != want {
+		t.Errorf("concurrent backend %q count = %v, want %v", overflowLabel, got, want)
+	}
+	if got, want := beTotal, float64(totalEmitBack); got != want {
+		t.Errorf("concurrent total backend requests = %v, want %v", got, want)
+	}
+
+	wsByDir, _ := gatherLabelCounts(t, obs, "lemmings_ws_frames_total", "direction")
+	if got, want := wsByDir["sent"], float64(totalEmitOps); got != want {
+		t.Errorf("concurrent ws sent = %v, want %v", got, want)
+	}
+	if got, want := wsByDir["recv"], float64(totalEmitOps*2); got != want {
+		t.Errorf("concurrent ws recv = %v, want %v", got, want)
+	}
+
+	if got, want := gatherCounterValue(t, obs, "lemmings_sse_events_total"), float64(totalEmitOps*3); got != want {
+		t.Errorf("concurrent sse events = %v, want %v", got, want)
 	}
 }

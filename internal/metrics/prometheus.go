@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/andreimerlescu/lemmings/v2/internal/events"
 	"github.com/andreimerlescu/lemmings/v2/internal/report"
@@ -22,9 +24,15 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-const maxURLLabelCardinality = 999
+const (
+	maxURLLabelCardinality       = 999
+	maxOperationLabelCardinality = 256
+	maxBackendLabelCardinality   = 128
+	maxLabelBytes                = 256
+	overflowLabel                = "[other]"
+)
 
-// PrometheusObserver exposes 24 lemmings_* metrics on a loopback /metrics endpoint.
+// PrometheusObserver exposes 32 lemmings_* metrics on a loopback /metrics endpoint.
 type PrometheusObserver struct {
 	cfg      swarm.Config
 	registry *prometheus.Registry
@@ -34,11 +42,18 @@ type PrometheusObserver struct {
 	watchWg  sync.WaitGroup
 	stopCh   chan struct{}
 	stopOnce sync.Once
-	mu       sync.Mutex
+	mu       sync.Mutex // guards server, unsub, stopCh, addr
 	addr     string
 
-	seenURLs    map[string]bool
-	urlLabelCap bool
+	// labelMu guards the bounded label cardinality sets and one-shot warning flags.
+	// Never held across Prometheus metric calls or I/O.
+	labelMu         sync.Mutex
+	seenURLs        map[string]bool
+	urlLabelCap     bool
+	seenOps         map[string]bool
+	opLabelCap      bool
+	seenBackends    map[string]bool
+	backendLabelCap bool
 
 	alive               prometheus.Gauge
 	completed           prometheus.Counter
@@ -66,15 +81,27 @@ type PrometheusObserver struct {
 	scoutVisits       *prometheus.CounterVec
 	planLemmings      *prometheus.CounterVec
 	rogueLemmings     prometheus.Counter
+
+	// v2.1 capacity, protocol, streaming, and load-balancer metrics.
+	capacityCurrentConcurrency prometheus.Gauge
+	capacityConfirmedMax       prometheus.Gauge
+	capacityLevelP95Seconds    prometheus.Gauge
+	capacityLevelRPS           prometheus.Gauge
+	protocolOperations         *prometheus.CounterVec
+	wsFrames                   *prometheus.CounterVec
+	sseEvents                  prometheus.Counter
+	lbBackendRequests          *prometheus.CounterVec
 }
 
 // NewPrometheusObserver creates a PrometheusObserver backed by an isolated registry.
 func NewPrometheusObserver(cfg swarm.Config) *PrometheusObserver {
 	reg := prometheus.NewRegistry()
 	o := &PrometheusObserver{
-		cfg:      cfg,
-		registry: reg,
-		seenURLs: make(map[string]bool),
+		cfg:          cfg,
+		registry:     reg,
+		seenURLs:     make(map[string]bool),
+		seenOps:      make(map[string]bool),
+		seenBackends: make(map[string]bool),
 	}
 
 	o.alive = prometheus.NewGauge(prometheus.GaugeOpts{
@@ -188,6 +215,38 @@ func NewPrometheusObserver(cfg swarm.Config) *PrometheusObserver {
 		Name: "lemmings_rogue_lemmings_total",
 		Help: "Total rogue lemmings completed.",
 	})
+	o.capacityCurrentConcurrency = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "lemmings_capacity_current_concurrency",
+		Help: "Current concurrency being tested in capacity mode.",
+	})
+	o.capacityConfirmedMax = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "lemmings_capacity_confirmed_max",
+		Help: "Confirmed maximum concurrent lemmings found in capacity mode.",
+	})
+	o.capacityLevelP95Seconds = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "lemmings_capacity_level_p95_seconds",
+		Help: "P95 latency in seconds of the most recent capacity level.",
+	})
+	o.capacityLevelRPS = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "lemmings_capacity_level_rps",
+		Help: "Requests or visits per second of the most recent capacity level.",
+	})
+	o.protocolOperations = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "lemmings_protocol_operations_total",
+		Help: "Total protocol operations by protocol, operation, and outcome.",
+	}, []string{"protocol", "operation", "outcome"})
+	o.wsFrames = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "lemmings_ws_frames_total",
+		Help: "Total WebSocket frames transferred by direction.",
+	}, []string{"direction"})
+	o.sseEvents = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "lemmings_sse_events_total",
+		Help: "Total Server-Sent Events received across streams.",
+	})
+	o.lbBackendRequests = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "lemmings_lb_backend_requests_total",
+		Help: "Total requests routed to each observed load-balancer backend.",
+	}, []string{"backend"})
 
 	reg.MustRegister(
 		o.alive, o.completed, o.failed, o.visits, o.failedVisits, o.cancelledVisits,
@@ -196,6 +255,9 @@ func NewPrometheusObserver(cfg swarm.Config) *PrometheusObserver {
 		o.artifactsCaptured, o.artifactsDropped, o.jsConsoleErrors, o.scoutsAlive,
 		o.assets, o.assetDuration, o.queuePolls, o.bans, o.scoutVisits,
 		o.planLemmings, o.rogueLemmings,
+		o.capacityCurrentConcurrency, o.capacityConfirmedMax,
+		o.capacityLevelP95Seconds, o.capacityLevelRPS,
+		o.protocolOperations, o.wsFrames, o.sseEvents, o.lbBackendRequests,
 	)
 	return o
 }
@@ -235,6 +297,7 @@ func (o *PrometheusObserver) Attach(ctx context.Context, bus *events.Bus) error 
 		events.TerrainOnline, events.TerrainDone, events.LogDropped, events.LogOverflow,
 		events.ArtifactCaptured, events.ArtifactDropped,
 		events.ScoutStarted, events.ScoutVisit, events.ScoutDone,
+		events.CapacityLevel, events.CapacityDone,
 	))
 
 	mux := http.NewServeMux()
@@ -378,11 +441,45 @@ func (o *PrometheusObserver) handleEvent(e events.Event) {
 		o.scoutVisits.With(prometheus.Labels{"outcome": outcome}).Inc()
 	case events.ScoutDone:
 		o.scoutsAlive.Dec()
+	case events.CapacityLevel:
+		o.capacityCurrentConcurrency.Set(nonNegativeFloat(float64(e.Concurrency)))
+		o.capacityLevelP95Seconds.Set(nonNegativeFloat(e.P95.Seconds()))
+		o.capacityLevelRPS.Set(nonNegativeFloat(e.RPS))
+	case events.CapacityDone:
+		o.capacityConfirmedMax.Set(nonNegativeFloat(float64(e.Concurrency)))
 	}
 }
 
 func (o *PrometheusObserver) recordVisit(e events.Event) {
 	o.bytesTotal.Add(float64(e.BytesIn))
+	if e.Protocol != "" || e.Operation != "" {
+		outcome := "ok"
+		switch {
+		case e.Cancelled:
+			outcome = "cancelled"
+		case e.Failed || e.Kind == events.VisitError:
+			outcome = "failed"
+		}
+		o.protocolOperations.With(prometheus.Labels{
+			"protocol":  boundProtocol(e.Protocol),
+			"operation": o.operationLabel(e.Operation),
+			"outcome":   outcome,
+		}).Inc()
+	}
+	if e.FramesSent > 0 {
+		o.wsFrames.With(prometheus.Labels{"direction": "sent"}).Add(float64(e.FramesSent))
+	}
+	if e.FramesRecv > 0 {
+		o.wsFrames.With(prometheus.Labels{"direction": "recv"}).Add(float64(e.FramesRecv))
+	}
+	if e.SSEEvents > 0 {
+		o.sseEvents.Add(float64(e.SSEEvents))
+	}
+	if e.Backend != "" {
+		if backend := o.backendLabel(e.Backend); backend != "" {
+			o.lbBackendRequests.With(prometheus.Labels{"backend": backend}).Inc()
+		}
+	}
 	if e.Cancelled {
 		o.cancelledVisits.Inc()
 		return
@@ -459,6 +556,113 @@ func boundStatusClass(code int) string {
 	}
 }
 
+func boundProtocol(proto string) string {
+	switch strings.ToLower(strings.TrimSpace(proto)) {
+	case "http":
+		return "http"
+	case "mcp":
+		return "mcp"
+	case "jsonrpc":
+		return "jsonrpc"
+	case "ws":
+		return "ws"
+	case "sse":
+		return "sse"
+	default:
+		return "other"
+	}
+}
+
+func nonNegativeFloat(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
+	}
+	return v
+}
+
+func sanitizeLabel(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if !utf8.ValidString(s) {
+		s = strings.TrimSpace(strings.ToValidUTF8(s, ""))
+	}
+	if len(s) <= maxLabelBytes {
+		return s
+	}
+	cut := 0
+	for i := range s {
+		if i > maxLabelBytes {
+			break
+		}
+		cut = i
+	}
+	return s[:cut]
+}
+
+func (o *PrometheusObserver) operationLabel(rawOp string) string {
+	op := sanitizeLabel(rawOp)
+	if op == "" {
+		return "unknown"
+	}
+	if op == overflowLabel {
+		return overflowLabel
+	}
+
+	var shouldLog bool
+	o.labelMu.Lock()
+	if o.seenOps[op] {
+		o.labelMu.Unlock()
+		return op
+	}
+	if len(o.seenOps) >= maxOperationLabelCardinality {
+		if !o.opLabelCap {
+			o.opLabelCap = true
+			shouldLog = true
+		}
+		o.labelMu.Unlock()
+		if shouldLog {
+			log.Printf("prometheus observer: operation label cardinality reached %d — recording additional operations as %q", maxOperationLabelCardinality, overflowLabel)
+		}
+		return overflowLabel
+	}
+	o.seenOps[op] = true
+	o.labelMu.Unlock()
+	return op
+}
+
+func (o *PrometheusObserver) backendLabel(rawBackend string) string {
+	backend := sanitizeLabel(rawBackend)
+	if backend == "" {
+		return ""
+	}
+	if backend == overflowLabel {
+		return overflowLabel
+	}
+
+	var shouldLog bool
+	o.labelMu.Lock()
+	if o.seenBackends[backend] {
+		o.labelMu.Unlock()
+		return backend
+	}
+	if len(o.seenBackends) >= maxBackendLabelCardinality {
+		if !o.backendLabelCap {
+			o.backendLabelCap = true
+			shouldLog = true
+		}
+		o.labelMu.Unlock()
+		if shouldLog {
+			log.Printf("prometheus observer: backend label cardinality reached %d — recording additional backends as %q", maxBackendLabelCardinality, overflowLabel)
+		}
+		return overflowLabel
+	}
+	o.seenBackends[backend] = true
+	o.labelMu.Unlock()
+	return backend
+}
+
 func (o *PrometheusObserver) urlLabel(rawURL string) string {
 	var label string
 	switch o.cfg.MetricsURLLabel {
@@ -475,20 +679,25 @@ func (o *PrometheusObserver) urlLabel(rawURL string) string {
 		label = rawURL
 	}
 
-	o.mu.Lock()
-	defer o.mu.Unlock()
-
+	var shouldLog bool
+	o.labelMu.Lock()
 	if o.seenURLs[label] {
+		o.labelMu.Unlock()
 		return label
 	}
 	if len(o.seenURLs) >= maxURLLabelCardinality {
 		if !o.urlLabelCap {
 			o.urlLabelCap = true
+			shouldLog = true
+		}
+		o.labelMu.Unlock()
+		if shouldLog {
 			log.Printf("prometheus observer: url label cardinality reached %d — recording additional URLs as 'other'", maxURLLabelCardinality)
 		}
 		return "other"
 	}
 	o.seenURLs[label] = true
+	o.labelMu.Unlock()
 	return label
 }
 
