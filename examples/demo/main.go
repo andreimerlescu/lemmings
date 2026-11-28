@@ -1711,9 +1711,9 @@ func (a *arcade) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	defer a.eventStreams.Add(-1)
 
-	var id int64
+	var id uint64
 	if lastID := strings.TrimSpace(r.Header.Get("Last-Event-ID")); lastID != "" {
-		if parsed, err := strconv.ParseInt(lastID, 10, 64); err == nil && parsed >= 0 {
+		if parsed, err := strconv.ParseUint(lastID, 10, 64); err == nil {
 			id = parsed
 		}
 	}
@@ -1743,10 +1743,10 @@ func (a *arcade) handleEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-ticker.C:
 			id++
-			g := games[int((id-1)%int64(len(games)))]
+			g := games[int((id-1)%uint64(len(games)))]
 			payload, err := json.Marshal(sseScoreEvent{
 				Game:  g.slug,
-				Score: 10000 + int((id*7919)%990000),
+				Score: 10000 + int(((id%990000)*7919)%990000),
 				Node:  node,
 			})
 			if err != nil {
