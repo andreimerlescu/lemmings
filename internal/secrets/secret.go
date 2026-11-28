@@ -66,6 +66,41 @@ var (
 	_ slog.LogValuer         = Secret{}
 )
 
+// Header is a single sensitive HTTP/WebSocket request header loaded from a
+// credentials file. Both fields are excluded from JSON marshaling, and every
+// formatting and logging path redacts Value while preserving Key.
+type Header struct {
+	Key   string `json:"-"`
+	Value Secret `json:"-"`
+}
+
+// String returns the header key with a redacted value placeholder.
+func (h Header) String() string { return h.Key + ": " + Placeholder }
+
+// GoString returns a redacted Go-syntax representation of Header.
+func (h Header) GoString() string {
+	return fmt.Sprintf("secrets.Header{Key: %q, Value: %s}", h.Key, Placeholder)
+}
+
+// Format catches every fmt verb (%v, %+v, %#v, %s, %q, %x, ...) so raw values never escape.
+func (h Header) Format(f fmt.State, verb rune) {
+	if verb == 'v' && f.Flag('#') {
+		_, _ = io.WriteString(f, h.GoString())
+		return
+	}
+	_, _ = io.WriteString(f, h.String())
+}
+
+// LogValue ensures log/slog emits a redacted representation of Header.
+func (h Header) LogValue() slog.Value { return slog.StringValue(h.String()) }
+
+var (
+	_ fmt.Stringer   = Header{}
+	_ fmt.GoStringer = Header{}
+	_ fmt.Formatter  = Header{}
+	_ slog.LogValuer = Header{}
+)
+
 // Sentinel errors returned by secret loaders. None ever embed secret values.
 var (
 	ErrNotSet      = errors.New("secret not set")
@@ -83,26 +118,112 @@ const maxSecretBytes = 64 << 10
 // stricter on Unix-like systems, bounds the read, trims surrounding whitespace,
 // and rejects empty or placeholder values.
 func FromFile(path string) (Secret, error) {
-	if path == "" {
-		return Secret{}, ErrNotSet
-	}
-	f, err := os.Open(path)
+	f, err := openSecretFile(path, "secret file")
 	if err != nil {
-		return Secret{}, fmt.Errorf("open secret file %q: %w", path, err)
+		return Secret{}, err
+	}
+	defer f.Close() // read-only handle
+	return FromReader(f, path)
+}
+
+// LoadHeadersFile loads sensitive Key: Value headers from path. It opens once
+// and stats the open handle (avoiding stat/open TOCTOU), requires a regular
+// file, enforces mode 0600 or stricter on Unix-like systems, bounds the read
+// to 64 KiB, ignores blank and '#' comment lines, trims horizontal spaces,
+// rejects empty keys/values, rejects the Host header (case-insensitive),
+// rejects CR/LF/NUL characters in keys or values, and validates each value
+// against placeholder rules. Returned errors never embed raw secret values.
+func LoadHeadersFile(path string) ([]Header, error) {
+	f, err := openSecretFile(path, "headers file")
+	if err != nil {
+		return nil, err
 	}
 	defer f.Close() // read-only handle
 
+	b, err := io.ReadAll(io.LimitReader(f, maxSecretBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read headers file %q: %w", path, err)
+	}
+	if len(b) > maxSecretBytes {
+		return nil, fmt.Errorf("headers file %q: %w", path, ErrTooLarge)
+	}
+	return parseHeaders(string(b), path)
+}
+
+func openSecretFile(path, label string) (*os.File, error) {
+	if path == "" {
+		return nil, ErrNotSet
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open %s %q: %w", label, path, err)
+	}
 	fi, err := f.Stat()
 	if err != nil {
-		return Secret{}, fmt.Errorf("stat secret file %q: %w", path, err)
+		_ = f.Close() // best-effort cleanup on stat error
+		return nil, fmt.Errorf("stat %s %q: %w", label, path, err)
 	}
 	if !fi.Mode().IsRegular() {
-		return Secret{}, fmt.Errorf("secret file %q: %w", path, ErrNotRegular)
+		_ = f.Close()
+		return nil, fmt.Errorf("%s %q: %w", label, path, ErrNotRegular)
 	}
 	if fi.Mode().Perm()&0o077 != 0 && !permissionsNotEnforced() {
-		return Secret{}, fmt.Errorf("secret file %q has mode %04o: %w", path, fi.Mode().Perm(), ErrPermissions)
+		_ = f.Close()
+		return nil, fmt.Errorf("%s %q has mode %04o: %w", label, path, fi.Mode().Perm(), ErrPermissions)
 	}
-	return FromReader(f, path)
+	return f, nil
+}
+
+func parseHeaders(raw, path string) ([]Header, error) {
+	lines := strings.Split(raw, "\n")
+	headers := make([]Header, 0, len(lines))
+	for i, line := range lines {
+		lineNum := i + 1
+		// Strip a single CR from standard CRLF line terminators while leaving
+		// embedded or bare CR characters intact so they are rejected below.
+		if i < len(lines)-1 && strings.HasSuffix(line, "\r") {
+			line = strings.TrimSuffix(line, "\r")
+		}
+		trimmed := strings.Trim(line, " \t")
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		h, err := parseHeaderLine(line, fmt.Sprintf("%s:%d", path, lineNum))
+		if err != nil {
+			return nil, err
+		}
+		headers = append(headers, h)
+	}
+	if len(headers) == 0 {
+		return nil, fmt.Errorf("headers file %q: %w", path, ErrEmpty)
+	}
+	return headers, nil
+}
+
+func parseHeaderLine(line, src string) (Header, error) {
+	rawKey, rawVal, ok := strings.Cut(line, ":")
+	if !ok {
+		return Header{}, fmt.Errorf("headers file %s: malformed header line (expected Key: Value)", src)
+	}
+	if strings.ContainsAny(rawKey, "\r\n\x00") || strings.ContainsAny(rawVal, "\r\n\x00") {
+		return Header{}, fmt.Errorf("headers file %s: header contains forbidden CR, LF, or NUL character", src)
+	}
+	key := strings.Trim(rawKey, " \t")
+	val := strings.Trim(rawVal, " \t")
+	if key == "" {
+		return Header{}, fmt.Errorf("headers file %s: empty header name", src)
+	}
+	if strings.ContainsAny(key, " \t") {
+		return Header{}, fmt.Errorf("headers file %s: header name must not contain whitespace", src)
+	}
+	if strings.EqualFold(key, "host") {
+		return Header{}, fmt.Errorf("headers file %s: Host header is not allowed", src)
+	}
+	sec, err := validate(val, src)
+	if err != nil {
+		return Header{}, err
+	}
+	return Header{Key: key, Value: sec}, nil
 }
 
 // FromReader reads a bounded credential from r (for example stdin or an open file).

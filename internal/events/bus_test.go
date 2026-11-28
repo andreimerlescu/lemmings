@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestBus_SubscribeEmitUnsubscribe(t *testing.T) {
@@ -250,6 +251,140 @@ func TestEvent_PlanAndCohortScalarFieldsJSON(t *testing.T) {
 	}
 	if decoded.Method != "POST" || decoded.PlanName != "buyer" || decoded.StepIndex != 3 || decoded.Role != "plan" || !decoded.PlanPassed {
 		t.Errorf("decoded mismatch: %+v", decoded)
+	}
+}
+
+func TestEvent_CapacityAndProtocolFieldsAndLogPayloadClear(t *testing.T) {
+	if CapacityLevel != "capacity.level" {
+		t.Errorf("CapacityLevel = %q, want %q", CapacityLevel, "capacity.level")
+	}
+	if CapacityDone != "capacity.done" {
+		t.Errorf("CapacityDone = %q, want %q", CapacityDone, "capacity.done")
+	}
+
+	bus := NewBus()
+	defer bus.Close()
+	log := NewLog(8)
+	bus.Subscribe(log.AsSubscriber())
+
+	var capacityCount atomic.Int64
+	bus.Subscribe(Filter(func(Event) {
+		capacityCount.Add(1)
+	}, CapacityLevel, CapacityDone))
+
+	levelEv := Event{
+		Kind:        CapacityLevel,
+		Protocol:    "mcp",
+		Operation:   "tools/call",
+		Backend:     "arcade-node-1",
+		FramesSent:  12,
+		FramesRecv:  14,
+		SSEEvents:   7,
+		Concurrency: 32,
+		RPS:         412.5,
+		P95:         48 * time.Millisecond,
+		FailureRate: 0.0125,
+		LevelPassed: true,
+		LevelPhase:  "ramp",
+		Payload:     &struct{ Heavy []byte }{Heavy: make([]byte, 1024)},
+	}
+	doneEv := Event{
+		Kind:        CapacityDone,
+		Protocol:    "ws",
+		Operation:   "arcade.ping",
+		Backend:     "arcade-node-2",
+		Concurrency: 64,
+		RPS:         780.0,
+		P95:         95 * time.Millisecond,
+		FailureRate: 0.005,
+		LevelPassed: true,
+		LevelPhase:  "soak",
+		Payload:     "must-be-cleared",
+	}
+
+	bus.Emit(levelEv)
+	bus.Emit(doneEv)
+
+	if got := capacityCount.Load(); got != 2 {
+		t.Fatalf("filtered capacity event count = %d, want 2", got)
+	}
+
+	snap := log.Snapshot()
+	if len(snap) != 2 {
+		t.Fatalf("len(log.Snapshot()) = %d, want 2", len(snap))
+	}
+	for i, got := range snap {
+		if got.Payload != nil {
+			t.Errorf("snap[%d].Payload = %#v, want nil (cleared by Log.Record)", i, got.Payload)
+		}
+	}
+
+	raw, err := json.Marshal(snap[0])
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("json.Unmarshal map: %v", err)
+	}
+	wantJSON := map[string]any{
+		"kind":         "capacity.level",
+		"protocol":     "mcp",
+		"operation":    "tools/call",
+		"backend":      "arcade-node-1",
+		"frames_sent":  float64(12),
+		"frames_recv":  float64(14),
+		"sse_events":   float64(7),
+		"concurrency":  float64(32),
+		"rps":          412.5,
+		"p95_ns":       float64(48 * time.Millisecond),
+		"failure_rate": 0.0125,
+		"level_passed": true,
+		"level_phase":  "ramp",
+	}
+	for k, want := range wantJSON {
+		if m[k] != want {
+			t.Errorf("JSON key %q = %#v, want %#v", k, m[k], want)
+		}
+	}
+
+	var decoded Event
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal Event: %v", err)
+	}
+	if decoded.Kind != CapacityLevel ||
+		decoded.Protocol != "mcp" ||
+		decoded.Operation != "tools/call" ||
+		decoded.Backend != "arcade-node-1" ||
+		decoded.FramesSent != 12 ||
+		decoded.FramesRecv != 14 ||
+		decoded.SSEEvents != 7 ||
+		decoded.Concurrency != 32 ||
+		decoded.RPS != 412.5 ||
+		decoded.P95 != 48*time.Millisecond ||
+		decoded.FailureRate != 0.0125 ||
+		!decoded.LevelPassed ||
+		decoded.LevelPhase != "ramp" {
+		t.Errorf("round-trip Event mismatch: %+v", decoded)
+	}
+
+	// Zero-valued new scalar fields must be omitted in JSON output.
+	emptyRaw, err := json.Marshal(Event{Kind: VisitComplete})
+	if err != nil {
+		t.Fatalf("json.Marshal zero event: %v", err)
+	}
+	var emptyMap map[string]any
+	if err := json.Unmarshal(emptyRaw, &emptyMap); err != nil {
+		t.Fatalf("json.Unmarshal zero event: %v", err)
+	}
+	for _, k := range []string{
+		"protocol", "operation", "backend", "frames_sent", "frames_recv",
+		"sse_events", "concurrency", "rps", "p95_ns", "failure_rate",
+		"level_passed", "level_phase",
+	} {
+		if _, exists := emptyMap[k]; exists {
+			t.Errorf("zero-valued JSON key %q should be omitted, got %#v", k, emptyMap[k])
+		}
 	}
 }
 
