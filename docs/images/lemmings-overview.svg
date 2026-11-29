@@ -1,0 +1,188 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="580" viewBox="0 0 1200 580" role="img" aria-labelledby="ov-title ov-desc">
+  <title id="ov-title">Lemmings v2.1 End-to-End Architecture Overview</title>
+  <desc id="ov-desc">Single Go binary taking YAML plans, load models, and 0600 TLS/auth configs into a stateful 6-protocol swarm engine (HTTP, gRPC, MCP, JSON-RPC, WebSockets, SSE) with load-balancer diagnostics and non-blocking CDP error forensics, outputting a live Admin Portal, self-contained HTML/MD/JSON reports, CI compare gates, and 36 Prometheus metrics.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#120d1f"/>
+      <stop offset="50%" stop-color="#1c162b"/>
+      <stop offset="100%" stop-color="#140f21"/>
+    </linearGradient>
+    <radialGradient id="glowPink" cx="50%" cy="0%" r="55%">
+      <stop offset="0%" stop-color="#f92aad" stop-opacity="0.20"/>
+      <stop offset="70%" stop-color="#2a1747" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#1c162b" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowCyan" cx="12%" cy="10%" r="36%">
+      <stop offset="0%" stop-color="#36f9f6" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#1c162b" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="titleGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#fede5d"/>
+      <stop offset="50%" stop-color="#ff8b39"/>
+      <stop offset="100%" stop-color="#f92aad"/>
+    </linearGradient>
+    <linearGradient id="horizon" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#36f9f6"/>
+      <stop offset="38%" stop-color="#ff7edb"/>
+      <stop offset="72%" stop-color="#fede5d"/>
+      <stop offset="100%" stop-color="#f92aad"/>
+    </linearGradient>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,1 L9,5 L0,9 z" fill="#36f9f6"/>
+    </marker>
+    <marker id="arrowPink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,1 L9,5 L0,9 z" fill="#ff7edb"/>
+    </marker>
+    <marker id="arrowMint" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,1 L9,5 L0,9 z" fill="#72f1b8"/>
+    </marker>
+  </defs>
+
+  <!-- Opaque Background -->
+  <rect width="1200" height="580" fill="url(#bg)"/>
+  <rect width="1200" height="580" fill="url(#glowPink)"/>
+  <rect width="1200" height="580" fill="url(#glowCyan)"/>
+
+  <!-- Header -->
+  <text x="36" y="46" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="24" font-weight="800" letter-spacing="1.2" fill="url(#titleGrad)">HOW LEMMINGS WORKS</text>
+  <text x="36" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" fill="#c9bfe0">One zero-Node Go binary for stateful 6-protocol load simulation, capacity discovery, LB diagnostics, and live browser forensics</text>
+
+  <!-- Version Pill -->
+  <rect x="1032" y="26" width="132" height="26" rx="13" fill="#2a2040" stroke="#ff7edb" stroke-opacity="0.6" stroke-width="1"/>
+  <text x="1098" y="43" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#ff7edb">v2.1 · GO BINARY</text>
+
+  <!-- Horizon Divider -->
+  <rect x="36" y="82" width="1128" height="2" rx="1" fill="url(#horizon)" opacity="0.85"/>
+
+  <!-- Column Headers -->
+  <text x="166" y="112" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700" letter-spacing="1.5" fill="#36f9f6">1 · INPUTS &amp; CONTROLS</text>
+  <text x="600" y="112" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700" letter-spacing="1.5" fill="#ff7edb">2 · STATEFUL SWARM ENGINE</text>
+  <text x="1034" y="112" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700" letter-spacing="1.5" fill="#72f1b8">3 · TELEMETRY &amp; GATES</text>
+
+  <!-- ==================== COLUMN 1: INPUTS ==================== -->
+  <!-- Card 1A: Plans & Import -->
+  <rect x="36" y="126" width="260" height="122" rx="12" fill="#211a33" stroke="#36f9f6" stroke-opacity="0.55" stroke-width="1.2"/>
+  <text x="52" y="150" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700" fill="#ffffff">YAML Plans &amp; Importer</text>
+  <text x="52" y="172" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" fill="#d3cae8">• Up to 100 weighted personas</text>
+  <text x="52" y="191" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" fill="#d3cae8">• Feeders + 46 {{gen}} functions</text>
+  <text x="52" y="210" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5" fill="#d3cae8">• extract → {{var}}, if:, retry, poll</text>
+  <text x="52" y="232" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#36f9f6">lemmings import curl|har|openapi</text>
+
+  <!-- Card 1B: Load Models -->
+  <rect x="36" y="264" width="260" height="122" rx="12" fill="#211a33" stroke="#fede5d" stroke-opacity="0.55" stroke-width="1.2"/>
+  <text x="52" y="288" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700" fill="#ffffff">Three Load Modes</text>
+  <text x="52" y="310" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" fill="#d3cae8">• Closed-loop: -vus / -duration</text>
+  <text x="52" y="329" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" fill="#d3cae8">• Open-model: -rate / -rate-ramp</text>
+  <text x="52" y="348" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" fill="#d3cae8">• Auto-ceiling: lemmings capacity</text>
+  <text x="52" y="370" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#fede5d">-terrain T · -ramp-shape · -dry-run</text>
+
+  <!-- Card 1C: Security & TLS -->
+  <rect x="36" y="402" width="260" height="122" rx="12" fill="#211a33" stroke="#ff8b39" stroke-opacity="0.55" stroke-width="1.2"/>
+  <text x="52" y="426" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700" fill="#ffffff">Strict TLS 1.2/1.3 &amp; Secrets</text>
+  <text x="52" y="448" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" fill="#d3cae8">• AEAD/PFS TLS 1.2+ &amp; full mTLS</text>
+  <text x="52" y="467" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" fill="#d3cae8">• Zero -tls-insecure bypass flag</text>
+  <text x="52" y="486" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" fill="#d3cae8">• Mode-0600 token &amp; header files</text>
+  <text x="52" y="508" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#ff8b39">SafeDialContext SSRF/IMDS guard</text>
+
+  <!-- Arrows Col 1 -> Col 2 -->
+  <g stroke="#36f9f6" stroke-width="1.8" fill="none" marker-end="url(#arrowCyan)">
+    <path d="M296,187 C328,187 328,215 352,215"/>
+    <path d="M296,325 L352,325"/>
+    <path d="M296,463 C328,463 328,435 352,435"/>
+  </g>
+
+  <!-- ==================== COLUMN 2: CORE ENGINE ==================== -->
+  <rect x="358" y="126" width="484" height="398" rx="16" fill="#1a132c" stroke="#ff7edb" stroke-opacity="0.65" stroke-width="1.6"/>
+
+  <!-- Engine Sub-Section 1: 6-Protocol Matrix -->
+  <text x="380" y="153" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700" fill="#ffffff">Native 6-Protocol Client Engine</text>
+  <text x="822" y="153" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#ff7edb">per-lemming state</text>
+
+  <!-- 6 Protocol Pills (2 rows x 3 cols) -->
+  <!-- Row 1 -->
+  <rect x="380" y="166" width="138" height="46" rx="8" fill="#271e3f" stroke="#36f9f6" stroke-opacity="0.55"/>
+  <text x="449" y="185" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#36f9f6">HTTP / HTTPS</text>
+  <text x="449" y="202" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" fill="#c9bfe0">Cookies · Assets · Forms</text>
+
+  <rect x="531" y="166" width="138" height="46" rx="8" fill="#271e3f" stroke="#ff7edb" stroke-opacity="0.55"/>
+  <text x="600" y="185" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#ff7edb">gRPC</text>
+  <text x="600" y="202" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" fill="#c9bfe0">dynamicpb + Reflection</text>
+
+  <rect x="682" y="166" width="138" height="46" rx="8" fill="#271e3f" stroke="#72f1b8" stroke-opacity="0.55"/>
+  <text x="751" y="185" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#72f1b8">MCP 2025-06</text>
+  <text x="751" y="202" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" fill="#c9bfe0">HTTP · SSE · stdio</text>
+
+  <!-- Row 2 -->
+  <rect x="380" y="222" width="138" height="46" rx="8" fill="#271e3f" stroke="#fede5d" stroke-opacity="0.55"/>
+  <text x="449" y="241" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#fede5d">JSON-RPC 2.0</text>
+  <text x="449" y="258" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" fill="#c9bfe0">HTTP POST &amp; WS</text>
+
+  <rect x="531" y="222" width="138" height="46" rx="8" fill="#271e3f" stroke="#ff8b39" stroke-opacity="0.55"/>
+  <text x="600" y="241" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#ff8b39">WebSockets</text>
+  <text x="600" y="258" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" fill="#c9bfe0">ws:// · wss:// frames</text>
+
+  <rect x="682" y="222" width="138" height="46" rx="8" fill="#271e3f" stroke="#b39ddb" stroke-opacity="0.65"/>
+  <text x="751" y="241" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#d1c4e9">SSE Streams</text>
+  <text x="751" y="258" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" fill="#c9bfe0">TTFE · Last-Event-ID</text>
+
+  <!-- Engine Sub-Section 2: Routing & Diagnostics -->
+  <rect x="380" y="284" width="440" height="84" rx="10" fill="#231b38" stroke="#36f9f6" stroke-opacity="0.4"/>
+  <text x="396" y="306" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13.5" font-weight="700" fill="#36f9f6">Routing, Load-Balancer &amp; TLS Telemetry</text>
+  <text x="396" y="327" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5" fill="#dfd7f2">• Multi-target -hit pools (round-robin | random | sticky)</text>
+  <text x="396" y="346" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5" fill="#dfd7f2">• -conn-mode reuse|http1|fresh + -lb-header → Jain's Fairness</text>
+  <text x="396" y="362" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#72f1b8">Lock-Free EventBus · 4096-bin Histograms · Cert Expiry &lt;30d Alerts</text>
+
+  <!-- Engine Sub-Section 3: Async CDP Forensics -->
+  <rect x="380" y="382" width="440" height="122" rx="10" fill="#2a1834" stroke="#f92aad" stroke-opacity="0.6"/>
+  <text x="396" y="405" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13.5" font-weight="700" fill="#ff7edb">Non-Blocking Error Forensics &amp; Browser Scouts</text>
+  <text x="396" y="426" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" fill="#dfd7f2">On HTTP failures, O(1) dedup/cap queues an ephemeral incognito</text>
+  <text x="396" y="443" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" fill="#dfd7f2">pure-Go Chrome CDP worker without stalling load generation:</text>
+
+  <!-- 4 Mini Forensics Badges -->
+  <rect x="396" y="456" width="96" height="32" rx="6" fill="#1b1228" stroke="#ff7edb" stroke-opacity="0.5"/>
+  <text x="444" y="476" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#f5e6ff">1. Session</text>
+
+  <rect x="500" y="456" width="96" height="32" rx="6" fill="#1b1228" stroke="#ff7edb" stroke-opacity="0.5"/>
+  <text x="548" y="476" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#f5e6ff">2. Console</text>
+
+  <rect x="604" y="456" width="102" height="32" rx="6" fill="#1b1228" stroke="#ff7edb" stroke-opacity="0.5"/>
+  <text x="655" y="476" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#f5e6ff">3. Screenshot</text>
+
+  <rect x="714" y="456" width="92" height="32" rx="6" fill="#1b1228" stroke="#ff7edb" stroke-opacity="0.5"/>
+  <text x="760" y="476" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#f5e6ff">4. Body</text>
+
+  <!-- Arrows Col 2 -> Col 3 -->
+  <g stroke="#72f1b8" stroke-width="1.8" fill="none" marker-end="url(#arrowMint)">
+    <path d="M842,215 C870,215 870,187 898,187"/>
+    <path d="M842,325 L898,325"/>
+    <path d="M842,435 C870,435 870,463 898,463"/>
+  </g>
+
+  <!-- ==================== COLUMN 3: OUTPUTS ==================== -->
+  <!-- Card 3A: Admin Portal -->
+  <rect x="904" y="126" width="260" height="122" rx="12" fill="#211a33" stroke="#ff7edb" stroke-opacity="0.55" stroke-width="1.2"/>
+  <text x="920" y="150" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700" fill="#ffffff">Live Admin Triage Portal</text>
+  <text x="920" y="172" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" fill="#d3cae8">• Loopback 127.0.0.1 + HMAC auth</text>
+  <text x="920" y="191" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" fill="#d3cae8">• Live Capacity, TLS, Rate &amp; LB UI</text>
+  <text x="920" y="210" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" fill="#d3cae8">• Error Forensics Gallery + -review</text>
+  <text x="920" y="232" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#ff7edb">http://localhost:4000/#token=...</text>
+
+  <!-- Card 3B: Reports -->
+  <rect x="904" y="264" width="260" height="122" rx="12" fill="#211a33" stroke="#72f1b8" stroke-opacity="0.55" stroke-width="1.2"/>
+  <text x="920" y="288" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700" fill="#ffffff">Human &amp; Machine Reports</text>
+  <text x="920" y="310" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" fill="#d3cae8">• Self-contained Synthwave HTML</text>
+  <text x="920" y="329" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" fill="#d3cae8">• Inline SVG curves &amp; screenshots</text>
+  <text x="920" y="348" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" fill="#d3cae8">• GitHub Markdown &amp; JSON v2.1</text>
+  <text x="920" y="370" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#72f1b8">Local os.Root · S3 · Hardened SMTP</text>
+
+  <!-- Card 3C: CI & Prometheus -->
+  <rect x="904" y="402" width="260" height="122" rx="12" fill="#211a33" stroke="#36f9f6" stroke-opacity="0.55" stroke-width="1.2"/>
+  <text x="920" y="426" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700" fill="#ffffff">CI Gates &amp; Prometheus</text>
+  <text x="920" y="448" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" fill="#d3cae8">• lemmings compare regression diff</text>
+  <text x="920" y="467" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" fill="#d3cae8">• -max-capacity-drop &amp; p95 budgets</text>
+  <text x="920" y="486" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" fill="#d3cae8">• 36 isolated Prometheus metrics</text>
+  <text x="920" y="508" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#36f9f6">Exit codes: 0 pass · 2 gate fail</text>
+
+  <!-- Footer caption -->
+  <text x="600" y="556" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5" fill="#9f93b8">Need synchronized multi-region fleets across cloud VPCs? Run the same Lemmings YAML plans at fleet scale with Sovereign.</text>
+</svg>

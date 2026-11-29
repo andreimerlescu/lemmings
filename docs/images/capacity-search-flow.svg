@@ -1,0 +1,192 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="580" viewBox="0 0 1200 580" role="img" aria-labelledby="cap-title cap-desc">
+  <title id="cap-title">Automated Host Capacity Search (lemmings capacity)</title>
+  <desc id="cap-desc">Three-phase capacity discovery algorithm: Phase 1 exponential doubling (1, 2, 4, 8, 16, 32) until p95 latency or error rate breaches the SLO budget, Phase 2 binary-search narrowing (24, 20, 22) to pinpoint the exact sustainable concurrency ceiling and throughput knee, and Phase 3 confirmation re-run producing an exact verdict, inline SVG curve, and CI regression gate.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#120d1f"/>
+      <stop offset="50%" stop-color="#1c162b"/>
+      <stop offset="100%" stop-color="#140f21"/>
+    </linearGradient>
+    <radialGradient id="glowMint" cx="80%" cy="0%" r="48%">
+      <stop offset="0%" stop-color="#72f1b8" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#1c162b" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowPink" cx="20%" cy="5%" r="45%">
+      <stop offset="0%" stop-color="#f92aad" stop-opacity="0.15"/>
+      <stop offset="100%" stop-color="#1c162b" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="titleGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#72f1b8"/>
+      <stop offset="50%" stop-color="#36f9f6"/>
+      <stop offset="100%" stop-color="#ff7edb"/>
+    </linearGradient>
+    <linearGradient id="horizon" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#72f1b8"/>
+      <stop offset="50%" stop-color="#36f9f6"/>
+      <stop offset="100%" stop-color="#f92aad"/>
+    </linearGradient>
+    <linearGradient id="rpsArea" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#36f9f6" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#36f9f6" stop-opacity="0.01"/>
+    </linearGradient>
+    <marker id="arrMint" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0,1 L9,5 L0,9 z" fill="#72f1b8"/>
+    </marker>
+    <marker id="arrCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0,1 L9,5 L0,9 z" fill="#36f9f6"/>
+    </marker>
+  </defs>
+
+  <!-- Opaque Background -->
+  <rect width="1200" height="580" fill="url(#bg)"/>
+  <rect width="1200" height="580" fill="url(#glowMint)"/>
+  <rect width="1200" height="580" fill="url(#glowPink)"/>
+
+  <!-- Header -->
+  <text x="36" y="44" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="23" font-weight="800" letter-spacing="1" fill="url(#titleGrad)">AUTOMATED HOST CAPACITY BENCHMARKING</text>
+  <text x="36" y="66" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" fill="#c9bfe0">Stop guessing concurrency limits — Lemmings finds your exact sustainable ceiling across HTTP, gRPC, MCP, RPC, WS &amp; SSE</text>
+  <rect x="976" y="26" width="188" height="26" rx="13" fill="#18342d" stroke="#72f1b8" stroke-opacity="0.6"/>
+  <text x="1070" y="43" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#72f1b8">lemmings capacity</text>
+  <rect x="36" y="80" width="1128" height="2" rx="1" fill="url(#horizon)" opacity="0.85"/>
+
+  <!-- ==================== TOP ROW: 3-PHASE PIPELINE ==================== -->
+  <!-- Phase 1 -->
+  <rect x="36" y="98" width="346" height="96" rx="12" fill="#211a33" stroke="#36f9f6" stroke-opacity="0.6" stroke-width="1.3"/>
+  <text x="54" y="122" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11.5" font-weight="700" fill="#36f9f6">PHASE 1 · EXPONENTIAL DOUBLING</text>
+  <text x="54" y="144" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#ffffff">Probe 1 → 2 → 4 → 8 → 16 → 32 …</text>
+  <text x="54" y="164" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#c9bfe0">Doubles concurrency with cooldowns until</text>
+  <text x="54" y="181" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#c9bfe0">p95 or error rate breaches your SLO (hi).</text>
+
+  <line x1="382" y1="146" x2="418" y2="146" stroke="#36f9f6" stroke-width="2" marker-end="url(#arrCyan)"/>
+
+  <!-- Phase 2 -->
+  <rect x="424" y="98" width="352" height="96" rx="12" fill="#211a33" stroke="#fede5d" stroke-opacity="0.6" stroke-width="1.3"/>
+  <text x="442" y="122" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11.5" font-weight="700" fill="#fede5d">PHASE 2 · BINARY-SEARCH NARROWING</text>
+  <text x="442" y="144" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#ffffff">Bisect [lo, hi] → mid = lo + (hi − lo)/2</text>
+  <text x="442" y="164" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#c9bfe0">Narrows until hi − lo ≤ -capacity-precision.</text>
+  <text x="442" y="181" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#c9bfe0">Tracks Peak Throughput Knee across all probes.</text>
+
+  <line x1="776" y1="146" x2="812" y2="146" stroke="#72f1b8" stroke-width="2" marker-end="url(#arrMint)"/>
+
+  <!-- Phase 3 -->
+  <rect x="818" y="98" width="346" height="96" rx="12" fill="#211a33" stroke="#72f1b8" stroke-opacity="0.65" stroke-width="1.3"/>
+  <text x="836" y="122" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11.5" font-weight="700" fill="#72f1b8">PHASE 3 · CONFIRMATION RE-RUN</text>
+  <text x="836" y="144" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#ffffff">Re-probes winning lo after cooldown</text>
+  <text x="836" y="164" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#c9bfe0">Catches noisy single-window spikes; falls</text>
+  <text x="836" y="181" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#c9bfe0">back cleanly if unconfirmed → exact verdict.</text>
+
+  <!-- ==================== MIDDLE: ILLUSTRATIVE CAPACITY CURVE ==================== -->
+  <rect x="36" y="212" width="760" height="334" rx="14" fill="#1a142b" stroke="#36f9f6" stroke-opacity="0.45" stroke-width="1.3"/>
+  <text x="56" y="238" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#ffffff">Illustrative Capacity Curve (RPS &amp; p95 vs. Concurrency)</text>
+
+  <!-- Legend -->
+  <circle cx="516" cy="233" r="4.5" fill="#36f9f6"/>
+  <text x="526" y="237" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#36f9f6">RPS</text>
+  <circle cx="574" cy="233" r="4.5" fill="#ff7edb"/>
+  <text x="584" y="237" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#ff7edb">p95 Latency</text>
+  <line x1="674" y1="233" x2="694" y2="233" stroke="#ff8b39" stroke-width="2" stroke-dasharray="4 3"/>
+  <text x="700" y="237" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#ff8b39">SLO Budget</text>
+
+  <!-- Plot Area: x in [92..756], y in [264..496] -->
+  <!-- Gridlines -->
+  <g stroke="#ffffff" stroke-opacity="0.07" stroke-width="1">
+    <line x1="92" y1="274" x2="756" y2="274"/>
+    <line x1="92" y1="330" x2="756" y2="330"/>
+    <line x1="92" y1="386" x2="756" y2="386"/>
+    <line x1="92" y1="442" x2="756" y2="442"/>
+  </g>
+  <!-- Axes -->
+  <line x1="92" y1="262" x2="92" y2="496" stroke="#7c6fa0" stroke-width="1.2"/>
+  <line x1="92" y1="496" x2="756" y2="496" stroke="#7c6fa0" stroke-width="1.2"/>
+
+  <!-- Y-axis labels -->
+  <text x="84" y="278" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" fill="#9f93b8">400ms</text>
+  <text x="84" y="334" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" fill="#9f93b8">300ms</text>
+  <text x="84" y="390" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" fill="#9f93b8">200ms</text>
+  <text x="84" y="446" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" fill="#9f93b8">100ms</text>
+  <text x="84" y="499" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" fill="#9f93b8">0</text>
+
+  <!-- SLO Budget Dashed Line (y=362 ~ 250ms) -->
+  <line x1="92" y1="362" x2="756" y2="362" stroke="#ff8b39" stroke-width="1.8" stroke-dasharray="6 4"/>
+  <rect x="102" y="340" width="136" height="19" rx="4" fill="#2e1c17" stroke="#ff8b39" stroke-opacity="0.6"/>
+  <text x="170" y="353" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10" font-weight="700" fill="#ff8b39">-p95-budget 250ms</text>
+
+  <!-- Confirmed Ceiling Vertical Band (at x=532, concurrency=22) -->
+  <line x1="532" y1="264" x2="532" y2="496" stroke="#72f1b8" stroke-width="1.6" stroke-dasharray="4 3"/>
+
+  <!-- RPS Area & Curve: points at x=[114(1), 160(2), 214(4), 290(8), 430(16), 498(20), 532(22), 572(24), 716(32)] -->
+  <path d="M114,484 L160,468 L214,436 L290,378 L430,308 L498,296 L532,299 L572,306 L716,322 L716,496 L114,496 Z" fill="url(#rpsArea)"/>
+  <path d="M114,484 L160,468 L214,436 L290,378 L430,308 L498,296 L532,299 L572,306 L716,322" fill="none" stroke="#36f9f6" stroke-width="2.6" stroke-linejoin="round"/>
+
+  <!-- p95 Latency Curve -->
+  <path d="M114,486 L160,482 L214,474 L290,458 L430,418 L498,386 L532,370 L572,344 L716,278" fill="none" stroke="#ff7edb" stroke-width="2.6" stroke-linejoin="round"/>
+
+  <!-- Probe Points on p95 curve -->
+  <!-- Passing doubling probes (cyan/mint) -->
+  <circle cx="114" cy="486" r="4.5" fill="#72f1b8" stroke="#120d1f" stroke-width="1.5"/>
+  <circle cx="160" cy="482" r="4.5" fill="#72f1b8" stroke="#120d1f" stroke-width="1.5"/>
+  <circle cx="214" cy="474" r="4.5" fill="#72f1b8" stroke="#120d1f" stroke-width="1.5"/>
+  <circle cx="290" cy="458" r="4.5" fill="#72f1b8" stroke="#120d1f" stroke-width="1.5"/>
+  <circle cx="430" cy="418" r="5" fill="#72f1b8" stroke="#120d1f" stroke-width="1.5"/>
+  <!-- Narrowing pass (20) -->
+  <circle cx="498" cy="386" r="5" fill="#fede5d" stroke="#120d1f" stroke-width="1.5"/>
+  <!-- Peak RPS marker on RPS curve at 20 -->
+  <circle cx="498" cy="296" r="5.5" fill="#36f9f6" stroke="#120d1f" stroke-width="1.5"/>
+  <!-- Confirmed winner (22) -->
+  <circle cx="532" cy="370" r="6.5" fill="#72f1b8" stroke="#ffffff" stroke-width="2"/>
+  <!-- Failing narrowing (24) & doubling breach (32) -->
+  <circle cx="572" cy="344" r="5" fill="#ff5370" stroke="#120d1f" stroke-width="1.5"/>
+  <circle cx="716" cy="278" r="5.5" fill="#ff5370" stroke="#120d1f" stroke-width="1.5"/>
+
+  <!-- Callout annotations -->
+  <!-- Peak RPS Knee -->
+  <rect x="336" y="266" width="144" height="22" rx="5" fill="#152b36" stroke="#36f9f6" stroke-opacity="0.7"/>
+  <text x="408" y="281" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" font-weight="700" fill="#36f9f6">Peak RPS Knee (20)</text>
+  <line x1="480" y1="278" x2="493" y2="292" stroke="#36f9f6" stroke-width="1.2"/>
+
+  <!-- Confirmed Ceiling -->
+  <rect x="546" y="388" width="166" height="36" rx="6" fill="#17322a" stroke="#72f1b8" stroke-opacity="0.8"/>
+  <text x="629" y="403" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" font-weight="700" fill="#72f1b8">Confirmed Ceiling: 22</text>
+  <text x="629" y="418" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" fill="#d3cae8">Phase 3 re-run passed</text>
+
+  <!-- SLO Breach -->
+  <rect x="598" y="264" width="106" height="22" rx="5" fill="#3a1623" stroke="#ff5370" stroke-opacity="0.8"/>
+  <text x="651" y="279" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" font-weight="700" fill="#ff758f">SLO Breach (32)</text>
+
+  <!-- X-axis concurrency ticks -->
+  <g font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" fill="#c9bfe0" text-anchor="middle">
+    <text x="114" y="514">1</text>
+    <text x="160" y="514">2</text>
+    <text x="214" y="514">4</text>
+    <text x="290" y="514">8</text>
+    <text x="430" y="514">16</text>
+    <text x="498" y="514" fill="#fede5d">20</text>
+    <text x="532" y="514" fill="#72f1b8" font-weight="700">22</text>
+    <text x="572" y="514" fill="#ff758f">24</text>
+    <text x="716" y="514" fill="#ff758f">32</text>
+  </g>
+  <text x="424" y="534" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#9f93b8">Concurrent Lemmings (Probe Levels)</text>
+
+  <!-- ==================== RIGHT COLUMN: VERDICT, MULTI-TERRAIN & CI ==================== -->
+  <!-- Card A: Exact Verdict -->
+  <rect x="814" y="212" width="350" height="114" rx="12" fill="#211a33" stroke="#72f1b8" stroke-opacity="0.6" stroke-width="1.3"/>
+  <text x="832" y="236" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11.5" font-weight="700" fill="#72f1b8">EXACT HUMAN VERDICT</text>
+  <rect x="832" y="248" width="314" height="64" rx="8" fill="#141022" stroke="#72f1b8" stroke-opacity="0.35"/>
+  <text x="844" y="268" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11" fill="#f5f0ff">"Your host can handle 22</text>
+  <text x="844" y="285" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11" fill="#f5f0ff">concurrent lemmings</text>
+  <text x="844" y="302" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11" fill="#72f1b8">(p95 231ms, 0.0% err, 612 req/s)"</text>
+
+  <!-- Card B: Multi-Terrain Scaling -->
+  <rect x="814" y="340" width="350" height="96" rx="12" fill="#211a33" stroke="#36f9f6" stroke-opacity="0.55" stroke-width="1.3"/>
+  <text x="832" y="364" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11.5" font-weight="700" fill="#36f9f6">MULTI-TERRAIN SCALING (-terrain T)</text>
+  <text x="832" y="386" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#d3cae8">Search per-terrain concurrency across T groups:</text>
+  <text x="832" y="408" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="12" font-weight="700" fill="#ffffff">24 / terrain × 4 terrains = 96 total</text>
+  <text x="832" y="425" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#9f93b8">Need multi-region fleets? Graduate to Sovereign.</text>
+
+  <!-- Card C: CI Capacity Gate -->
+  <rect x="814" y="450" width="350" height="96" rx="12" fill="#211a33" stroke="#ff7edb" stroke-opacity="0.55" stroke-width="1.3"/>
+  <text x="832" y="474" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11.5" font-weight="700" fill="#ff7edb">CI REGRESSION GATING</text>
+  <text x="832" y="496" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11.5" fill="#f5f0ff">lemmings compare \</text>
+  <text x="832" y="514" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11.5" fill="#ff7edb">  -max-capacity-drop 2 base.json cand.json</text>
+  <text x="832" y="534" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#c9bfe0">Fails CI (exit 2) if confirmed capacity regresses.</text>
+</svg>

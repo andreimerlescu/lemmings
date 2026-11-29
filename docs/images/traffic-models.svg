@@ -1,0 +1,182 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="560" viewBox="0 0 1200 560" role="img" aria-labelledby="tm-title tm-desc">
+  <title id="tm-title">Closed-Loop vs Open-Model Arrival Rate and Load-Balancer Diagnostics</title>
+  <desc id="tm-desc">Comparison of closed-loop virtual users (-vus/-duration) where slow servers throttle client request rate against open-model arrival rate (-rate/-rate-ramp) which keeps dispatching on a drift-free clock and measures both raw service latency and coordinated-omission-corrected latency, paired with load-balancer diagnostics (-conn-mode and -lb-header) measuring Jain's Fairness Index and skew verdicts.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#120d1f"/>
+      <stop offset="50%" stop-color="#1c162b"/>
+      <stop offset="100%" stop-color="#140f21"/>
+    </linearGradient>
+    <radialGradient id="glowCyan" cx="25%" cy="0%" r="48%">
+      <stop offset="0%" stop-color="#36f9f6" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#1c162b" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowPink" cx="78%" cy="0%" r="48%">
+      <stop offset="0%" stop-color="#f92aad" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#1c162b" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="titleGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#36f9f6"/>
+      <stop offset="55%" stop-color="#ff7edb"/>
+      <stop offset="100%" stop-color="#fede5d"/>
+    </linearGradient>
+    <linearGradient id="horizon" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#36f9f6"/>
+      <stop offset="50%" stop-color="#ff7edb"/>
+      <stop offset="100%" stop-color="#fede5d"/>
+    </linearGradient>
+    <marker id="arrCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0,1 L9,5 L0,9 z" fill="#36f9f6"/>
+    </marker>
+    <marker id="arrPink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0,1 L9,5 L0,9 z" fill="#ff7edb"/>
+    </marker>
+    <marker id="arrYellow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0,1 L9,5 L0,9 z" fill="#fede5d"/>
+    </marker>
+  </defs>
+
+  <!-- Opaque Background -->
+  <rect width="1200" height="560" fill="url(#bg)"/>
+  <rect width="1200" height="560" fill="url(#glowCyan)"/>
+  <rect width="1200" height="560" fill="url(#glowPink)"/>
+
+  <!-- Header -->
+  <text x="36" y="44" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="23" font-weight="800" letter-spacing="1" fill="url(#titleGrad)">TRAFFIC MODELS &amp; LOAD-BALANCER DIAGNOSTICS</text>
+  <text x="36" y="66" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" fill="#c9bfe0">Pick closed-loop users for stateful journeys or open-model arrival rates to expose coordinated omission — and verify replica fairness</text>
+  <rect x="36" y="80" width="1128" height="2" rx="1" fill="url(#horizon)" opacity="0.85"/>
+
+  <!-- ==================== LEFT PANEL: CLOSED-LOOP ==================== -->
+  <rect x="36" y="98" width="552" height="266" rx="14" fill="#1e1730" stroke="#36f9f6" stroke-opacity="0.55" stroke-width="1.4"/>
+  <text x="56" y="126" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="15.5" font-weight="700" fill="#36f9f6">Closed-Loop Virtual Users</text>
+  <rect x="394" y="108" width="176" height="24" rx="12" fill="#152b36" stroke="#36f9f6" stroke-opacity="0.5"/>
+  <text x="482" y="124" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#36f9f6">-vus N -duration 60s</text>
+
+  <!-- Closed-loop flow boxes -->
+  <rect x="56" y="148" width="126" height="52" rx="8" fill="#27203f" stroke="#36f9f6" stroke-opacity="0.6"/>
+  <text x="119" y="170" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="700" fill="#ffffff">N Lemmings</text>
+  <text x="119" y="187" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" fill="#b7aed1">fixed pool</text>
+
+  <line x1="182" y1="174" x2="218" y2="174" stroke="#36f9f6" stroke-width="1.8" marker-end="url(#arrCyan)"/>
+
+  <rect x="224" y="148" width="144" height="52" rx="8" fill="#27203f" stroke="#36f9f6" stroke-opacity="0.6"/>
+  <text x="296" y="170" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="700" fill="#ffffff">Send &amp; Wait</text>
+  <text x="296" y="187" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" fill="#b7aed1">blocks on reply</text>
+
+  <line x1="368" y1="174" x2="404" y2="174" stroke="#36f9f6" stroke-width="1.8" marker-end="url(#arrCyan)"/>
+
+  <rect x="410" y="148" width="158" height="52" rx="8" fill="#27203f" stroke="#72f1b8" stroke-opacity="0.6"/>
+  <text x="489" y="170" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="700" fill="#72f1b8">Think &amp; Loop</text>
+  <text x="489" y="187" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" fill="#b7aed1">cookies + {{var}}</text>
+
+  <!-- Loopback arrow -->
+  <path d="M489,200 L489,220 L119,220 L119,205" fill="none" stroke="#36f9f6" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrCyan)"/>
+
+  <!-- Explanation bullets -->
+  <rect x="56" y="236" width="512" height="112" rx="10" fill="#171226" stroke="#36f9f6" stroke-opacity="0.28"/>
+  <text x="72" y="260" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700" fill="#ffffff">When the server slows down:</text>
+  <text x="72" y="280" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" fill="#d3cae8">• Workers wait for responses, so achieved RPS naturally drops.</text>
+  <text x="72" y="300" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5" fill="#d3cae8">• Ideal for stateful user journeys, cookie flows &amp; capacity ceilings.</text>
+  <text x="72" y="328" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#36f9f6">Also: -terrain T -pack P -limit L -ramp 30s -ramp-shape fibonacci</text>
+
+  <!-- ==================== RIGHT PANEL: OPEN-MODEL ==================== -->
+  <rect x="612" y="98" width="552" height="266" rx="14" fill="#1e1730" stroke="#ff7edb" stroke-opacity="0.6" stroke-width="1.4"/>
+  <text x="632" y="126" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="15.5" font-weight="700" fill="#ff7edb">Open-Model Arrival Rate</text>
+  <rect x="944" y="108" width="200" height="24" rx="12" fill="#33183b" stroke="#ff7edb" stroke-opacity="0.55"/>
+  <text x="1044" y="124" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#ff7edb">-rate-ramp 50/s:500/s</text>
+
+  <!-- Open-model flow boxes -->
+  <rect x="632" y="148" width="144" height="52" rx="8" fill="#2a1d3e" stroke="#ff7edb" stroke-opacity="0.6"/>
+  <text x="704" y="170" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="700" fill="#ffffff">Drift-Free Clock</text>
+  <text x="704" y="187" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" fill="#e0b8e6">exact ScheduledAt</text>
+
+  <line x1="776" y1="174" x2="810" y2="174" stroke="#ff7edb" stroke-width="1.8" marker-end="url(#arrPink)"/>
+
+  <rect x="816" y="148" width="148" height="52" rx="8" fill="#2a1d3e" stroke="#ff7edb" stroke-opacity="0.6"/>
+  <text x="890" y="170" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="700" fill="#ffffff">Bounded Queue</text>
+  <text x="890" y="187" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" fill="#ff8b39">shed → rate.dropped</text>
+
+  <line x1="964" y1="174" x2="998" y2="174" stroke="#ff7edb" stroke-width="1.8" marker-end="url(#arrPink)"/>
+
+  <rect x="1004" y="148" width="140" height="52" rx="8" fill="#2a1d3e" stroke="#fede5d" stroke-opacity="0.6"/>
+  <text x="1074" y="170" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="700" fill="#fede5d">Worker Pool</text>
+  <text x="1074" y="187" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" fill="#d3cae8">-rate-max-workers</text>
+
+  <!-- Dual Latency Visual Bar -->
+  <rect x="632" y="216" width="512" height="132" rx="10" fill="#171226" stroke="#ff7edb" stroke-opacity="0.32"/>
+  <text x="648" y="239" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700" fill="#ffffff">Coordinated-Omission-Free Dual Latency</text>
+
+  <!-- Timeline segments -->
+  <text x="648" y="264" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" fill="#c9bfe0">ScheduledAt</text>
+  <text x="822" y="264" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" fill="#c9bfe0">WorkerStart</text>
+  <text x="1058" y="264" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" fill="#c9bfe0">FinishedAt</text>
+
+  <!-- Queue Delay segment -->
+  <rect x="648" y="272" width="174" height="24" rx="5" fill="#ff8b39" fill-opacity="0.28" stroke="#ff8b39" stroke-width="1.2"/>
+  <text x="735" y="288" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11" font-weight="700" fill="#ff8b39">QueueDelay</text>
+
+  <!-- Service Time segment -->
+  <rect x="824" y="272" width="302" height="24" rx="5" fill="#36f9f6" fill-opacity="0.22" stroke="#36f9f6" stroke-width="1.2"/>
+  <text x="975" y="288" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11" font-weight="700" fill="#36f9f6">Raw Service Latency (p50 / p95 / p99)</text>
+
+  <!-- Corrected bracket bar -->
+  <line x1="648" y1="306" x2="1126" y2="306" stroke="#ff7edb" stroke-width="2"/>
+  <line x1="648" y1="301" x2="648" y2="311" stroke="#ff7edb" stroke-width="2"/>
+  <line x1="1126" y1="301" x2="1126" y2="311" stroke="#ff7edb" stroke-width="2"/>
+  <text x="887" y="324" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11" font-weight="700" fill="#ff7edb">Corrected Latency = max(FinishedAt − ScheduledAt, Service)</text>
+  <text x="887" y="340" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#c9bfe0">Exposed side-by-side in Reports, Admin Portal &amp; Prometheus</text>
+
+  <!-- ==================== BOTTOM PANEL: LOAD-BALANCER DIAGNOSTICS ==================== -->
+  <rect x="36" y="384" width="1128" height="150" rx="14" fill="#1e1730" stroke="#fede5d" stroke-opacity="0.55" stroke-width="1.4"/>
+  <text x="56" y="411" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="15.5" font-weight="700" fill="#fede5d">Load-Balancer Diagnostics &amp; Multi-Target Pools</text>
+  <text x="1144" y="411" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#fede5d">-hit url1,url2 · -conn-mode reuse|http1|fresh · -lb-header X-Served-By</text>
+
+  <!-- Left box: Connection Mode -->
+  <rect x="56" y="426" width="286" height="90" rx="10" fill="#261f3d" stroke="#fede5d" stroke-opacity="0.4"/>
+  <text x="72" y="448" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="700" fill="#ffffff">1. Choose Transport Mode</text>
+  <text x="72" y="468" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11" fill="#36f9f6">reuse</text>
+  <text x="114" y="468" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#d3cae8">HTTP/2 keep-alive (spots pinning)</text>
+  <text x="72" y="486" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11" fill="#ff7edb">http1</text>
+  <text x="114" y="486" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#d3cae8">HTTP/1.1 keep-alive pool</text>
+  <text x="72" y="504" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11" fill="#72f1b8">fresh</text>
+  <text x="114" y="504" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#d3cae8">New TCP+TLS/req (tests L7 spread)</text>
+
+  <line x1="342" y1="471" x2="376" y2="471" stroke="#fede5d" stroke-width="1.8" marker-end="url(#arrYellow)"/>
+
+  <!-- Middle box: Backend Distribution Bars -->
+  <rect x="382" y="426" width="388" height="90" rx="10" fill="#261f3d" stroke="#fede5d" stroke-opacity="0.4"/>
+  <text x="398" y="447" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#ffffff">2. Track Replicas (-lb-header / gRPC metadata)</text>
+
+  <!-- Mini horizontal bars -->
+  <text x="398" y="467" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11" fill="#d3cae8">pod-a</text>
+  <rect x="448" y="457" width="210" height="11" rx="4" fill="#36f9f6" fill-opacity="0.85"/>
+  <text x="666" y="467" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" fill="#36f9f6">62% (skewed!)</text>
+
+  <text x="398" y="485" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11" fill="#d3cae8">pod-b</text>
+  <rect x="448" y="475" width="72" height="11" rx="4" fill="#ff7edb" fill-opacity="0.85"/>
+  <text x="528" y="485" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" fill="#ff7edb">21%</text>
+
+  <text x="398" y="503" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11" fill="#d3cae8">pod-c</text>
+  <rect x="448" y="493" width="58" height="11" rx="4" fill="#72f1b8" fill-opacity="0.85"/>
+  <text x="514" y="503" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" fill="#72f1b8">17%</text>
+
+  <line x1="770" y1="471" x2="804" y2="471" stroke="#fede5d" stroke-width="1.8" marker-end="url(#arrYellow)"/>
+
+  <!-- Right box: Automated Verdict -->
+  <rect x="810" y="426" width="334" height="90" rx="10" fill="#261f3d" stroke="#72f1b8" stroke-opacity="0.5"/>
+  <text x="826" y="448" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="700" fill="#ffffff">3. Automated Fairness Verdict</text>
+  <text x="826" y="469" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#d3cae8">Computes <tspan fill="#72f1b8" font-weight="700">Jain's Fairness Index</tspan> &amp; <tspan fill="#fede5d" font-weight="700">Max Skew %</tspan></text>
+
+  <!-- Verdict pills -->
+  <rect x="826" y="482" width="72" height="22" rx="11" fill="#18342d" stroke="#72f1b8" stroke-opacity="0.6"/>
+  <text x="862" y="497" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" font-weight="700" fill="#72f1b8">balanced</text>
+
+  <rect x="906" y="482" width="66" height="22" rx="11" fill="#3a2c17" stroke="#fede5d" stroke-opacity="0.6"/>
+  <text x="939" y="497" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" font-weight="700" fill="#fede5d">skewed</text>
+
+  <rect x="980" y="482" width="64" height="22" rx="11" fill="#3b192d" stroke="#ff7edb" stroke-opacity="0.6"/>
+  <text x="1012" y="497" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" font-weight="700" fill="#ff7edb">pinned</text>
+
+  <rect x="1052" y="482" width="62" height="22" rx="11" fill="#27213d" stroke="#b39ddb" stroke-opacity="0.6"/>
+  <text x="1083" y="497" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" font-weight="700" fill="#d1c4e9">single</text>
+</svg>

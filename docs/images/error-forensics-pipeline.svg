@@ -1,0 +1,139 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="510" viewBox="0 0 1200 510" role="img" aria-labelledby="ef-title ef-desc">
+  <title id="ef-title">Non-Blocking 4-Part Error Forensics Pipeline</title>
+  <desc id="ef-desc">When a stateful lemming encounters an HTTP error or check failure, Coordinator.Submit reserves a slot in O(1) without blocking load generation. Ephemeral incognito pure-Go Chrome CDP workers and optional Browser Scouts capture 4 artifacts (session and cookie jar state, JS console errors, incognito screenshot, and secret-scrubbed response body) into a bounded store streamed live to the Admin Triage Portal and embedded in HTML reports.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#120d1f"/>
+      <stop offset="50%" stop-color="#1c162b"/>
+      <stop offset="100%" stop-color="#140f21"/>
+    </linearGradient>
+    <radialGradient id="glowPink" cx="50%" cy="0%" r="55%">
+      <stop offset="0%" stop-color="#f92aad" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#1c162b" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowOrange" cx="85%" cy="10%" r="38%">
+      <stop offset="0%" stop-color="#ff8b39" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#1c162b" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="titleGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ff7edb"/>
+      <stop offset="55%" stop-color="#ff8b39"/>
+      <stop offset="100%" stop-color="#fede5d"/>
+    </linearGradient>
+    <linearGradient id="horizon" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#f92aad"/>
+      <stop offset="50%" stop-color="#ff8b39"/>
+      <stop offset="100%" stop-color="#36f9f6"/>
+    </linearGradient>
+    <marker id="arrPink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0,1 L9,5 L0,9 z" fill="#ff7edb"/>
+    </marker>
+    <marker id="arrCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0,1 L9,5 L0,9 z" fill="#36f9f6"/>
+    </marker>
+    <marker id="arrMint" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0,1 L9,5 L0,9 z" fill="#72f1b8"/>
+    </marker>
+  </defs>
+
+  <!-- Opaque Background -->
+  <rect width="1200" height="510" fill="url(#bg)"/>
+  <rect width="1200" height="510" fill="url(#glowPink)"/>
+  <rect width="1200" height="510" fill="url(#glowOrange)"/>
+
+  <!-- Header -->
+  <text x="36" y="44" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="23" font-weight="800" letter-spacing="1" fill="url(#titleGrad)">AUTOMATIC 4-PART ERROR FORENSICS PIPELINE</text>
+  <text x="36" y="66" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" fill="#c9bfe0">Capture real Chrome screenshots, console errors, session cookies &amp; scrubbed bodies on failure — with zero load-path blocking</text>
+  <rect x="974" y="26" width="190" height="26" rx="13" fill="#33183b" stroke="#ff7edb" stroke-opacity="0.6"/>
+  <text x="1069" y="43" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#ff7edb">PURE-GO CHROME CDP</text>
+  <rect x="36" y="80" width="1128" height="2" rx="1" fill="url(#horizon)" opacity="0.85"/>
+
+  <!-- ==================== STAGE 1: HOT PATH (ZERO BLOCKING) ==================== -->
+  <rect x="36" y="104" width="236" height="252" rx="14" fill="#211a33" stroke="#36f9f6" stroke-opacity="0.55" stroke-width="1.3"/>
+  <text x="54" y="130" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11" font-weight="700" fill="#36f9f6">1 · HOT LOAD PATH</text>
+
+  <rect x="52" y="144" width="204" height="66" rx="9" fill="#2c2246" stroke="#ff5370" stroke-opacity="0.7"/>
+  <text x="154" y="168" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#ffffff">Lemming Hits Error</text>
+  <text x="154" y="187" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" fill="#ff8fa3">HTTP 500 / 503 / 200 soft-err</text>
+  <text x="154" y="202" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" fill="#c9bfe0">or want-* assertion fail</text>
+
+  <line x1="154" y1="210" x2="154" y2="236" stroke="#36f9f6" stroke-width="1.8" marker-end="url(#arrCyan)"/>
+
+  <rect x="52" y="242" width="204" height="96" rx="9" fill="#171226" stroke="#36f9f6" stroke-opacity="0.5"/>
+  <text x="154" y="264" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11.5" font-weight="700" fill="#36f9f6">O(1) TryReserve()</text>
+  <text x="64" y="284" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#d3cae8">• Dedup by error fingerprint</text>
+  <text x="64" y="302" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#d3cae8">• Caps: -capture-per-error</text>
+  <text x="64" y="320" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#72f1b8">• Full? Drop &amp; continue!</text>
+
+  <!-- Arrow Stage 1 -> Stage 2 -->
+  <line x1="272" y1="230" x2="312" y2="230" stroke="#ff7edb" stroke-width="2" marker-end="url(#arrPink)"/>
+  <text x="292" y="220" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10" fill="#ff7edb">async</text>
+
+  <!-- ==================== STAGE 2: ASYNC CDP POOL & SCOUTS ==================== -->
+  <rect x="318" y="104" width="248" height="252" rx="14" fill="#211a33" stroke="#ff7edb" stroke-opacity="0.6" stroke-width="1.3"/>
+  <text x="336" y="130" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11" font-weight="700" fill="#ff7edb">2 · ISOLATED CAPTURE POOL</text>
+
+  <!-- CDP Workers -->
+  <rect x="334" y="144" width="216" height="98" rx="9" fill="#2c1d3b" stroke="#ff7edb" stroke-opacity="0.6"/>
+  <text x="348" y="166" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#ffffff">Pure-Go CDP Workers</text>
+  <text x="348" y="185" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#d3cae8">• Ephemeral incognito context</text>
+  <text x="348" y="203" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#d3cae8">• RFC 6265 cookie transfer</text>
+  <text x="348" y="221" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#d3cae8">• SafeDialContext + 0700 profile</text>
+
+  <!-- Browser Scouts -->
+  <rect x="334" y="254" width="216" height="84" rx="9" fill="#251d3a" stroke="#fede5d" stroke-opacity="0.55"/>
+  <text x="348" y="276" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#fede5d">Browser Scouts (-scouts N)</text>
+  <text x="348" y="295" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#d3cae8">Proactively visit pages in real</text>
+  <text x="348" y="312" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#d3cae8">Chrome to catch client-side JS</text>
+  <text x="348" y="328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#d3cae8">crashes even on HTTP 200 OK.</text>
+
+  <!-- Arrow Stage 2 -> Stage 3 -->
+  <line x1="566" y1="230" x2="606" y2="230" stroke="#ff7edb" stroke-width="2" marker-end="url(#arrPink)"/>
+
+  <!-- ==================== STAGE 3: 4-PART ARTIFACT ==================== -->
+  <rect x="612" y="104" width="286" height="252" rx="14" fill="#211a33" stroke="#ff8b39" stroke-opacity="0.65" stroke-width="1.3"/>
+  <text x="630" y="130" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11" font-weight="700" fill="#ff8b39">3 · 4-PART ERROR ARTIFACT</text>
+
+  <rect x="628" y="144" width="254" height="44" rx="8" fill="#171226" stroke="#36f9f6" stroke-opacity="0.45"/>
+  <text x="642" y="163" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11.5" font-weight="700" fill="#36f9f6">1. Session &amp; Cookie State</text>
+  <text x="642" y="179" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" fill="#c9bfe0">Lemming #id, jar health, HMAC hash</text>
+
+  <rect x="628" y="196" width="254" height="44" rx="8" fill="#171226" stroke="#fede5d" stroke-opacity="0.45"/>
+  <text x="642" y="215" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11.5" font-weight="700" fill="#fede5d">2. JS Console &amp; Exceptions</text>
+  <text x="642" y="231" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#c9bfe0">Uncaught TypeErrors, stack traces, logs</text>
+
+  <rect x="628" y="248" width="254" height="44" rx="8" fill="#171226" stroke="#ff7edb" stroke-opacity="0.5"/>
+  <text x="642" y="267" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11.5" font-weight="700" fill="#ff7edb">3. Incognito Screenshot</text>
+  <text x="642" y="283" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#c9bfe0">Bounded ≤ 2 MiB JPEG/PNG visual proof</text>
+
+  <rect x="628" y="300" width="254" height="44" rx="8" fill="#171226" stroke="#72f1b8" stroke-opacity="0.45"/>
+  <text x="642" y="319" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11.5" font-weight="700" fill="#72f1b8">4. Secret-Scrubbed Body</text>
+  <text x="642" y="335" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#c9bfe0">Parsed JSON/HTML with tokens redacted</text>
+
+  <!-- Arrow Stage 3 -> Stage 4 -->
+  <line x1="898" y1="230" x2="938" y2="230" stroke="#72f1b8" stroke-width="2" marker-end="url(#arrMint)"/>
+
+  <!-- ==================== STAGE 4: TRIAGE & DELIVERY ==================== -->
+  <rect x="944" y="104" width="220" height="252" rx="14" fill="#211a33" stroke="#72f1b8" stroke-opacity="0.6" stroke-width="1.3"/>
+  <text x="962" y="130" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11" font-weight="700" fill="#72f1b8">4 · LIVE TRIAGE &amp; EXPORT</text>
+
+  <rect x="960" y="144" width="188" height="94" rx="9" fill="#271d3d" stroke="#ff7edb" stroke-opacity="0.55"/>
+  <text x="974" y="167" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#ff7edb">Admin Portal</text>
+  <text x="974" y="186" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#d3cae8">• Live Forensics Gallery</text>
+  <text x="974" y="204" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#d3cae8">• 4-panel inspector modal</text>
+  <text x="974" y="222" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#d3cae8">• -review hold &amp; triage tags</text>
+
+  <rect x="960" y="250" width="188" height="90" rx="9" fill="#182f2b" stroke="#72f1b8" stroke-opacity="0.55"/>
+  <text x="974" y="273" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#72f1b8">HTML / JSON Report</text>
+  <text x="974" y="292" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#d3cae8">• Embedded screenshots</text>
+  <text x="974" y="310" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#d3cae8">• Triage notes preserved</text>
+  <text x="974" y="328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#d3cae8">• Local / S3 / SMTP ready</text>
+
+  <!-- ==================== BOTTOM SAFETY STRIP ==================== -->
+  <rect x="36" y="376" width="1128" height="106" rx="12" fill="#181228" stroke="#8e7cc3" stroke-opacity="0.45"/>
+  <text x="56" y="402" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11.5" font-weight="700" fill="#fede5d">SAFETY &amp; BACKPRESSURE GUARANTEES</text>
+
+  <text x="56" y="427" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#dfd7f2">• <tspan fill="#36f9f6" font-weight="700">Non-GET / Non-HTTP Safe:</tspan> POST/PUT/DELETE, gRPC, MCP, WS &amp; SSE failures never replay mutations in Chrome — they fall back to protocol-only forensics.</text>
+  <text x="56" y="449" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#dfd7f2">• <tspan fill="#ff7edb" font-weight="700">Graceful Ctrl-C Drain:</tspan> Worker context detaches via context.WithoutCancel so interrupting load still drains queued captures (up to 15s) before reporting.</text>
+  <text x="56" y="471" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#dfd7f2">• <tspan fill="#72f1b8" font-weight="700">Loopback-Only CDP:</tspan> Auto-detects local Chrome/Chromium; remote -cdp-url is rejected fail-closed unless explicitly opted in with -allow-remote-cdp.</text>
+</svg>
