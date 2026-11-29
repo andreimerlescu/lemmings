@@ -2156,3 +2156,51 @@ func TestInterpolateStep_GRPCMetadataRejectsWhitespace(t *testing.T) {
 		}
 	})
 }
+
+func TestApplyOutcomeToVisit_GRPCLifespanDeadlineSkew(t *testing.T) {
+	t.Parallel()
+
+	grpcDeadlineOut := protocol.CallOutcome{
+		Protocol:   protocol.GRPC,
+		GRPCCode:   "DeadlineExceeded",
+		StatusCode: http.StatusGatewayTimeout,
+		ErrorKind:  "grpc-deadlineexceeded",
+		Err:        errors.New("rpc error: code = DeadlineExceeded desc = context deadline exceeded"),
+	}
+
+	t.Run("near lifespan expiry classified as cancelled", func(t *testing.T) {
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Millisecond)
+		defer cancel()
+
+		var v Visit
+		applyOutcomeToVisit(&v, grpcDeadlineOut, start, ctx, 10*time.Second)
+		if !v.Cancelled || v.Failed {
+			t.Errorf("expected Cancelled=true Failed=false near lifespan expiry, got Cancelled=%v Failed=%v", v.Cancelled, v.Failed)
+		}
+	})
+
+	t.Run("server DeadlineExceeded with ample lifespan stays failed", func(t *testing.T) {
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		var v Visit
+		applyOutcomeToVisit(&v, grpcDeadlineOut, start, ctx, 10*time.Second)
+		if v.Cancelled || !v.Failed {
+			t.Errorf("expected Cancelled=false Failed=true with 5s lifespan left, got Cancelled=%v Failed=%v", v.Cancelled, v.Failed)
+		}
+	})
+
+	t.Run("per-request timeout shorter than lifespan stays failed", func(t *testing.T) {
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+		defer cancel()
+
+		var v Visit
+		applyOutcomeToVisit(&v, grpcDeadlineOut, start, ctx, 10*time.Millisecond)
+		if v.Cancelled || !v.Failed {
+			t.Errorf("expected Cancelled=false Failed=true when request timeout < lifespan, got Cancelled=%v Failed=%v", v.Cancelled, v.Failed)
+		}
+	})
+}

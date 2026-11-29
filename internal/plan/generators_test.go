@@ -8,7 +8,6 @@ import (
 	"math/rand"
 	"net/netip"
 	"net/url"
-	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -192,18 +191,25 @@ func TestEvalGenerator_All46BuiltIns(t *testing.T) {
 	if wCounts["a"] <= wCounts["b"] || wCounts["b"] <= wCounts["c"] {
 		t.Errorf("weighted distribution unexpected: %v", wCounts)
 	}
-	// range_seq wraps cleanly
-	var seqOut []string
+	// range_seq wraps cleanly across the inclusive range [1001, 1003] regardless
+	// of prior counter state (safe under go test -count=N).
+	var seqOut []int
 	for range 5 {
 		got, err := EvalGenerator("range_seq", []string{"1001", "1003"}, ctx)
 		if err != nil {
 			t.Fatalf("range_seq: %v", err)
 		}
-		seqOut = append(seqOut, got)
+		v, err := strconv.Atoi(got)
+		if err != nil || v < 1001 || v > 1003 {
+			t.Fatalf("range_seq out of [1001,1003]: %q", got)
+		}
+		seqOut = append(seqOut, v)
 	}
-	wantRangeSeq := []string{"1001", "1002", "1003", "1001", "1002"}
-	if !reflect.DeepEqual(seqOut, wantRangeSeq) {
-		t.Errorf("range_seq = %v, want %v", seqOut, wantRangeSeq)
+	for i := 1; i < len(seqOut); i++ {
+		want := 1001 + (seqOut[i-1]-1001+1)%3
+		if seqOut[i] != want {
+			t.Errorf("range_seq[%d] = %d, want %d (full sequence: %v)", i, seqOut[i], want, seqOut)
+		}
 	}
 
 	// Timestamps
