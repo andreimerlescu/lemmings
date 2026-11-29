@@ -900,8 +900,8 @@ func TestReporter_AssetsQueueConcertScoutsAndTraces(t *testing.T) {
 	rep.CloseTrace()
 
 	d := rep.Result()
-	if d.SchemaVersion != "2.0" {
-		t.Errorf("SchemaVersion = %q, want 2.0", d.SchemaVersion)
+	if d.SchemaVersion != "2.1" {
+		t.Errorf("SchemaVersion = %q, want 2.1", d.SchemaVersion)
 	}
 	if d.TotalLemmings != 10 || d.LemmingsStarted != 7 || d.LemmingsCompleted != 5 || d.LemmingsUnborn != 3 {
 		t.Errorf("lemming counts = total:%d started:%d completed:%d unborn:%d",
@@ -963,7 +963,7 @@ func TestReporter_AssetsQueueConcertScoutsAndTraces(t *testing.T) {
 		"## concert passes & bans",
 		"## browser scouts",
 		"7 started, 5 completed, 3 never started",
-		"schema 2.0",
+		"schema 2.1",
 	} {
 		if !strings.Contains(rendered.Markdown, want) {
 			t.Errorf("Markdown missing expected section/text %q", want)

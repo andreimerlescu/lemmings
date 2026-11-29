@@ -38,6 +38,127 @@
 | waiting room      | {{formatInt .TotalWaitingRoom}} lemmings held |
 | checksum changes  | {{formatInt .ChecksumChanges}} |
 | error artifacts   | {{formatInt .Forensics.Stats.Captured}} ({{formatInt .Forensics.Stats.WithScreenshots}} screenshots) |
+{{if .Capacity}}
+## capacity benchmark
+
+> **Verdict:** {{mdCell .Capacity.Verdict}}
+
+| metric | value |
+|--------|-------|
+| recommended max | {{if and (gt .Capacity.Options.Terrains 1) .Capacity.RecommendedPerTerrain}}{{.Capacity.RecommendedPerTerrain}} × {{.Capacity.Options.Terrains}} = {{.Capacity.RecommendedMax}}{{else}}{{.Capacity.RecommendedMax}}{{end}} concurrent lemmings |
+| best throughput | {{float1 .Capacity.Best.RPS}} req/s (p95 {{ms .Capacity.Best.P95}}, {{pct .Capacity.Best.FailureRate}} fail) |
+| peak throughput | {{float1 .Capacity.Peak.RPS}} req/s at {{if and (gt .Capacity.Options.Terrains 1) .Capacity.Peak.PerTerrain}}{{.Capacity.Peak.PerTerrain}} × {{.Capacity.Options.Terrains}} = {{.Capacity.Peak.Concurrency}}{{else}}{{.Capacity.Peak.Concurrency}}{{end}} concurrent lemmings |
+| levels probed   | {{len .Capacity.Levels}} |{{if gt .Capacity.Options.Terrains 1}}
+| terrains        | {{.Capacity.Options.Terrains}} (per-terrain start {{.Capacity.Options.Start}}, max {{.Capacity.Options.Max}}) |{{end}}{{if .Capacity.Options.TargetP95}}
+| slo p95 target  | {{ms .Capacity.Options.TargetP95}} |{{end}}{{if .Capacity.AtMax}}
+| ceiling reached | yes (max {{if gt .Capacity.Options.Terrains 1}}{{.Capacity.Options.Max}} × {{.Capacity.Options.Terrains}} = {{mul .Capacity.Options.Max .Capacity.Options.Terrains}}{{else}}{{.Capacity.Options.Max}}{{end}}) |{{end}}{{if .Capacity.FellBack}}
+| fallback        | fell back from unconfirmed {{.Capacity.Unconfirmed}} |{{end}}{{if .Capacity.Interrupted}}
+| interrupted     | yes |{{end}}
+{{if .Capacity.Levels}}
+| phase | lemmings | visits | errors | fail% | p50 | p95 | p99 | rps | result |
+|-------|----------|--------|--------|-------|-----|-----|-----|-----|--------|
+{{range .Capacity.Levels -}}
+| {{mdCell .Phase}} | {{if and (gt $.Capacity.Options.Terrains 1) .PerTerrain}}{{.PerTerrain}} × {{$.Capacity.Options.Terrains}} = {{.Concurrency}}{{else}}{{.Concurrency}}{{end}} | {{formatInt .Visits}} | {{formatInt .Errors}} | {{pct .FailureRate}} | {{ms .P50}} | {{ms .P95}} | {{ms .P99}} | {{float1 .RPS}} | {{if .Passed}}PASS{{else}}**FAIL**{{if .Reason}} ({{mdCell .Reason}}){{end}}{{end}} |
+{{end}}{{end}}{{end}}{{if .Rate}}
+## open-model arrival rate & coordinated omission
+
+| metric | value |
+|--------|-------|
+| target rate     | {{float1 .Rate.TargetRPS}} req/s{{if and .Rate.EndRPS (ne .Rate.EndRPS .Rate.TargetRPS)}} → {{float1 .Rate.EndRPS}} req/s{{end}} |
+| achieved rate   | {{float1 .Rate.AchievedRPS}} req/s |
+| dispatches      | {{formatInt .Rate.Scheduled}} scheduled · {{formatInt .Rate.Completed}} completed · {{formatInt .Rate.Dropped}} dropped |
+| workers         | peak {{formatInt .Rate.PeakWorkers}} / max {{.Rate.MaxWorkers}} |
+| max queue delay | {{ms .Rate.MaxQueueDelay}} |
+
+| percentile | raw service latency | coordinated-omission corrected |
+|------------|---------------------|--------------------------------|
+| p50        | {{ms .P50}} | {{ms .Rate.CorrectedP50}} |
+| p95        | {{ms .P95}} | {{ms .Rate.CorrectedP95}} |
+| p99        | {{ms .P99}} | {{ms .Rate.CorrectedP99}} |
+{{end}}{{if .TLS}}
+## tls compliance & certificate telemetry
+
+| metric | value |
+|--------|-------|
+| min tls configured | {{mdCell .TLS.MinVersionConfigured}} |
+| mutual tls (mtls)  | {{if .TLS.MutualTLS}}enabled{{else}}disabled{{end}} |
+| handshakes         | {{formatInt .TLS.Handshakes}} |
+| handshake errors   | {{formatInt .TLS.HandshakeErrors}} |{{if .TLS.CertSubject}}
+| cert subject       | {{mdCell .TLS.CertSubject}} |{{end}}{{if .TLS.CertIssuer}}
+| cert issuer        | {{mdCell .TLS.CertIssuer}} |{{end}}{{if not .TLS.CertNotAfter.IsZero}}
+| cert expires       | {{utc .TLS.CertNotAfter}} ({{.TLS.CertDaysLeft}} days left{{if .TLS.ExpiryWarning}} — **WARNING: <30d**{{end}}) |{{end}}
+{{if .TLS.Versions}}
+### negotiated tls versions
+
+| version | count | share |
+|---------|-------|-------|
+{{range .TLS.Versions -}}
+| {{mdCell .Label}} | {{formatInt .Count}} | {{pct .Share}} |
+{{end}}{{end}}{{if .TLS.Ciphers}}
+### negotiated cipher suites
+
+| cipher suite | count | share |
+|--------------|-------|-------|
+{{range .TLS.Ciphers -}}
+| {{mdCell .Label}} | {{formatInt .Count}} | {{pct .Share}} |
+{{end}}{{end}}{{if .TLS.ALPNs}}
+### negotiated alpn protocols
+
+| alpn | count | share |
+|------|-------|-------|
+{{range .TLS.ALPNs -}}
+| {{mdCell .Label}} | {{formatInt .Count}} | {{pct .Share}} |
+{{end}}{{end}}{{end}}{{if .Protocol}}
+## protocol operations
+
+| attribute | value |
+|-----------|-------|
+| protocol  | {{mdCell .Protocol.Name}} |{{if .Protocol.Transport}}
+| transport | {{mdCell .Protocol.Transport}} |{{end}}{{if .Protocol.ServerName}}
+| server    | {{mdCell .Protocol.ServerName}}{{if .Protocol.ServerVersion}} {{mdCell .Protocol.ServerVersion}}{{end}} |{{end}}{{if .Protocol.ProtocolVersion}}
+| protocol version | {{mdCell .Protocol.ProtocolVersion}} |{{end}}{{if or .Protocol.GRPCServices .Protocol.GRPCMethodsKept .Protocol.GRPCMethodsSkipped}}
+| grpc methods | {{.Protocol.GRPCMethodsKept}} kept, {{.Protocol.GRPCMethodsSkipped}} skipped |{{end}}{{if or .Protocol.WSFramesSent .Protocol.WSFramesRecv (eq .Protocol.Name "ws")}}
+| ws frames sent | {{formatInt .Protocol.WSFramesSent}} |
+| ws frames recv | {{formatInt .Protocol.WSFramesRecv}} |{{end}}{{if or .Protocol.SSEEvents .Protocol.TTFEP50 .Protocol.TTFEP95 (eq .Protocol.Name "sse")}}
+| sse events | {{formatInt .Protocol.SSEEvents}} |
+| ttfe p50   | {{ms .Protocol.TTFEP50}} |
+| ttfe p95   | {{ms .Protocol.TTFEP95}} |{{end}}
+{{if .Protocol.GRPCServices}}
+**Reflected gRPC services ({{len .Protocol.GRPCServices}}):** {{range $i, $s := .Protocol.GRPCServices}}{{if $i}}, {{end}}`{{mdCell $s}}`{{end}}
+{{end}}{{if .Protocol.DiscoveredTools}}
+**Discovered tools ({{len .Protocol.DiscoveredTools}}):** {{range $i, $t := .Protocol.DiscoveredTools}}{{if $i}}, {{end}}`{{mdCell $t}}`{{end}}
+{{end}}{{if .Protocol.SkippedTools}}
+### skipped tools
+
+| tool | reason |
+|------|--------|
+{{range .Protocol.SkippedTools -}}
+| {{mdCell .Name}} | {{mdCell .Reason}} |
+{{end}}{{end}}{{if .Protocol.Operations}}
+### operations
+
+| operation | hits | failed | fail% | p50 | p95 | p99 | bytes |
+|-----------|------|--------|-------|-----|-----|-----|-------|
+{{range .Protocol.Operations -}}
+| {{mdCell .Operation}} | {{formatInt .Hits}} | {{formatInt .Failed}} | {{pct .FailRate}} | {{ms .P50}} | {{ms .P95}} | {{ms .P99}} | {{.Bytes | formatBytesInt}} |
+{{end}}{{end}}{{end}}{{if .LoadBalancer}}
+## load-balancer distribution
+
+| metric | value |
+|--------|-------|
+| balance verdict | {{mdCell .LoadBalancer.BalanceVerdict}} |
+| unique backends | {{.LoadBalancer.BackendsCount}} |
+| jain fairness   | {{float3 .LoadBalancer.JainFairness}} |
+| max skew        | {{pct100 .LoadBalancer.MaxSkewPercent}} |{{if .LoadBalancer.Strategy}}
+| strategy        | {{mdCell .LoadBalancer.Strategy}} |{{end}}{{if .LoadBalancer.ConnMode}}
+| conn mode       | {{mdCell .LoadBalancer.ConnMode}} |{{end}}{{if .LoadBalancer.Headers}}
+| lb headers      | {{mdCell (join .LoadBalancer.Headers ", ")}} |{{end}}
+{{if .LoadBalancer.Backends}}
+| backend | hits | share | failed | fail% | reused% | p50 | p95 | p99 |
+|---------|------|-------|--------|-------|---------|-----|-----|-----|
+{{range .LoadBalancer.Backends -}}
+| {{mdCell .Backend}} | {{formatInt .Hits}} | {{pct100 .SharePercent}} | {{formatInt .Failed}} | {{pct .FailRate}} | {{pct100 .ReusedPercent}} | {{ms .P50}} | {{ms .P95}} | {{ms .P99}} |
+{{end}}{{end}}{{end}}
 {{if .Plan}}
 ## plan execution
 

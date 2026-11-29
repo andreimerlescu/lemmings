@@ -1,0 +1,49 @@
+# Server-Sent Events (SSE) telemetry stream workflow against Neon Arcade (/events).
+#
+# Start Neon Arcade in terminal 1:
+#   make demo
+#
+# Run in terminal 2:
+#   lemmings \
+#     -hit http://127.0.0.1:8080/events \
+#     -protocol sse \
+#     -plan examples/plans/sse-telemetry.yaml \
+#     -lb-header X-Served-By \
+#     -terrain 2 -pack 5 -until 20s -ramp 2s \
+#     -save-to ./reports
+
+name: sse-telemetry
+weight: 1
+stop-on-fail: true
+loop: true
+protocol: sse
+plan:
+  - name: stream-three-scores
+    path: /events
+    sse-events: 3
+    sse-duration: 5s
+    want-status: 200
+    want-event: score
+    want-headers:
+      - key: X-Served-By
+        begins-with: arcade-node-
+    want-body:
+      - contains: '"game":'
+      - contains: '"score":'
+    want-json:
+      - path: game
+        exists: true
+      - path: score
+        exists: true
+      - path: node
+        begins-with: arcade-node-
+
+  - name: resume-score-stream
+    path: /events
+    sse-events: 3
+    sse-duration: 5s
+    want-status: 200
+    want-event: score
+    want-body:
+      - contains: '"score":'
+      - contains: '"node":'

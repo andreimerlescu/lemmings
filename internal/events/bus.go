@@ -55,6 +55,10 @@ const (
 	ScoutStarted     Kind = "scout.started"
 	ScoutVisit       Kind = "scout.visit"
 	ScoutDone        Kind = "scout.done"
+
+	// Capacity test lifecycle.
+	CapacityLevel Kind = "capacity.level"
+	CapacityDone  Kind = "capacity.done"
 )
 
 // Event is the unit of communication on the EventBus.
@@ -103,6 +107,31 @@ type Event struct {
 	DropReason    string `json:"drop_reason,omitempty"`
 	ConsoleErrors int    `json:"console_errors,omitempty"`
 	ReviewStatus  string `json:"review_status,omitempty"`
+
+	// Protocol, backend, TLS, and streaming fields.
+	Protocol   string `json:"protocol,omitempty"`
+	Operation  string `json:"operation,omitempty"`
+	Backend    string `json:"backend,omitempty"`
+	TLSVersion string `json:"tls_version,omitempty"`
+	TLSCipher  string `json:"tls_cipher,omitempty"`
+	FramesSent int64  `json:"frames_sent,omitempty"`
+	FramesRecv int64  `json:"frames_recv,omitempty"`
+	SSEEvents  int64  `json:"sse_events,omitempty"`
+
+	// Open-loop pacing and coordinated-omission fields.
+	QueueDelay       time.Duration `json:"queue_delay_ns,omitempty"`
+	CorrectedLatency time.Duration `json:"corrected_latency_ns,omitempty"`
+	RateDropped      int64         `json:"rate_dropped,omitempty"`
+
+	// Capacity test summary fields.
+	Concurrency int           `json:"concurrency,omitempty"`
+	PerTerrain  int           `json:"per_terrain,omitempty"`
+	Terrains    int           `json:"terrains,omitempty"`
+	RPS         float64       `json:"rps,omitempty"`
+	P95         time.Duration `json:"p95_ns,omitempty"`
+	FailureRate float64       `json:"failure_rate,omitempty"`
+	LevelPassed bool          `json:"level_passed,omitempty"`
+	LevelPhase  string        `json:"level_phase,omitempty"`
 
 	// Payload carries optional bounded-context detail (e.g., *swarm.Visit,
 	// *swarm.Identity, *swarm.LifeLog, *forensics.Summary) for in-process

@@ -13,7 +13,14 @@
 <script type="application/json" id="config">{{CONFIG}}</script>
 
 <header class="top">
-  <div class="brand"><h1 class="wordmark">LEMMINGS</h1><span class="ver">v{{VERSION}}</span></div>
+  <div class="brand">
+    <h1 class="wordmark">LEMMINGS</h1>
+    <span class="ver">v{{VERSION}}</span>
+    <span id="proto-pill" class="proto-pill proto-http" title="Active protocol">HTTP</span>
+    <span id="cap-pill" class="proto-pill proto-capacity" title="Capacity search mode" hidden>CAPACITY</span>
+    <span id="rate-pill" class="proto-pill proto-rate" title="Open-model arrival rate mode" hidden>RATE</span>
+    <span id="mtls-pill" class="proto-pill proto-mtls" title="Mutual TLS active" hidden>mTLS</span>
+  </div>
   <div class="target"><span class="label">target</span><a id="target" href="{{HIT}}" rel="noreferrer noopener" target="_blank">{{HIT}}</a></div>
   <div class="clock">
     <span id="phase" class="phase" data-phase="connecting">connecting</span>
@@ -74,6 +81,174 @@
     </div>
   </aside>
 </main>
+
+<section class="card capacity-section" id="capacity-section" aria-label="Live capacity search" hidden>
+  <div class="cap-head">
+    <h2>capacity search <small id="cap-meta"></small></h2>
+    <div id="cap-verdict" class="cap-verdict searching" role="status">Searching…</div>
+  </div>
+  <div class="cap-grid">
+    <div class="cap-chart-col">
+      <div class="chart-wrap"><canvas class="chart cap-chart" id="chart-capacity" aria-label="Concurrency versus p95 latency and requests per second" role="img"></canvas></div>
+      <div class="legend">
+        <span><i class="lg-pink"></i>p95 latency</span>
+        <span><i class="lg-yellow"></i>throughput (req/s)</span>
+        <span id="cap-budget-legend" hidden><i class="dash lg-red"></i>p95 SLO</span>
+        <span id="cap-best-legend" hidden><i class="dash lg-green"></i>confirmed max</span>
+      </div>
+    </div>
+    <div class="cap-table-col">
+      <table>
+        <thead>
+          <tr>
+            <th>phase</th>
+            <th class="num">lemmings</th>
+            <th class="num">p95</th>
+            <th class="num">rps</th>
+            <th class="num">fail%</th>
+            <th>result</th>
+          </tr>
+        </thead>
+        <tbody id="cap-levels">
+          <tr><td colspan="6" class="muted">waiting for first capacity level…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="card rate-section" id="rate-section" aria-label="Arrival rate and coordinated omission" hidden>
+  <div class="section-head">
+    <h2>arrival rate &amp; coordinated omission <small id="rate-meta"></small></h2>
+    <div class="inline-metrics">
+      <span class="metric-chip" id="rate-target-chip">Target —</span>
+      <span class="metric-chip" id="rate-achieved-chip">Achieved —</span>
+      <span class="metric-chip" id="rate-dropped-chip">Dropped 0</span>
+      <span class="metric-chip" id="rate-workers-chip">Workers —</span>
+    </div>
+  </div>
+  <div class="rate-grid">
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>dispatch metric</th>
+            <th class="num">value</th>
+          </tr>
+        </thead>
+        <tbody id="rate-dispatch-body">
+          <tr><td colspan="2" class="muted">waiting for open-model arrivals…</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>percentile</th>
+            <th class="num">raw service</th>
+            <th class="num">co-corrected</th>
+          </tr>
+        </thead>
+        <tbody id="rate-latency-body">
+          <tr><td colspan="3" class="muted">collecting latency distribution…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="card tls-section" id="tls-section" aria-label="TLS compliance and certificate telemetry" hidden>
+  <div class="section-head">
+    <h2>tls compliance <small id="tls-meta"></small></h2>
+    <div class="inline-metrics">
+      <span class="metric-chip" id="tls-min-chip">Min TLS —</span>
+      <span class="metric-chip good" id="tls-mtls-chip" hidden>mTLS</span>
+      <span class="metric-chip" id="tls-err-chip">Errors 0</span>
+      <span class="metric-chip" id="tls-expiry-chip" hidden>Cert —</span>
+    </div>
+  </div>
+  <div class="tls-grid">
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>certificate &amp; policy</th>
+            <th>value</th>
+          </tr>
+        </thead>
+        <tbody id="tls-cert-body">
+          <tr><td colspan="2" class="muted">waiting for TLS handshake…</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>type</th>
+            <th>negotiated</th>
+            <th class="num">count</th>
+            <th class="num">share</th>
+          </tr>
+        </thead>
+        <tbody id="tls-neg-body">
+          <tr><td colspan="4" class="muted">waiting for TLS handshake…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="card lb-section" id="lb-section" aria-label="Load-balancer distribution" hidden>
+  <div class="section-head">
+    <h2>load-balancer distribution <small id="lb-meta"></small></h2>
+    <div class="inline-metrics">
+      <span class="metric-chip" id="lb-fairness">Jain —</span>
+      <span class="metric-chip" id="lb-skew">Max skew —</span>
+    </div>
+  </div>
+  <div class="table-wrap">
+    <table class="lb-table">
+      <thead>
+        <tr>
+          <th>backend</th>
+          <th class="num">hits</th>
+          <th class="num">share</th>
+          <th class="bar-col">distribution</th>
+          <th class="num">failed</th>
+          <th class="num">p95</th>
+        </tr>
+      </thead>
+      <tbody id="lb-body"></tbody>
+    </table>
+  </div>
+</section>
+
+<section class="card proto-section" id="proto-section" aria-label="Protocol operations" hidden>
+  <div class="section-head">
+    <h2>protocol operations <small id="proto-meta"></small></h2>
+    <div class="inline-metrics">
+      <span class="metric-chip proto-ws-chip" id="ws-frames-badge" hidden></span>
+      <span class="metric-chip proto-sse-chip" id="sse-events-badge" hidden></span>
+    </div>
+  </div>
+  <div class="table-wrap">
+    <table class="proto-table">
+      <thead>
+        <tr>
+          <th>operation</th>
+          <th class="num">hits</th>
+          <th class="num">failed</th>
+          <th class="num">p95</th>
+        </tr>
+      </thead>
+      <tbody id="proto-body">
+        <tr><td colspan="4" class="muted">waiting for protocol operations…</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
 
 <section class="card plan-section" id="plan-section" aria-label="Plan execution" hidden>
   <div class="plan-head">

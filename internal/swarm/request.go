@@ -10,10 +10,14 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/textproto"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +26,7 @@ import (
 
 	"github.com/andreimerlescu/lemmings/v2/internal/discovery"
 	"github.com/andreimerlescu/lemmings/v2/internal/plan"
+	"github.com/andreimerlescu/lemmings/v2/internal/protocol"
 )
 
 const (
@@ -75,6 +80,9 @@ type fetchResponse struct {
 	cookieNames []string
 	hops        []ResponseHop
 	timing      RequestTiming
+	tlsInfo     *discovery.TLSInfo
+	peerAddr    string
+	backend     string
 	retryAfter  time.Duration
 	elapsed     time.Duration
 	finishedAt  time.Time
@@ -87,8 +95,174 @@ func (r *fetchResponse) applyTo(v *Visit) {
 	v.FinalURL = r.finalURL
 	v.CookieNames = r.cookieNames
 	v.Timing = r.timing
+	if r.tlsInfo != nil {
+		cp := *r.tlsInfo
+		v.TLS = &cp
+	}
+	v.PeerAddr = r.peerAddr
+	v.Backend = r.backend
 	v.RetryAfter = r.retryAfter
 	v.Error = r.err
+}
+
+var multipartQuoteEscaper = strings.NewReplacer("\\", "\\\\", `"`, `\"`)
+
+var syntheticMultipartChunk = bytes.Repeat([]byte("LEMMINGS"), 512) // 4 KiB immutable chunk
+
+func createMultipartPart(mw *multipart.Writer, name, filename, contentType string) (io.Writer, error) {
+	h := make(textproto.MIMEHeader)
+	disp := fmt.Sprintf(`form-data; name="%s"`, multipartQuoteEscaper.Replace(name))
+	if filename != "" {
+		disp += fmt.Sprintf(`; filename="%s"`, multipartQuoteEscaper.Replace(filename))
+	}
+	h.Set("Content-Disposition", disp)
+	if contentType != "" {
+		h.Set("Content-Type", contentType)
+	}
+	return mw.CreatePart(h)
+}
+
+func encodeMultipartBody(fields []plan.MultipartField) ([]byte, string, error) {
+	if len(fields) > plan.MaxMultipartFields {
+		return nil, "", fmt.Errorf("multipart fields exceed maximum of %d", plan.MaxMultipartFields)
+	}
+	var (
+		buf        bytes.Buffer
+		mw         = multipart.NewWriter(&buf)
+		totalBytes int64
+	)
+	for i, mf := range fields {
+		if strings.TrimSpace(mf.Name) == "" {
+			return nil, "", fmt.Errorf("multipart[%d] name must not be empty", i)
+		}
+		if strings.ContainsAny(mf.Name, "\r\n\x00") ||
+			strings.ContainsAny(mf.Filename, "\r\n\x00") ||
+			strings.ContainsAny(mf.ContentType, "\r\n\x00") {
+			return nil, "", fmt.Errorf("multipart[%d] %q contains forbidden control characters", i, mf.Name)
+		}
+		if mf.Bytes < 0 {
+			return nil, "", fmt.Errorf("multipart[%d] %q bytes must be >= 0", i, mf.Name)
+		}
+		if mf.File != "" && mf.Bytes > 0 {
+			return nil, "", fmt.Errorf("multipart[%d] %q cannot specify both file and bytes", i, mf.Name)
+		}
+
+		switch {
+		case mf.File != "":
+			data, err := readMultipartFileBounded(mf.File, plan.MaxMultipartFileBytes)
+			if err != nil {
+				return nil, "", fmt.Errorf("multipart[%d] %q: %w", i, mf.Name, err)
+			}
+			n := int64(len(data))
+			if n > plan.MaxMultipartBodyBytes-totalBytes {
+				return nil, "", fmt.Errorf("multipart body exceeds maximum of %d bytes", plan.MaxMultipartBodyBytes)
+			}
+			totalBytes += n
+
+			filename := mf.Filename
+			if filename == "" {
+				filename = filepath.Base(mf.File)
+			}
+			var part io.Writer
+			if mf.ContentType != "" {
+				part, err = createMultipartPart(mw, mf.Name, filename, mf.ContentType)
+			} else {
+				part, err = mw.CreateFormFile(mf.Name, filename)
+			}
+			if err != nil {
+				return nil, "", fmt.Errorf("multipart[%d] %q create file part: %w", i, mf.Name, err)
+			}
+			if _, err := part.Write(data); err != nil {
+				return nil, "", fmt.Errorf("multipart[%d] %q write file part: %w", i, mf.Name, err)
+			}
+
+		case mf.Bytes > 0:
+			if mf.Bytes > plan.MaxMultipartFileBytes {
+				return nil, "", fmt.Errorf("multipart[%d] %q bytes exceeds maximum of %d", i, mf.Name, plan.MaxMultipartFileBytes)
+			}
+			if mf.Bytes > plan.MaxMultipartBodyBytes-totalBytes {
+				return nil, "", fmt.Errorf("multipart body exceeds maximum of %d bytes", plan.MaxMultipartBodyBytes)
+			}
+			totalBytes += mf.Bytes
+
+			filename := mf.Filename
+			if filename == "" {
+				filename = mf.Name + ".bin"
+			}
+			ct := mf.ContentType
+			if ct == "" {
+				ct = "application/octet-stream"
+			}
+			part, err := createMultipartPart(mw, mf.Name, filename, ct)
+			if err != nil {
+				return nil, "", fmt.Errorf("multipart[%d] %q create bytes part: %w", i, mf.Name, err)
+			}
+			rem := mf.Bytes
+			for rem > 0 {
+				chunk := syntheticMultipartChunk
+				if rem < int64(len(chunk)) {
+					chunk = chunk[:rem]
+				}
+				if _, err := part.Write(chunk); err != nil {
+					return nil, "", fmt.Errorf("multipart[%d] %q write bytes part: %w", i, mf.Name, err)
+				}
+				rem -= int64(len(chunk))
+			}
+
+		default:
+			valBytes := int64(len(mf.Value))
+			if valBytes > plan.MaxMultipartBodyBytes-totalBytes {
+				return nil, "", fmt.Errorf("multipart body exceeds maximum of %d bytes", plan.MaxMultipartBodyBytes)
+			}
+			totalBytes += valBytes
+
+			if mf.ContentType != "" {
+				part, err := createMultipartPart(mw, mf.Name, mf.Filename, mf.ContentType)
+				if err != nil {
+					return nil, "", fmt.Errorf("multipart[%d] %q create text part: %w", i, mf.Name, err)
+				}
+				if _, err := io.WriteString(part, mf.Value); err != nil {
+					return nil, "", fmt.Errorf("multipart[%d] %q write text part: %w", i, mf.Name, err)
+				}
+			} else if err := mw.WriteField(mf.Name, mf.Value); err != nil {
+				return nil, "", fmt.Errorf("multipart[%d] %q write field: %w", i, mf.Name, err)
+			}
+		}
+	}
+	if err := mw.Close(); err != nil {
+		return nil, "", fmt.Errorf("finalize multipart body: %w", err)
+	}
+	return buf.Bytes(), mw.FormDataContentType(), nil
+}
+
+func readMultipartFileBounded(path string, maxBytes int64) ([]byte, error) {
+	if strings.ContainsAny(path, "\r\n\x00") {
+		return nil, errors.New("file path must not contain CR, LF, or NUL")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open file %q: %w", path, err)
+	}
+	defer f.Close() // read-only handle
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat file %q: %w", path, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%q is not a regular file", path)
+	}
+	if fi.Size() > maxBytes {
+		return nil, fmt.Errorf("%q exceeds maximum size of %d bytes", path, maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read file %q: %w", path, err)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%q exceeds maximum size of %d bytes", path, maxBytes)
+	}
+	return data, nil
 }
 
 func hasJSONContentType(headers []plan.PlanHeader) bool {
@@ -127,7 +301,17 @@ func (l *Lemming) fetch(ctx context.Context, rawURL string, step *plan.PlanItem)
 
 	var bodyBytes []byte
 	var defaultCT string
-	if step != nil && step.Body != "" {
+	var isMultipart bool
+	if step != nil && len(step.Multipart) > 0 {
+		encoded, ct, err := encodeMultipartBody(step.Multipart)
+		if err != nil {
+			r.err = fmt.Errorf("encode multipart body: %w", err)
+			return r
+		}
+		bodyBytes = encoded
+		defaultCT = ct
+		isMultipart = true
+	} else if step != nil && step.Body != "" {
 		bodyBytes = []byte(step.Body)
 		defaultCT = "text/plain; charset=utf-8"
 	} else if step != nil && len(step.WithBody) > 0 {
@@ -157,7 +341,8 @@ func (l *Lemming) fetch(ctx context.Context, rawURL string, step *plan.PlanItem)
 	defer cancel()
 
 	start := time.Now()
-	tr := &timingTrace{start: start}
+	mutual := l.cfg.TLSConfig != nil && len(l.cfg.TLSConfig.Certificates) > 0
+	tr := &timingTrace{start: start, mutual: mutual}
 	var bodyReader io.Reader
 	if len(bodyBytes) > 0 {
 		bodyReader = bytes.NewReader(bodyBytes)
@@ -213,9 +398,16 @@ func (l *Lemming) fetch(ctx context.Context, rawURL string, step *plan.PlanItem)
 	if len(bodyBytes) > 0 && defaultCT != "" {
 		req.Header.Set("Content-Type", defaultCT)
 	}
+	protocol.ApplyAuthHeaders(req, l.authConfig())
+	if isMultipart && defaultCT != "" {
+		req.Header.Set("Content-Type", defaultCT)
+	}
 	if step != nil {
 		for _, h := range step.WithHeaders {
 			if strings.EqualFold(strings.TrimSpace(h.Key), "Host") {
+				continue
+			}
+			if isMultipart && strings.EqualFold(strings.TrimSpace(h.Key), "Content-Type") {
 				continue
 			}
 			req.Header.Set(h.Key, h.Value)
@@ -282,7 +474,11 @@ func (l *Lemming) fetch(ctx context.Context, rawURL string, step *plan.PlanItem)
 		err = fmt.Errorf("do request: %w", err)
 	}
 
-	r.timing = tr.result()
+	r.timing, r.peerAddr, r.tlsInfo = tr.result()
+	if r.tlsInfo == nil && resp != nil && resp.TLS != nil {
+		r.tlsInfo = discovery.ExtractTLSInfo(*resp.TLS, mutual)
+	}
+	r.backend = protocol.ResolveLBBackend(r.headers, l.cfg.LBHeaders, r.peerAddr)
 	r.finishedAt = time.Now()
 	r.elapsed = time.Since(start)
 	r.err = err
@@ -292,8 +488,11 @@ func (l *Lemming) fetch(ctx context.Context, rawURL string, step *plan.PlanItem)
 type timingTrace struct {
 	mu                          sync.Mutex
 	start                       time.Time
+	mutual                      bool
 	dnsStart, connStart, tlsBeg time.Time
 	t                           RequestTiming
+	tlsInfo                     *discovery.TLSInfo
+	peerAddr                    string
 }
 
 func (tt *timingTrace) trace() *httptrace.ClientTrace {
@@ -315,10 +514,23 @@ func (tt *timingTrace) trace() *httptrace.ClientTrace {
 		ConnectStart:      func(string, string) { mark(&tt.connStart) },
 		ConnectDone:       func(string, string, error) { since(&tt.connStart, &tt.t.Connect) },
 		TLSHandshakeStart: func() { mark(&tt.tlsBeg) },
-		TLSHandshakeDone:  func(tls.ConnectionState, error) { since(&tt.tlsBeg, &tt.t.TLS) },
+		TLSHandshakeDone: func(state tls.ConnectionState, err error) {
+			since(&tt.tlsBeg, &tt.t.TLS)
+			if err != nil {
+				return
+			}
+			if info := discovery.ExtractTLSInfo(state, tt.mutual); info != nil {
+				tt.mu.Lock()
+				tt.tlsInfo = info
+				tt.mu.Unlock()
+			}
+		},
 		GotConn: func(info httptrace.GotConnInfo) {
 			tt.mu.Lock()
 			tt.t.Reused = info.Reused
+			if info.Conn != nil && info.Conn.RemoteAddr() != nil {
+				tt.peerAddr = info.Conn.RemoteAddr().String()
+			}
 			tt.mu.Unlock()
 		},
 		GotFirstResponseByte: func() {
@@ -329,10 +541,15 @@ func (tt *timingTrace) trace() *httptrace.ClientTrace {
 	}
 }
 
-func (tt *timingTrace) result() RequestTiming {
+func (tt *timingTrace) result() (RequestTiming, string, *discovery.TLSInfo) {
 	tt.mu.Lock()
 	defer tt.mu.Unlock()
-	return tt.t
+	var infoCopy *discovery.TLSInfo
+	if tt.tlsInfo != nil {
+		cp := *tt.tlsInfo
+		infoCopy = &cp
+	}
+	return tt.t, tt.peerAddr, infoCopy
 }
 
 // AppendHops appends response hops up to maxHops.

@@ -132,9 +132,10 @@ func normalizeDialIP(network string, ip netip.Addr) netip.Addr {
 	}
 }
 
-// IsLoopbackURL reports whether rawURL uses http, https, ws, or wss and targets
-// localhost (case-insensitive) or a loopback IP address (after Unmap).
-// It fails closed on malformed URLs, unknown schemes, and non-loopback hosts.
+// IsLoopbackURL reports whether rawURL uses http, https, ws, wss, grpc, or grpcs
+// and targets localhost (case-insensitive) or a loopback IP address (after Unmap).
+// It fails closed on malformed URLs, embedded userinfo, unknown schemes, and
+// non-loopback hosts.
 func IsLoopbackURL(rawURL string) bool {
 	if rawURL == "" {
 		return false
@@ -143,8 +144,11 @@ func IsLoopbackURL(rawURL string) bool {
 	if err != nil {
 		return false
 	}
+	if u.User != nil {
+		return false
+	}
 	switch strings.ToLower(u.Scheme) {
-	case "http", "https", "ws", "wss":
+	case "http", "https", "ws", "wss", "grpc", "grpcs":
 	default:
 		return false
 	}
@@ -162,9 +166,12 @@ func IsLoopbackURL(rawURL string) bool {
 	return ip.Unmap().IsLoopback()
 }
 
-// MinTLSConfig returns a fresh TLS configuration enforcing TLS 1.2 or higher.
+// MinTLSConfig returns a fresh hardened TLS configuration enforcing TLS 1.2 or
+// higher with modern forward-secret AEAD cipher suites (matching
+// BuildTLSConfig(TLSOptions{})).
 func MinTLSConfig() *tls.Config {
 	return &tls.Config{
-		MinVersion: tls.VersionTLS12,
+		MinVersion:   tls.VersionTLS12,
+		CipherSuites: modernTLS12CipherSuites(),
 	}
 }

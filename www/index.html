@@ -1,0 +1,859 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <meta name="description" content="Lemmings v2.1.0 — Stateful Multi-Protocol Load Testing, Automated Host Capacity Benchmarking & Agent-Ready Scenario Engine in One Go Binary.">
+  <title>Lemmings v2.1.0 — Stateful Multi-Protocol Load Testing &amp; Capacity Benchmarking</title>
+  <link rel="icon" type="image/svg+xml" href="assets/lemmings-mark.svg">
+  <script>
+    (function () {
+      var theme = "dark";
+      try {
+        var saved = localStorage.getItem("lemmings-www-theme");
+        if (saved === "light" || saved === "dark") {
+          theme = saved;
+        }
+      } catch (err) {}
+      document.documentElement.setAttribute("data-theme", theme);
+    })();
+  </script>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-nav">
+    <div class="container nav-inner">
+      <a class="brand-link" href="#top" aria-label="Lemmings home">
+        <img class="brand-mark" src="assets/lemmings-mark.svg" alt="Lemmings logo mark" width="34" height="34">
+        <span class="wordmark">LEMMINGS</span>
+        <span class="ver-pill">v2.1.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a href="#install">Install</a>
+        <a href="#builder">CLI Builder</a>
+        <a href="#features">Capabilities</a>
+        <a href="https://github.com/andreimerlescu/lemmings/tree/main/docs" rel="noreferrer noopener" target="_blank">Docs</a>
+      </nav>
+
+      <div class="nav-actions">
+        <button
+          id="theme-toggle"
+          class="theme-btn"
+          type="button"
+          aria-pressed="false"
+          aria-label="Toggle daylight light mode"
+          title="Switch between Synthwave dark and Daylight light themes (t)"
+        >
+          <span id="theme-icon" aria-hidden="true">☀</span>
+          <span id="theme-label">Daylight</span>
+        </button>
+        <a
+          class="nav-gh"
+          href="https://github.com/andreimerlescu/lemmings"
+          rel="noreferrer noopener"
+          target="_blank"
+        >GitHub ↗</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <!-- ── Hero ─────────────────────────────────────────────────────────── -->
+    <section id="top" class="hero" aria-labelledby="hero-heading">
+      <div class="container hero-grid">
+        <div>
+          <span class="hero-kicker">
+            <span class="dot" aria-hidden="true"></span>
+            v2.1.0 · Single Go Binary · Zero Node · Apache-2.0
+          </span>
+
+          <h1 id="hero-heading">
+            <span class="accent">Stateful Multi-Protocol Load Testing</span>, Automated Host Capacity Benchmarking &amp; Agent-Ready Scenario Engine in One Go Binary
+          </h1>
+
+          <p class="hero-lead">
+            Simulate real stateful crowds across <strong>HTTP/1.1 &amp; HTTP/2</strong>, <strong>MCP</strong>, <strong>gRPC</strong>, <strong>JSON-RPC 2.0</strong>, <strong>WebSockets</strong>, and <strong>SSE</strong>. Discover your host's exact sustainable concurrency ceiling, expose load-balancer skew, and capture 4-part error forensics with zero secrets in <code>argv</code>.
+          </p>
+
+          <div class="proto-strip" aria-label="Supported protocols and security standards">
+            <span class="proto-pill proto-http">HTTP/1.1 &amp; HTTP/2</span>
+            <span class="proto-pill proto-mcp">MCP (HTTP/SSE/stdio)</span>
+            <span class="proto-pill proto-grpc">gRPC + Reflection</span>
+            <span class="proto-pill proto-jsonrpc">JSON-RPC 2.0</span>
+            <span class="proto-pill proto-ws">WebSockets</span>
+            <span class="proto-pill proto-sse">SSE</span>
+            <span class="proto-pill proto-tls">TLS 1.2/1.3 &amp; mTLS</span>
+          </div>
+
+          <div class="quick-install" aria-label="Quick Homebrew install command">
+            <span class="prompt" aria-hidden="true">$</span>
+            <code id="hero-install-cmd">brew tap andreimerlescu/tap &amp;&amp; brew install lemmings</code>
+            <button class="copy-btn" type="button" data-copy-target="hero-install-cmd">Copy</button>
+          </div>
+
+          <div class="hero-ctas">
+            <a class="btn primary" href="#builder">Build a Command →</a>
+            <a class="btn ghost" href="#install">All Install Methods</a>
+            <a
+              class="btn"
+              href="https://github.com/andreimerlescu/lemmings"
+              rel="noreferrer noopener"
+              target="_blank"
+            >Star on GitHub ↗</a>
+          </div>
+        </div>
+
+        <aside class="term-card" aria-label="Sample Lemmings v2.1.0 capacity benchmark output">
+          <div class="term-head">
+            <div class="term-dots" aria-hidden="true">
+              <span class="d1"></span><span class="d2"></span><span class="d3"></span>
+            </div>
+            <span class="term-title">lemmings v2.1.0 · capacity benchmark</span>
+          </div>
+          <div class="term-body">
+            <div class="term-cmd">
+              <span class="p">$</span> lemmings capacity
+              <span class="flag">-hit</span> <span class="val">https://api.example.com/mcp</span>
+              <span class="flag">-protocol</span> <span class="val">mcp</span>
+              <span class="flag">-tls-min-version</span> <span class="val">1.3</span>
+              <span class="flag">-auth-bearer-file</span> <span class="val">~/.config/lemmings/bearer.token</span>
+              <span class="flag">-p95-budget</span> <span class="val">250ms</span>
+            </div>
+
+            <div class="term-phase">
+              <span>[doubling]  n=1  → p95 48ms  · 0.00% err · <span class="ok">PASS</span></span>
+              <span>[doubling]  n=16 → p95 119ms · 0.00% err · <span class="ok">PASS</span></span>
+              <span>[doubling]  n=32 → p95 314ms · 1.80% err · <span class="warn">BREACH</span></span>
+              <span>[narrowing] n=24 → p95 142ms · 0.00% err · <span class="ok">PASS</span></span>
+              <span>[confirm]   n=24 → p95 144ms · 0.00% err · <span class="ok">CONFIRMED</span></span>
+            </div>
+
+            <div class="term-verdict">
+              Your host can handle 24 concurrent lemmings (p95 142ms, 0.00% errors, 168.4 req/s).
+            </div>
+
+            <div class="term-metrics">
+              <div class="term-metric">
+                <span class="k">TLS Posture</span>
+                <span class="v cyan">TLS 1.3 · AEAD · 84d left</span>
+              </div>
+              <div class="term-metric">
+                <span class="k">LB Fairness</span>
+                <span class="v green">Jain 0.994 · balanced</span>
+              </div>
+              <div class="term-metric">
+                <span class="k">Plan Engine</span>
+                <span class="v pink">46 Generators · Feeders</span>
+              </div>
+              <div class="term-metric">
+                <span class="k">Secret Hygiene</span>
+                <span class="v yellow">0600 file · 0 argv leaks</span>
+              </div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ── Installation Tabs ────────────────────────────────────────────── -->
+    <section id="install" class="section" aria-labelledby="install-heading">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">Installation &amp; Scale</span>
+            <h2 id="install-heading">Zero-friction setup on macOS, Linux &amp; Windows</h2>
+            <p class="section-sub">
+              Install via Homebrew, verified release binaries, or build from source without <code>sudo</code> using Andrei's <code>igo</code> Go toolchain manager. Need multi-region scale? Pair with Sovereign.
+            </p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="tablist" role="tablist" aria-label="Installation methods">
+            <button
+              id="tab-brew"
+              class="tab-btn"
+              type="button"
+              role="tab"
+              aria-selected="true"
+              aria-controls="panel-brew"
+              tabindex="0"
+            >
+              Homebrew
+            </button>
+            <button
+              id="tab-binaries"
+              class="tab-btn"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-binaries"
+              tabindex="-1"
+            >
+              Pre-built Binaries
+            </button>
+            <button
+              id="tab-igo"
+              class="tab-btn"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-igo"
+              tabindex="-1"
+            >
+              From Source with igo
+              <span class="tab-badge">No Go / No sudo</span>
+            </button>
+            <button
+              id="tab-sovereign"
+              class="tab-btn"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-sovereign"
+              tabindex="-1"
+            >
+              Multi-Region Scale (Sovereign)
+            </button>
+          </div>
+
+          <!-- Tab 1: Homebrew -->
+          <div id="panel-brew" class="tabpanel" role="tabpanel" aria-labelledby="tab-brew">
+            <p class="panel-intro">
+              Install the latest tagged Lemmings release on macOS or Linux via Homebrew tap, or build directly from the repository formula in <code>packaging/homebrew/lemmings.rb</code>.
+            </p>
+            <div class="stack-sm">
+              <div class="code-card">
+                <div class="code-card-head">
+                  <span class="code-label">Homebrew Tap (Recommended)</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-brew-tap">Copy</button>
+                </div>
+                <pre class="code-pre"><code id="cmd-brew-tap">brew tap andreimerlescu/tap &amp;&amp; brew install lemmings</code></pre>
+              </div>
+
+              <div class="code-card">
+                <div class="code-card-head">
+                  <span class="code-label">Local Formula Install (Build from Source)</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-brew-local">Copy</button>
+                </div>
+                <pre class="code-pre"><code id="cmd-brew-local">brew install --build-from-source ./packaging/homebrew/lemmings.rb</code></pre>
+              </div>
+
+              <div class="code-card">
+                <div class="code-card-head">
+                  <span class="code-label">Verify Installed Version</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-brew-verify">Copy</button>
+                </div>
+                <pre class="code-pre"><code id="cmd-brew-verify">lemmings -version</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 2: Pre-built Binaries -->
+          <div id="panel-binaries" class="tabpanel" role="tabpanel" aria-labelledby="tab-binaries" hidden>
+            <p class="panel-intro">
+              Static <code>CGO_ENABLED=0</code> single binaries for <strong>macOS</strong> (Apple Silicon <code>arm64</code> &amp; Intel <code>amd64</code>), <strong>Linux</strong> (<code>amd64</code> &amp; <code>arm64</code>), and <strong>Windows</strong> (<code>amd64</code> &amp; <code>arm64</code>) are published on <a href="https://github.com/andreimerlescu/lemmings/releases/tag/v2.1.0" rel="noreferrer noopener" target="_blank">GitHub Releases (v2.1.0) ↗</a>.
+            </p>
+
+            <div class="platform-grid">
+              <div class="code-card">
+                <div class="code-card-head">
+                  <span class="code-label">macOS — Apple Silicon (arm64)</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-bin-darwin-arm64">Copy</button>
+                </div>
+                <pre class="code-pre"><code id="cmd-bin-darwin-arm64">curl -sSLO https://github.com/andreimerlescu/lemmings/releases/download/v2.1.0/lemmings-darwin-arm64
+chmod +x lemmings-darwin-arm64 &amp;&amp; mv lemmings-darwin-arm64 ~/.local/bin/lemmings</code></pre>
+              </div>
+
+              <div class="code-card">
+                <div class="code-card-head">
+                  <span class="code-label">macOS — Intel (amd64)</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-bin-darwin-amd64">Copy</button>
+                </div>
+                <pre class="code-pre"><code id="cmd-bin-darwin-amd64">curl -sSLO https://github.com/andreimerlescu/lemmings/releases/download/v2.1.0/lemmings-darwin-amd64
+chmod +x lemmings-darwin-amd64 &amp;&amp; mv lemmings-darwin-amd64 ~/.local/bin/lemmings</code></pre>
+              </div>
+
+              <div class="code-card">
+                <div class="code-card-head">
+                  <span class="code-label">Linux — amd64</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-bin-linux-amd64">Copy</button>
+                </div>
+                <pre class="code-pre"><code id="cmd-bin-linux-amd64">curl -sSLO https://github.com/andreimerlescu/lemmings/releases/download/v2.1.0/lemmings-linux-amd64
+chmod +x lemmings-linux-amd64 &amp;&amp; mv lemmings-linux-amd64 ~/.local/bin/lemmings</code></pre>
+              </div>
+
+              <div class="code-card">
+                <div class="code-card-head">
+                  <span class="code-label">Linux — arm64</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-bin-linux-arm64">Copy</button>
+                </div>
+                <pre class="code-pre"><code id="cmd-bin-linux-arm64">curl -sSLO https://github.com/andreimerlescu/lemmings/releases/download/v2.1.0/lemmings-linux-arm64
+chmod +x lemmings-linux-arm64 &amp;&amp; mv lemmings-linux-arm64 ~/.local/bin/lemmings</code></pre>
+              </div>
+            </div>
+
+            <div class="stack-sm">
+              <div class="code-card">
+                <div class="code-card-head">
+                  <span class="code-label">Windows — amd64 (arm64 also published as lemmings-windows-arm64.exe)</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-bin-win">Copy</button>
+                </div>
+                <pre class="code-pre"><code id="cmd-bin-win">curl.exe -sSLO https://github.com/andreimerlescu/lemmings/releases/download/v2.1.0/lemmings-windows-amd64.exe</code></pre>
+              </div>
+
+              <div class="code-card">
+                <div class="code-card-head">
+                  <span class="code-label">Verify SHA256SUMS Integrity</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-bin-sha">Copy</button>
+                </div>
+                <pre class="code-pre"><code id="cmd-bin-sha">curl -sSLO https://github.com/andreimerlescu/lemmings/releases/download/v2.1.0/SHA256SUMS
+shasum -a 256 -c SHA256SUMS</code></pre>
+              </div>
+            </div>
+
+            <div class="callout">
+              <strong>CycloneDX 1.5 SBOM Included:</strong> Every release ships a deterministic CycloneDX 1.5 JSON Software Bill of Materials (<code>sbom.cdx.json</code>) alongside <code>SHA256SUMS</code> — reproducible locally at any time via <code>make sbom checksums</code>.
+            </div>
+          </div>
+
+          <!-- Tab 3: From Source with igo -->
+          <div id="panel-igo" class="tabpanel" role="tabpanel" aria-labelledby="tab-igo" hidden>
+            <p class="panel-intro">
+              Don't have Go 1.27+ installed yet? Use Andrei's <a href="https://github.com/andreimerlescu/igo" rel="noreferrer noopener" target="_blank"><strong>igo (v1.1.0) ↗</strong></a> — a non-privileged <code>$HOME</code> Go toolchain manager that installs and switches Go versions with <strong>zero <code>sudo</code></strong>.
+            </p>
+
+            <div class="platform-grid">
+              <div class="code-card">
+                <div class="code-card-head">
+                  <span class="code-label">1. Install igo v1.1.0 — macOS Apple Silicon</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-igo-darwin-arm64">Copy</button>
+                </div>
+                <pre class="code-pre"><code id="cmd-igo-darwin-arm64">curl -sSL https://github.com/andreimerlescu/igo/releases/download/v1.1.0/igo-darwin-arm64 -o ~/.local/bin/igo &amp;&amp; chmod +x ~/.local/bin/igo</code></pre>
+              </div>
+
+              <div class="code-card">
+                <div class="code-card-head">
+                  <span class="code-label">1. Install igo v1.1.0 — macOS Intel</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-igo-darwin-amd64">Copy</button>
+                </div>
+                <pre class="code-pre"><code id="cmd-igo-darwin-amd64">curl -sSL https://github.com/andreimerlescu/igo/releases/download/v1.1.0/igo-darwin-amd64 -o ~/.local/bin/igo &amp;&amp; chmod +x ~/.local/bin/igo</code></pre>
+              </div>
+
+              <div class="code-card">
+                <div class="code-card-head">
+                  <span class="code-label">1. Install igo v1.1.0 — Linux amd64</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-igo-linux-amd64">Copy</button>
+                </div>
+                <pre class="code-pre"><code id="cmd-igo-linux-amd64">curl -sSL https://github.com/andreimerlescu/igo/releases/download/v1.1.0/igo-linux-amd64 -o ~/.local/bin/igo &amp;&amp; chmod +x ~/.local/bin/igo</code></pre>
+              </div>
+
+              <div class="code-card">
+                <div class="code-card-head">
+                  <span class="code-label">1. Install igo v1.1.0 — Linux arm64</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-igo-linux-arm64">Copy</button>
+                </div>
+                <pre class="code-pre"><code id="cmd-igo-linux-arm64">curl -sSL https://github.com/andreimerlescu/igo/releases/download/v1.1.0/igo-linux-arm64 -o ~/.local/bin/igo &amp;&amp; chmod +x ~/.local/bin/igo</code></pre>
+              </div>
+            </div>
+
+            <div class="stack-sm">
+              <div class="code-card">
+                <div class="code-card-head">
+                  <span class="code-label">2. Install &amp; Activate Go 1.27.3 into $HOME</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-igo-go">Copy</button>
+                </div>
+                <pre class="code-pre"><code id="cmd-igo-go">igo -i 1.27.3 &amp;&amp; igo -a 1.27.3</code></pre>
+              </div>
+
+              <div class="code-card">
+                <div class="code-card-head">
+                  <span class="code-label">3. Install Lemmings Globally with go install</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-go-install">Copy</button>
+                </div>
+                <pre class="code-pre"><code id="cmd-go-install">go install github.com/andreimerlescu/lemmings/v2/cmd/lemmings@latest</code></pre>
+              </div>
+
+              <div class="code-card">
+                <div class="code-card-head">
+                  <span class="code-label">Or Clone &amp; Build Locally</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-git-build">Copy</button>
+                </div>
+                <pre class="code-pre"><code id="cmd-git-build">git clone https://github.com/andreimerlescu/lemmings.git &amp;&amp; cd lemmings &amp;&amp; make build-local</code></pre>
+              </div>
+            </div>
+
+            <div class="igo-flags" aria-label="Handy igo CLI commands">
+              <span class="flag-chip"><code>igo -l</code> list Go versions</span>
+              <span class="flag-chip"><code>igo -s</code> active toolchain status</span>
+              <span class="flag-chip"><code>igo -e</code> print shell env exports</span>
+              <span class="flag-chip"><code>mkdir -p ~/.local/bin</code> ensure local bin dir exists</span>
+            </div>
+          </div>
+
+          <!-- Tab 4: Distributed Multi-Region Scale with Sovereign -->
+          <div id="panel-sovereign" class="tabpanel" role="tabpanel" aria-labelledby="tab-sovereign" hidden>
+            <p class="panel-intro">
+              Lemmings intentionally keeps single-host benchmarking effortless and deterministic. When your test plan needs horizontally scaled, multi-region distributed execution, pair Lemmings with <a href="https://github.com/andreimerlescu/sovereign" rel="noreferrer noopener" target="_blank"><strong>Sovereign ↗</strong></a>.
+            </p>
+
+            <div class="scale-grid">
+              <div class="scale-box">
+                <h3>1. Single-Host Capacity Truth — Lemmings</h3>
+                <p>
+                  Run one self-contained binary against a target to find exact host limits without cluster setup overhead — emitting a concrete verdict like <code>Your host can handle N lemmings</code>.
+                </p>
+                <ul class="scale-list">
+                  <li>Automated exponential doubling → binary-search narrowing → confirmation re-run</li>
+                  <li>Multi-terrain concurrency scaling (<code>N lemmings/terrain × T terrains</code>)</li>
+                  <li>Real-time LB fairness diagnostics, TLS telemetry &amp; pure-Go CDP error screenshots</li>
+                  <li>CI regression gating via <code>lemmings compare -max-capacity-drop</code></li>
+                </ul>
+              </div>
+
+              <div class="scale-box sovereign">
+                <h3>2. Multi-Region Distributed Scale — Sovereign</h3>
+                <p>
+                  When a workload exceeds one generator host or must originate from multiple regions and VPCs simultaneously, orchestrate horizontally scaled Lemmings fleets with <strong>Sovereign</strong>.
+                </p>
+                <ul class="scale-list">
+                  <li>Fan out Lemmings workers cleanly across multi-region compute fleets</li>
+                  <li>Run synchronized distributed waves using the exact same YAML <code>-plan</code> suites</li>
+                  <li>Validate global CDN edge routing, regional failover &amp; cross-region SLO budgets</li>
+                  <li>Zero vendor lock-in — same open-source Go stack from laptop to global scale</li>
+                </ul>
+              </div>
+            </div>
+
+            <div class="callout pink">
+              <strong>Scale cleanly when you need it:</strong> Start with Lemmings on one machine to establish your exact single-host baseline, then graduate to <a href="https://github.com/andreimerlescu/sovereign" rel="noreferrer noopener" target="_blank">github.com/andreimerlescu/sovereign ↗</a> for distributed multi-region Lemmings load tests.
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── Interactive CLI Command Builder ──────────────────────────────── -->
+    <section id="builder" class="section" aria-labelledby="builder-heading">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">Interactive CLI Command Builder</span>
+            <h2 id="builder-heading">Compose production-ready commands with zero backend</h2>
+            <p class="section-sub">
+              Pick a mode, protocol, load profile, and hardened TLS/auth/diagnostic options. The shell command updates live with safe POSIX quoting and mode-<code>0600</code> file paths — never raw secrets.
+            </p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="presets-bar" role="group" aria-label="Quick command presets">
+            <span class="presets-label">Presets:</span>
+            <button class="preset-btn" type="button" data-preset="mcp-capacity">MCP Capacity Search</button>
+            <button class="preset-btn" type="button" data-preset="grpc-mtls">gRPC + mTLS Swarm</button>
+            <button class="preset-btn" type="button" data-preset="open-rate">Open-Model HTTP Rate</button>
+            <button class="preset-btn" type="button" data-preset="terrain-lb">Multi-Terrain LB Check</button>
+            <button class="preset-btn" type="button" data-preset="import-openapi">Import OpenAPI Plan</button>
+          </div>
+
+          <div class="builder-grid">
+            <!-- Controls -->
+            <div class="builder-form">
+              <div class="field-group">
+                <span class="group-title">1. Execution Mode</span>
+                <div class="segmented" role="group" aria-label="Execution mode">
+                  <button class="seg-btn" type="button" data-mode="swarm" aria-pressed="true">Swarm (-vus)</button>
+                  <button class="seg-btn" type="button" data-mode="terrains" aria-pressed="false">Native Terrains (-terrain/-pack)</button>
+                  <button class="seg-btn" type="button" data-mode="rate" aria-pressed="false">Open-Model Rate (-rate)</button>
+                  <button class="seg-btn" type="button" data-mode="capacity" aria-pressed="false">Capacity Benchmark (capacity)</button>
+                  <button class="seg-btn" type="button" data-mode="import" aria-pressed="false">Import Plan (import)</button>
+                </div>
+              </div>
+
+              <div id="protocol-group" class="field-group">
+                <span class="group-title">2. Protocol</span>
+                <div class="segmented" role="group" aria-label="Target protocol">
+                  <button class="seg-btn proto-seg" type="button" data-protocol="auto" aria-pressed="true">auto</button>
+                  <button class="seg-btn proto-seg" type="button" data-protocol="http" aria-pressed="false">http</button>
+                  <button class="seg-btn proto-seg" type="button" data-protocol="mcp" aria-pressed="false">mcp</button>
+                  <button class="seg-btn proto-seg" type="button" data-protocol="grpc" aria-pressed="false">grpc</button>
+                  <button class="seg-btn proto-seg" type="button" data-protocol="jsonrpc" aria-pressed="false">jsonrpc</button>
+                  <button class="seg-btn proto-seg" type="button" data-protocol="ws" aria-pressed="false">ws</button>
+                  <button class="seg-btn proto-seg" type="button" data-protocol="sse" aria-pressed="false">sse</button>
+                </div>
+              </div>
+
+              <div id="target-group" class="field-group">
+                <label for="cfg-target">3. Target URL (<code>-hit</code>)</label>
+                <input
+                  id="cfg-target"
+                  class="text-input"
+                  type="text"
+                  value="https://api.example.com/"
+                  spellcheck="false"
+                  autocomplete="off"
+                >
+              </div>
+
+              <!-- Mode-specific knobs -->
+              <div class="field-group">
+                <span class="group-title">4. Workload Parameters</span>
+
+                <!-- Swarm (-vus) -->
+                <div id="knobs-swarm" class="knobs-panel">
+                  <div class="inputs-row">
+                    <div class="input-field">
+                      <label for="cfg-vus">Virtual Users <code>-vus</code></label>
+                      <input id="cfg-vus" class="text-input" type="number" min="1" max="100000" value="24">
+                    </div>
+                    <div class="input-field">
+                      <label for="cfg-swarm-until">Duration <code>-until</code></label>
+                      <input id="cfg-swarm-until" class="text-input" type="text" value="60s" spellcheck="false">
+                    </div>
+                    <div class="input-field">
+                      <label for="cfg-swarm-ramp">Ramp <code>-ramp</code></label>
+                      <input id="cfg-swarm-ramp" class="text-input" type="text" value="10s" placeholder="optional" spellcheck="false">
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Native Terrains (-terrain/-pack) -->
+                <div id="knobs-terrains" class="knobs-panel" hidden>
+                  <div class="inputs-row">
+                    <div class="input-field">
+                      <label for="cfg-terrain">Terrains <code>-terrain</code></label>
+                      <input id="cfg-terrain" class="text-input" type="number" min="1" max="1000" value="4">
+                    </div>
+                    <div class="input-field">
+                      <label for="cfg-pack">Pack / Terrain <code>-pack</code></label>
+                      <input id="cfg-pack" class="text-input" type="number" min="1" max="10000" value="10">
+                    </div>
+                    <div class="input-field">
+                      <label for="cfg-limit">Max Alive <code>-limit</code></label>
+                      <input id="cfg-limit" class="text-input" type="number" min="1" max="100000" value="40">
+                    </div>
+                    <div class="input-field">
+                      <label for="cfg-terrains-until">Duration <code>-until</code></label>
+                      <input id="cfg-terrains-until" class="text-input" type="text" value="60s" spellcheck="false">
+                    </div>
+                    <div class="input-field">
+                      <label for="cfg-terrains-ramp">Ramp <code>-ramp</code></label>
+                      <input id="cfg-terrains-ramp" class="text-input" type="text" value="10s" spellcheck="false">
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Open-Model Arrival Rate (-rate) -->
+                <div id="knobs-rate" class="knobs-panel" hidden>
+                  <div class="inputs-row">
+                    <div class="input-field">
+                      <label for="cfg-rate">Arrival Rate (req/s) <code>-rate</code></label>
+                      <input id="cfg-rate" class="text-input" type="number" min="1" max="100000" value="120">
+                    </div>
+                    <div class="input-field">
+                      <label for="cfg-rate-ramp">Rate Ramp <code>-rate-ramp</code></label>
+                      <input id="cfg-rate-ramp" class="text-input" type="text" value="15s" placeholder="optional" spellcheck="false">
+                    </div>
+                    <div class="input-field">
+                      <label for="cfg-rate-until">Duration <code>-until</code></label>
+                      <input id="cfg-rate-until" class="text-input" type="text" value="60s" spellcheck="false">
+                    </div>
+                    <div class="input-field">
+                      <label for="cfg-rate-vus">Worker Cap <code>-vus</code></label>
+                      <input id="cfg-rate-vus" class="text-input" type="number" min="1" max="100000" value="200">
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Capacity Benchmark (capacity) -->
+                <div id="knobs-capacity" class="knobs-panel" hidden>
+                  <div class="inputs-row">
+                    <div class="input-field">
+                      <label for="cfg-cap-start">Start <code>-capacity-start</code></label>
+                      <input id="cfg-cap-start" class="text-input" type="number" min="1" max="10000" value="1">
+                    </div>
+                    <div class="input-field">
+                      <label for="cfg-cap-max">Ceiling <code>-capacity-max</code></label>
+                      <input id="cfg-cap-max" class="text-input" type="number" min="1" max="100000" value="64">
+                    </div>
+                    <div class="input-field">
+                      <label for="cfg-cap-level">Level Hold <code>-capacity-level</code></label>
+                      <input id="cfg-cap-level" class="text-input" type="text" value="20s" spellcheck="false">
+                    </div>
+                    <div class="input-field">
+                      <label for="cfg-cap-p95">p95 SLO <code>-p95-budget</code></label>
+                      <input id="cfg-cap-p95" class="text-input" type="text" value="500ms" spellcheck="false">
+                    </div>
+                    <div class="input-field">
+                      <label for="cfg-cap-fail">Max Fail Rate <code>-max-failure-rate</code></label>
+                      <input id="cfg-cap-fail" class="text-input" type="text" value="0.01" spellcheck="false">
+                    </div>
+                    <div class="input-field">
+                      <label for="cfg-cap-terrains">Terrains <code>-terrain</code></label>
+                      <input id="cfg-cap-terrains" class="text-input" type="number" min="1" max="1000" value="1">
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Import Plan (import) -->
+                <div id="knobs-import" class="knobs-panel" hidden>
+                  <div class="inputs-row">
+                    <div class="input-field">
+                      <label for="cfg-import-source">Source Format <code>-from</code></label>
+                      <select id="cfg-import-source" class="select-input">
+                        <option value="curl">curl (cURL command file)</option>
+                        <option value="har">har (Browser HAR archive)</option>
+                        <option value="openapi">openapi (OpenAPI 3.x spec)</option>
+                      </select>
+                    </div>
+                    <div class="input-field">
+                      <label for="cfg-import-in">Input Path <code>-in</code></label>
+                      <input id="cfg-import-in" class="text-input" type="text" value="request.curl" spellcheck="false">
+                    </div>
+                    <div class="input-field">
+                      <label for="cfg-import-out">Output YAML <code>-out</code></label>
+                      <input id="cfg-import-out" class="text-input" type="text" value="plan.yaml" spellcheck="false">
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Security & Diagnostics Toggles -->
+              <div id="toggles-group" class="field-group">
+                <span class="group-title">5. Security &amp; Diagnostics</span>
+                <div class="toggles-grid">
+                  <label class="check-chip">
+                    <input id="opt-tls13" type="checkbox">
+                    <span class="chip-text">
+                      <span class="chip-title">Strict TLS 1.3</span>
+                      <span class="chip-flag">-tls-min-version 1.3</span>
+                    </span>
+                  </label>
+
+                  <label class="check-chip">
+                    <input id="opt-mtls" type="checkbox">
+                    <span class="chip-text">
+                      <span class="chip-title">Mutual TLS (mTLS)</span>
+                      <span class="chip-flag">-tls-cert / -tls-key / -tls-ca-file</span>
+                    </span>
+                  </label>
+
+                  <label class="check-chip">
+                    <input id="opt-bearer" type="checkbox">
+                    <span class="chip-text">
+                      <span class="chip-title">Bearer Auth File (0600)</span>
+                      <span class="chip-flag">-auth-bearer-file</span>
+                    </span>
+                  </label>
+
+                  <label class="check-chip">
+                    <input id="opt-lb" type="checkbox">
+                    <span class="chip-text">
+                      <span class="chip-title">LB Backend Header</span>
+                      <span class="chip-flag">-lb-header X-Served-By</span>
+                    </span>
+                  </label>
+
+                  <label class="check-chip">
+                    <input id="opt-fresh" type="checkbox">
+                    <span class="chip-text">
+                      <span class="chip-title">Fresh Connections</span>
+                      <span class="chip-flag">-conn-mode fresh</span>
+                    </span>
+                  </label>
+
+                  <label class="check-chip">
+                    <input id="opt-plan" type="checkbox">
+                    <span class="chip-text">
+                      <span class="chip-title">YAML Scenario Plan</span>
+                      <span class="chip-flag">-plan</span>
+                    </span>
+                  </label>
+
+                  <label class="check-chip">
+                    <input id="opt-dryrun" type="checkbox">
+                    <span class="chip-text">
+                      <span class="chip-title">Pre-flight Dry Run</span>
+                      <span class="chip-flag">-dry-run</span>
+                    </span>
+                  </label>
+                </div>
+
+                <!-- Dynamic safe path inputs when toggles are active -->
+                <div id="extra-paths" class="extra-paths" hidden>
+                  <div id="wrap-mtls-cert" class="input-field" hidden>
+                    <label for="cfg-tls-cert">Client Cert <code>-tls-cert</code></label>
+                    <input id="cfg-tls-cert" class="text-input" type="text" value="~/.config/lemmings/client.crt" spellcheck="false">
+                  </div>
+                  <div id="wrap-mtls-key" class="input-field" hidden>
+                    <label for="cfg-tls-key">Client Key (0600) <code>-tls-key</code></label>
+                    <input id="cfg-tls-key" class="text-input" type="text" value="~/.config/lemmings/client.key" spellcheck="false">
+                  </div>
+                  <div id="wrap-mtls-ca" class="input-field" hidden>
+                    <label for="cfg-tls-ca">Custom CA Bundle <code>-tls-ca-file</code></label>
+                    <input id="cfg-tls-ca" class="text-input" type="text" value="~/.config/lemmings/ca.pem" spellcheck="false">
+                  </div>
+                  <div id="wrap-bearer" class="input-field" hidden>
+                    <label for="cfg-bearer-file">Bearer File (0600) <code>-auth-bearer-file</code></label>
+                    <input id="cfg-bearer-file" class="text-input" type="text" value="~/.config/lemmings/bearer.token" spellcheck="false">
+                  </div>
+                  <div id="wrap-lb" class="input-field" hidden>
+                    <label for="cfg-lb-header">LB Header <code>-lb-header</code></label>
+                    <input id="cfg-lb-header" class="text-input" type="text" value="X-Served-By" spellcheck="false">
+                  </div>
+                  <div id="wrap-plan" class="input-field" hidden>
+                    <label for="cfg-plan-file">Plan YAML Path <code>-plan</code></label>
+                    <input id="cfg-plan-file" class="text-input" type="text" value="examples/plans/neon-arcade-auth.yaml" spellcheck="false">
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Live Command Preview -->
+            <div class="builder-preview">
+              <div class="preview-card">
+                <div class="preview-head">
+                  <div class="preview-head-left">
+                    <span class="code-label">Generated CLI Command</span>
+                  </div>
+                  <div class="preview-head-actions">
+                    <button id="wrap-toggle" class="copy-btn" type="button" aria-pressed="true">Multi-line</button>
+                    <button id="reset-builder" class="copy-btn" type="button">Reset</button>
+                    <button id="copy-builder-cmd" class="copy-btn" type="button">Copy</button>
+                  </div>
+                </div>
+
+                <pre class="cmd-output"><code id="builder-cmd-output"></code></pre>
+
+                <div class="preview-foot">
+                  <div id="builder-summary" class="summary-pills" aria-live="polite"></div>
+                  <div class="security-note">
+                    <span class="shield" aria-hidden="true">✓</span>
+                    <span>Zero raw credentials in <code>argv</code> — bearer tokens &amp; mTLS keys load strictly from mode-<code>0600</code> files.</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── Feature Showcase Grid ────────────────────────────────────────── -->
+    <section id="features" class="section" aria-labelledby="features-heading">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">Capabilities</span>
+            <h2 id="features-heading">Built for engineers, SREs &amp; autonomous agents</h2>
+            <p class="section-sub">
+              Every subsystem is engineered in pure Go with bounded memory, race-tested concurrency, strict security posture, and machine-readable outputs for humans and CI pipelines alike.
+            </p>
+          </div>
+        </div>
+
+        <div class="features-grid">
+          <article class="feature-card">
+            <span class="feature-tag">Capacity Engine</span>
+            <h3>Automated Host &amp; Multi-Terrain Capacity Benchmarking</h3>
+            <p>
+              Stop guessing concurrency limits. Lemmings executes exponential doubling → binary-search narrowing → confirmation re-run with peak-throughput knee detection and exact SLO gating.
+            </p>
+            <ul class="feature-bullets">
+              <li>Exact headline verdicts: <code>Your host can handle N lemmings</code></li>
+              <li>Multi-terrain scaling (<code>N lemmings/terrain × T terrains</code>)</li>
+              <li>Inline SVG Capacity Curves &amp; <code>lemmings compare -max-capacity-drop</code></li>
+            </ul>
+          </article>
+
+          <article class="feature-card">
+            <span class="feature-tag">Scenario Engine</span>
+            <h3>Best-in-Market <code>-plan</code> Engine</h3>
+            <p>
+              Author strict, agent-ready multi-persona YAML journeys (up to 100 weighted personas) without JavaScript runtimes or brittle ad-hoc glue scripts.
+            </p>
+            <ul class="feature-bullets">
+              <li>CSV/JSONL Feeders (<code>circular</code>, <code>random</code>, <code>unique</code>, <code>per-lemming</code>)</li>
+              <li><strong>46 built-in generators</strong>, <code>setup</code>/<code>teardown</code>, <code>poll-until</code>/<code>retry</code>, <code>if:</code> &amp; <code>multipart:</code></li>
+              <li>One-shot plan generation via <code>lemmings import</code> (cURL, HAR, OpenAPI)</li>
+            </ul>
+          </article>
+
+          <article class="feature-card">
+            <span class="feature-tag">Arrival Rate</span>
+            <h3>Open-Model Arrival Rate</h3>
+            <p>
+              Decouple request pacing from server response time to eliminate coordinated omission and uncover tail-latency collapse under realistic bursty arrivals.
+            </p>
+            <ul class="feature-bullets">
+              <li>Configurable target RPS via <code>-rate</code> &amp; smooth <code>-rate-ramp</code></li>
+              <li>Coordinated-omission-free dual latency (service + queue-corrected)</li>
+              <li>Explicit dropped-arrival accounting when worker caps saturate</li>
+            </ul>
+          </article>
+
+          <article class="feature-card">
+            <span class="feature-tag">Multi-Protocol</span>
+            <h3>Native MCP, gRPC, JSON-RPC 2.0, WebSockets &amp; SSE</h3>
+            <p>
+              Benchmark modern AI agent tools, RPC meshes, and streaming APIs natively from one binary with first-class protocol telemetry and load-balancer diagnostics.
+            </p>
+            <ul class="feature-bullets">
+              <li><strong>MCP</strong> (Streamable HTTP, Legacy SSE &amp; <code>stdio</code>) with safe read-only auto-discovery</li>
+              <li><strong>gRPC</strong> with live Server Reflection + <strong>JSON-RPC 2.0</strong> (HTTP &amp; WS)</li>
+              <li><strong>WebSockets</strong> frame plans, <strong>SSE</strong> (TTFE + <code>Last-Event-ID</code>) &amp; Jain's Fairness Index</li>
+            </ul>
+          </article>
+
+          <article class="feature-card">
+            <span class="feature-tag">Zero-Trust TLS</span>
+            <h3>Strict TLS 1.2/1.3 &amp; mTLS Compliance + Cert-Expiry Telemetry</h3>
+            <p>
+              Enforce modern cryptography everywhere with fail-closed certificate validation, zero <code>InsecureSkipVerify</code> shortcuts, and SSRF/IMDS dial guards.
+            </p>
+            <ul class="feature-bullets">
+              <li>Modern PFS/AEAD TLS 1.2+ defaults &amp; strict <code>-tls-min-version 1.3</code></li>
+              <li>Mutual TLS via <code>-tls-cert</code>, mode-<code>0600</code> <code>-tls-key</code> &amp; <code>-tls-ca-file</code></li>
+              <li>Negotiated version, cipher suite, ALPN &amp; leaf cert expiry-days telemetry</li>
+            </ul>
+          </article>
+
+          <article class="feature-card">
+            <span class="feature-tag">Forensics &amp; Triage</span>
+            <h3>Live Error Forensics, Browser Scouts &amp; Hardened Admin Portal</h3>
+            <p>
+              When something breaks under load, Lemmings hands you the receipts live — screenshots, console errors, cookie jar health, and scrubbed payloads — in a localhost triage portal.
+            </p>
+            <ul class="feature-bullets">
+              <li>Pure-Go ephemeral incognito Chrome CDP captures &amp; Browser Scouts (<code>-scouts</code>)</li>
+              <li>Loopback Admin Portal with HMAC auth, CSP, triage tags &amp; <code>-review</code> hold mode</li>
+              <li>Synthwave HTML, Markdown, JSON reports &amp; <strong>32</strong> Prometheus metrics</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>Lemmings v2.1.0</strong> · Apache-2.0 License ·
+        <span class="offline-note">100% offline-ready static site (zero external CDNs or trackers)</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/andreimerlescu/lemmings" rel="noreferrer noopener" target="_blank">GitHub</a>
+        <a href="https://github.com/andreimerlescu/lemmings/releases" rel="noreferrer noopener" target="_blank">Releases</a>
+        <a href="https://github.com/andreimerlescu/igo" rel="noreferrer noopener" target="_blank">igo</a>
+        <a href="https://github.com/andreimerlescu/sovereign" rel="noreferrer noopener" target="_blank">Sovereign</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

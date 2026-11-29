@@ -2,7 +2,13 @@ package secrets
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -214,5 +220,315 @@ func FuzzScrubText(f *testing.F) {
 	f.Add("")
 	f.Fuzz(func(t *testing.T, s string) {
 		_ = ScrubText(s)
+	})
+}
+
+func TestHeader_RedactsInAllSinks(t *testing.T) {
+	const sentinel = "SENTINEL_HEADER_VAL_4m5n6p7q"
+	h := Header{Key: "Authorization", Value: New("Bearer " + sentinel)}
+
+	if got, want := h.String(), "Authorization: [REDACTED]"; got != want {
+		t.Errorf("Header.String() = %q, want %q", got, want)
+	}
+	if got := h.GoString(); strings.Contains(got, sentinel) || !strings.Contains(got, "Authorization") || !strings.Contains(got, Placeholder) {
+		t.Errorf("Header.GoString() = %q, want redacted key/placeholder without sentinel", got)
+	}
+
+	for _, verb := range []string{"%s", "%v", "%+v", "%#v", "%q", "%x"} {
+		out := fmt.Sprintf(verb, h)
+		if strings.Contains(out, sentinel) {
+			t.Errorf("fmt.Sprintf(%q, h) leaked sentinel: %q", verb, out)
+		}
+	}
+
+	b, err := json.Marshal(h)
+	if err != nil {
+		t.Fatalf("json.Marshal(Header): %v", err)
+	}
+	if strings.Contains(string(b), sentinel) || strings.Contains(string(b), "Authorization") {
+		t.Errorf("json.Marshal(Header) must omit Key and Value via json:\"-\", got %s", b)
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	logger.Info("headers loaded", "header", h, "slice", []Header{h})
+	if strings.Contains(logBuf.String(), sentinel) {
+		t.Errorf("slog leaked header sentinel: %s", logBuf.String())
+	}
+}
+
+func TestLoadHeadersFile_ValidAndComments(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "headers.txt")
+	content := strings.Join([]string{
+		"# API authentication headers",
+		"   # indented comment",
+		"",
+		"   \t  ",
+		"Authorization: Bearer synth-tok-alpha-9911",
+		"  X-API-Key :   synth-key-beta-2233  ",
+		"X-Endpoint-Hint: https://api.example.com:8443/v1",
+		"",
+	}, "\r\n")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	hdrs, err := LoadHeadersFile(path)
+	if err != nil {
+		t.Fatalf("LoadHeadersFile(%q) error = %v, want nil", path, err)
+	}
+	want := []struct{ key, val string }{
+		{"Authorization", "Bearer synth-tok-alpha-9911"},
+		{"X-API-Key", "synth-key-beta-2233"},
+		{"X-Endpoint-Hint", "https://api.example.com:8443/v1"},
+	}
+	if len(hdrs) != len(want) {
+		t.Fatalf("len(LoadHeadersFile) = %d, want %d", len(hdrs), len(want))
+	}
+	for i, w := range want {
+		if hdrs[i].Key != w.key || hdrs[i].Value.Reveal() != w.val {
+			t.Errorf("hdrs[%d] = (%q, %q), want (%q, %q)", i, hdrs[i].Key, hdrs[i].Value.Reveal(), w.key, w.val)
+		}
+	}
+
+	// Stricter mode 0400 must also succeed.
+	roPath := filepath.Join(dir, "readonly.hdr")
+	if err := os.WriteFile(roPath, []byte("X-ReadOnly: synth-ro-400\n"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	roHdrs, err := LoadHeadersFile(roPath)
+	if err != nil || len(roHdrs) != 1 || roHdrs[0].Key != "X-ReadOnly" || roHdrs[0].Value.Reveal() != "synth-ro-400" {
+		t.Fatalf("LoadHeadersFile(0400) = (%+v, %v), want single X-ReadOnly header", roHdrs, err)
+	}
+}
+
+func TestLoadHeadersFile_ErrorsAndSafety(t *testing.T) {
+	const sentinel = "SENTINEL_MUST_NOT_LEAK_8822"
+	dir := t.TempDir()
+
+	t.Run("empty_path", func(t *testing.T) {
+		if _, err := LoadHeadersFile(""); !errors.Is(err, ErrNotSet) {
+			t.Errorf("LoadHeadersFile(\"\") err = %v, want ErrNotSet", err)
+		}
+	})
+
+	t.Run("directory_not_regular", func(t *testing.T) {
+		if _, err := LoadHeadersFile(dir); !errors.Is(err, ErrNotRegular) {
+			t.Errorf("LoadHeadersFile(dir) err = %v, want ErrNotRegular", err)
+		}
+	})
+
+	t.Run("permissions_too_open", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX file permissions are not enforced on Windows")
+		}
+		p := filepath.Join(dir, "open.hdr")
+		if err := os.WriteFile(p, []byte("X-API-Key: "+sentinel+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := LoadHeadersFile(p)
+		if !errors.Is(err, ErrPermissions) {
+			t.Errorf("LoadHeadersFile(0644) err = %v, want ErrPermissions", err)
+		}
+		if err != nil && strings.Contains(err.Error(), sentinel) {
+			t.Errorf("error leaked sentinel: %v", err)
+		}
+	})
+
+	t.Run("too_large", func(t *testing.T) {
+		p := filepath.Join(dir, "huge.hdr")
+		big := "X-Big: " + strings.Repeat("a", maxSecretBytes+10) + "\n"
+		if err := os.WriteFile(p, []byte(big), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadHeadersFile(p); !errors.Is(err, ErrTooLarge) {
+			t.Errorf("LoadHeadersFile(huge) err = %v, want ErrTooLarge", err)
+		}
+	})
+
+	rejectCases := []struct {
+		name    string
+		content string
+		wantErr error
+	}{
+		{name: "empty_file", content: "", wantErr: ErrEmpty},
+		{name: "comments_only", content: "# only comment\n\n   \n", wantErr: ErrEmpty},
+		{name: "missing_colon", content: "Authorization Bearer " + sentinel + "\n"},
+		{name: "empty_key", content: "   : " + sentinel + "\n"},
+		{name: "whitespace_in_key", content: "Bad Key: " + sentinel + "\n"},
+		{name: "empty_value", content: "X-API-Key:   \n", wantErr: ErrEmpty},
+		{name: "host_header_exact", content: "Host: example.com\n"},
+		{name: "host_header_lowercase", content: "host: example.com\n"},
+		{name: "host_header_mixed", content: "hOsT: example.com\n"},
+		{name: "cr_in_value", content: "X-Test: " + sentinel + "\rInjected: 1\n"},
+		{name: "bare_cr_at_eof", content: "X-Test: " + sentinel + "\r"},
+		{name: "cr_in_key", content: "X-Te\rst: " + sentinel + "\n"},
+		{name: "nul_in_value", content: "X-Test: " + sentinel + "\x00tail\n"},
+		{name: "nul_in_key", content: "X-Te\x00st: " + sentinel + "\n"},
+		{name: "placeholder_value", content: "X-API-Key: changeme\n", wantErr: ErrPlaceholder},
+		{name: "placeholder_value_case", content: "Authorization: YOUR_API_KEY\n", wantErr: ErrPlaceholder},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".hdr")
+			if err := os.WriteFile(p, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := LoadHeadersFile(p)
+			if err == nil {
+				t.Fatalf("LoadHeadersFile(%s) succeeded, want error", tc.name)
+			}
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Errorf("LoadHeadersFile(%s) err = %v, want %v", tc.name, err, tc.wantErr)
+			}
+			if strings.Contains(err.Error(), sentinel) {
+				t.Errorf("LoadHeadersFile(%s) error leaked sentinel: %v", tc.name, err)
+			}
+		})
+	}
+
+	t.Run("lf_in_parsed_line_rejected", func(t *testing.T) {
+		if _, err := parseHeaderLine("X-Test: "+sentinel+"\nInjected: 1", "mem:1"); err == nil {
+			t.Fatal("parseHeaderLine with embedded LF succeeded, want error")
+		} else if strings.Contains(err.Error(), sentinel) {
+			t.Errorf("parseHeaderLine error leaked sentinel: %v", err)
+		}
+		if _, err := parseHeaderLine("X-Te\nst: "+sentinel, "mem:1"); err == nil {
+			t.Fatal("parseHeaderLine with LF in key succeeded, want error")
+		} else if strings.Contains(err.Error(), sentinel) {
+			t.Errorf("parseHeaderLine error leaked sentinel: %v", err)
+		}
+	})
+}
+
+func TestReadPrivateKeyFile(t *testing.T) {
+	dir := t.TempDir()
+
+	// Generate an ephemeral ECDSA key at runtime (never hardcode key PEMs).
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	der, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("x509.MarshalECPrivateKey: %v", err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})
+	// Extract an interior slice of the encoded key as a leak canary.
+	keyCanary := string(bytes.TrimSpace(bytes.Split(keyPEM, []byte("\n"))[1]))
+
+	t.Run("valid_0600", func(t *testing.T) {
+		p := filepath.Join(dir, "client.key")
+		if err := os.WriteFile(p, keyPEM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ReadPrivateKeyFile(p)
+		if err != nil {
+			t.Fatalf("ReadPrivateKeyFile(0600) error = %v, want nil", err)
+		}
+		if !bytes.Equal(got, keyPEM) {
+			t.Errorf("ReadPrivateKeyFile(0600) returned %d bytes, want %d exact bytes", len(got), len(keyPEM))
+		}
+	})
+
+	t.Run("valid_0400", func(t *testing.T) {
+		p := filepath.Join(dir, "readonly.key")
+		if err := os.WriteFile(p, keyPEM, 0o400); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ReadPrivateKeyFile(p)
+		if err != nil {
+			t.Fatalf("ReadPrivateKeyFile(0400) error = %v, want nil", err)
+		}
+		if !bytes.Equal(got, keyPEM) {
+			t.Errorf("ReadPrivateKeyFile(0400) byte mismatch")
+		}
+	})
+
+	t.Run("valid_exact_max_size", func(t *testing.T) {
+		p := filepath.Join(dir, "exact-max.key")
+		buf := bytes.Repeat([]byte("A"), maxPrivateKeyBytes)
+		if err := os.WriteFile(p, buf, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ReadPrivateKeyFile(p)
+		if err != nil {
+			t.Fatalf("ReadPrivateKeyFile(exact max) error = %v, want nil", err)
+		}
+		if len(got) != maxPrivateKeyBytes {
+			t.Errorf("len(got) = %d, want %d", len(got), maxPrivateKeyBytes)
+		}
+	})
+
+	t.Run("permissions_rejected", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX file permissions are not enforced on Windows")
+		}
+		for _, mode := range []os.FileMode{0o644, 0o640, 0o604} {
+			p := filepath.Join(dir, fmt.Sprintf("open-%04o.key", mode))
+			if err := os.WriteFile(p, keyPEM, mode); err != nil {
+				t.Fatal(err)
+			}
+			// Explicitly chmod so process umask cannot mask the test mode.
+			if err := os.Chmod(p, mode); err != nil {
+				t.Fatal(err)
+			}
+			_, err := ReadPrivateKeyFile(p)
+			if !errors.Is(err, ErrPermissions) {
+				t.Errorf("ReadPrivateKeyFile(mode %04o) err = %v, want ErrPermissions", mode, err)
+			}
+			if err != nil && strings.Contains(err.Error(), keyCanary) {
+				t.Errorf("ReadPrivateKeyFile(mode %04o) error leaked key bytes", mode)
+			}
+		}
+	})
+
+	t.Run("empty_rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			content []byte
+		}{
+			{"zero_bytes", nil},
+			{"whitespace_only", []byte("   \t\r\n  ")},
+		} {
+			p := filepath.Join(dir, tc.name+".key")
+			if err := os.WriteFile(p, tc.content, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ReadPrivateKeyFile(p); !errors.Is(err, ErrEmpty) {
+				t.Errorf("ReadPrivateKeyFile(%s) err = %v, want ErrEmpty", tc.name, err)
+			}
+		}
+	})
+
+	t.Run("too_large_rejected", func(t *testing.T) {
+		p := filepath.Join(dir, "oversized.key")
+		oversized := append(append([]byte(nil), keyPEM...), bytes.Repeat([]byte("X"), maxPrivateKeyBytes+1)...)
+		if err := os.WriteFile(p, oversized, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := ReadPrivateKeyFile(p)
+		if !errors.Is(err, ErrTooLarge) {
+			t.Errorf("ReadPrivateKeyFile(>256KiB) err = %v, want ErrTooLarge", err)
+		}
+		if err != nil && strings.Contains(err.Error(), keyCanary) {
+			t.Errorf("ReadPrivateKeyFile(>256KiB) error leaked key bytes")
+		}
+	})
+
+	t.Run("directory_not_regular", func(t *testing.T) {
+		if _, err := ReadPrivateKeyFile(dir); !errors.Is(err, ErrNotRegular) {
+			t.Errorf("ReadPrivateKeyFile(dir) err = %v, want ErrNotRegular", err)
+		}
+	})
+
+	t.Run("empty_path_and_missing", func(t *testing.T) {
+		if _, err := ReadPrivateKeyFile(""); !errors.Is(err, ErrNotSet) {
+			t.Errorf("ReadPrivateKeyFile(\"\") err = %v, want ErrNotSet", err)
+		}
+		if _, err := ReadPrivateKeyFile(filepath.Join(dir, "does-not-exist.key")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("ReadPrivateKeyFile(missing) err = %v, want os.ErrNotExist", err)
+		}
 	})
 }

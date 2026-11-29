@@ -113,15 +113,30 @@ type metricsSnapshot struct {
 	PlanPassed        int64  `json:"plan_passed"`
 	PlanFailed        int64  `json:"plan_failed"`
 	RogueLemmings     int64  `json:"rogue_lemmings"`
+	WSFramesSent      int64  `json:"ws_frames_sent"`
+	WSFramesRecv      int64  `json:"ws_frames_recv"`
+	SSEEvents         int64  `json:"sse_events"`
+	RateScheduled     int64  `json:"rate_scheduled,omitempty"`
+	RateCompleted     int64  `json:"rate_completed,omitempty"`
+	RateDropped       int64  `json:"rate_dropped,omitempty"`
+	RateActiveWorkers int64  `json:"rate_active_workers,omitempty"`
+	RatePeakWorkers   int64  `json:"rate_peak_workers,omitempty"`
 	ElapsedSecs       int64  `json:"elapsed_secs"`
 }
 
 type dashboardStats struct {
-	Metrics   metricsSnapshot   `json:"m"`
-	Live      *report.LiveStats `json:"live,omitempty"`
-	Terrains  []terrainTile     `json:"terrains,omitempty"`
-	Forensics *forensics.Stats  `json:"forensics,omitempty"`
-	Phase     string            `json:"phase"`
+	Metrics      metricsSnapshot           `json:"m"`
+	Live         *report.LiveStats         `json:"live,omitempty"`
+	Terrains     []terrainTile             `json:"terrains,omitempty"`
+	Forensics    *forensics.Stats          `json:"forensics,omitempty"`
+	Capacity     *CapacitySnapshot         `json:"capacity,omitempty"`
+	TLS          *report.TLSReport         `json:"tls,omitempty"`
+	Rate         *report.RateReport        `json:"rate,omitempty"`
+	Backends     []report.BackendLiveRow   `json:"backends,omitempty"`
+	Operations   []report.OperationLiveRow `json:"operations,omitempty"`
+	BackendSkew  float64                   `json:"backend_skew,omitempty"`
+	JainFairness float64                   `json:"jain_fairness,omitempty"`
+	Phase        string                    `json:"phase"`
 }
 
 // New constructs a Dashboard. Only the SHA-512 hash of rawToken is retained;
@@ -162,7 +177,8 @@ func New(
 			events.LemmingBorn, events.LemmingDied, events.LemmingFailed, events.VisitError,
 			events.WaitingRoomQueued, events.WaitingRoom, events.TerrainOnline, events.TerrainDone,
 			events.LogOverflow, events.LogDropped, events.SwarmStarted, events.SwarmDone,
-			events.ArtifactCaptured, events.ArtifactReviewed),
+			events.ArtifactCaptured, events.ArtifactReviewed,
+			events.CapacityLevel, events.CapacityDone),
 	))
 	return d, nil
 }
@@ -388,16 +404,20 @@ func (d *Dashboard) handleState(w http.ResponseWriter, _ *http.Request) {
 	if d.forensics != nil {
 		summaries, fStats = d.forensics.List(forensics.FilterOptions{})
 	}
+	stats := d.stats1s()
 	writeJSON(w, struct {
 		T          float64             `json:"t"`
 		Phase      string              `json:"phase"`
 		Stage      []stageSlot         `json:"stage"`
 		Feed       []feedItem          `json:"feed"`
 		Stats      dashboardStats      `json:"stats"`
+		Capacity   *CapacitySnapshot   `json:"capacity,omitempty"`
+		TLS        *report.TLSReport   `json:"tls,omitempty"`
+		Rate       *report.RateReport  `json:"rate,omitempty"`
 		Artifacts  []forensics.Summary `json:"artifacts,omitempty"`
 		Forensics  forensics.Stats     `json:"forensics"`
 		ReviewMode bool                `json:"review_mode"`
-	}{t, phase, stage, feed, d.stats1s(), summaries, fStats, d.cfg.ReviewMode})
+	}{t, phase, stage, feed, stats, stats.Capacity, stats.TLS, stats.Rate, summaries, fStats, d.cfg.ReviewMode})
 }
 
 func (d *Dashboard) handleLemming(w http.ResponseWriter, r *http.Request) {
@@ -531,6 +551,8 @@ func writeJSON(w http.ResponseWriter, v any) {
 // ── Event Handling & SSE Broadcasting ────────────────────────────────────────
 
 func (d *Dashboard) handleEvent(e events.Event) {
+	d.obs.Handle(e)
+
 	switch e.Kind {
 	case events.TerrainOnline:
 		d.obs.SetPhase("ramping")
@@ -556,8 +578,19 @@ func (d *Dashboard) handleEvent(e events.Event) {
 		if upd, ok := e.Payload.(forensics.ReviewUpdate); ok {
 			d.clients.broadcast(sseEvent{Kind: "artifact_review", Data: upd})
 		}
+	case events.CapacityLevel:
+		snap := d.obs.CapacitySnapshot()
+		d.clients.broadcast(sseEvent{
+			Kind: "capacity_level",
+			Data: struct {
+				Level    CapacityLevelSnap `json:"level"`
+				Capacity CapacitySnapshot  `json:"capacity"`
+			}{Level: capacityLevelFromEvent(e), Capacity: snap},
+		})
+	case events.CapacityDone:
+		snap := d.obs.CapacitySnapshot()
+		d.clients.broadcast(sseEvent{Kind: "capacity_done", Data: snap})
 	}
-	d.obs.Handle(e)
 }
 
 func (d *Dashboard) broadcastFrames(ctx context.Context) {
@@ -604,14 +637,47 @@ func (d *Dashboard) stats1s() dashboardStats {
 		live := d.stats.Live(liveTimelinePoints, livePaths)
 		livePtr = &live
 	}
+	elapsed := d.elapsed()
+	phase, capSnap := d.obs.phaseAndCapacity()
 	s := dashboardStats{
-		Metrics:  d.snapshot(int64(d.elapsed().Seconds()), livePtr),
+		Metrics:  d.snapshot(int64(elapsed.Seconds()), livePtr),
 		Live:     livePtr,
 		Terrains: d.obs.terrainTiles(),
+		Phase:    phase,
 	}
-	d.obs.mu.Lock()
-	s.Phase = d.obs.phase
-	d.obs.mu.Unlock()
+	if livePtr != nil {
+		s.Backends = livePtr.Backends
+		s.Operations = livePtr.Operations
+		s.BackendSkew = livePtr.BackendSkew
+		s.JainFairness = livePtr.JainFairness
+		s.TLS = livePtr.TLS
+	}
+	if d.cfg.IsRateMode() || (livePtr != nil && livePtr.Rate != nil) {
+		var rr report.RateReport
+		if livePtr != nil && livePtr.Rate != nil {
+			rr = *livePtr.Rate
+		} else {
+			rr = report.RateReport{
+				TargetRPS:  d.cfg.Rate,
+				EndRPS:     d.cfg.RateEnd,
+				MaxWorkers: d.cfg.RateMaxWorkers,
+			}
+		}
+		rr.Scheduled = max(rr.Scheduled, d.metrics.RateScheduled.Load())
+		rr.Completed = max(rr.Completed, d.metrics.RateCompleted.Load())
+		rr.Dropped = max(rr.Dropped, d.metrics.RateDropped.Load())
+		rr.PeakWorkers = max(rr.PeakWorkers, d.metrics.RatePeakWorkers.Load())
+		if secs := elapsed.Seconds(); secs > 0 && rr.Completed > 0 {
+			rr.AchievedRPS = finiteFloat(float64(rr.Completed) / secs)
+		}
+		s.Rate = &rr
+	}
+	if d.cfg.CapacityMode || len(capSnap.Levels) > 0 || capSnap.Done {
+		if capSnap.Terrains == 0 && d.cfg.CapacityMode && d.cfg.Terrain > 1 {
+			capSnap.Terrains = int(d.cfg.Terrain)
+		}
+		s.Capacity = &capSnap
+	}
 	if s.Phase == "ramping" && d.metrics.TerrainsOnline.Load() >= d.cfg.Terrain {
 		s.Phase = "running"
 	}
@@ -654,6 +720,14 @@ func (d *Dashboard) snapshot(elapsedSecs int64, live *report.LiveStats) metricsS
 		PlanPassed:        d.metrics.PlanLemmingsPassed.Load(),
 		PlanFailed:        d.metrics.PlanLemmingsFailed.Load(),
 		RogueLemmings:     d.metrics.RogueLemmings.Load(),
+		WSFramesSent:      d.metrics.WSFramesSent.Load(),
+		WSFramesRecv:      d.metrics.WSFramesRecv.Load(),
+		SSEEvents:         d.metrics.SSEEvents.Load(),
+		RateScheduled:     d.metrics.RateScheduled.Load(),
+		RateCompleted:     d.metrics.RateCompleted.Load(),
+		RateDropped:       d.metrics.RateDropped.Load(),
+		RateActiveWorkers: d.metrics.RateActiveWorkers.Load(),
+		RatePeakWorkers:   d.metrics.RatePeakWorkers.Load(),
 		ElapsedSecs:       elapsedSecs,
 	}
 	if live != nil {
@@ -670,6 +744,12 @@ func (d *Dashboard) snapshot(elapsedSecs int64, live *report.LiveStats) metricsS
 			snap.PlanPassed = max(snap.PlanPassed, live.Plan.PlanPassed)
 			snap.PlanFailed = max(snap.PlanFailed, live.Plan.PlanFailed)
 			snap.RogueLemmings = max(snap.RogueLemmings, live.Plan.RogueLemmings)
+		}
+		if live.Rate != nil {
+			snap.RateScheduled = max(snap.RateScheduled, live.Rate.Scheduled)
+			snap.RateCompleted = max(snap.RateCompleted, live.Rate.Completed)
+			snap.RateDropped = max(snap.RateDropped, live.Rate.Dropped)
+			snap.RatePeakWorkers = max(snap.RatePeakWorkers, live.Rate.PeakWorkers)
 		}
 	}
 	return snap
@@ -806,11 +886,90 @@ type dashboardConfig struct {
 	AssetsPerPage   int      `json:"assets_per_page"`
 	ReviewMode      bool     `json:"review_mode"`
 	RevealCookies   bool     `json:"reveal_cookies"`
+	Protocol        string   `json:"protocol"`
+	CapacityMode    bool     `json:"capacity_mode"`
+	CapacityMax     int      `json:"capacity_max,omitempty"`
+	TargetStrategy  string   `json:"target_strategy,omitempty"`
+	ConnMode        string   `json:"conn_mode,omitempty"`
+	TLSMinVersion   string   `json:"tls_min_version,omitempty"`
+	MutualTLS       bool     `json:"mutual_tls,omitempty"`
+	RateRPS         float64  `json:"rate_rps,omitempty"`
+	RateEndRPS      float64  `json:"rate_end_rps,omitempty"`
+	RateMaxWorkers  int      `json:"rate_max_workers,omitempty"`
+}
+
+func safeDisplayTarget(raw string) string {
+	if !strings.Contains(raw, ",") {
+		return discovery.SafeURL(raw)
+	}
+	parts := strings.Split(raw, ",")
+	safe := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			safe = append(safe, discovery.SafeURL(trimmed))
+		}
+	}
+	return strings.Join(safe, ", ")
+}
+
+func normalizeDisplayProtocol(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "mcp":
+		return "mcp"
+	case "jsonrpc":
+		return "jsonrpc"
+	case "ws":
+		return "ws"
+	case "sse":
+		return "sse"
+	case "grpc":
+		return "grpc"
+	default:
+		return "http"
+	}
+}
+
+func allowTLSMinVersion(raw string) string {
+	switch strings.TrimSpace(raw) {
+	case discovery.TLSVersion12, "TLS 1.2":
+		return "TLS 1.2"
+	case discovery.TLSVersion13, "TLS 1.3":
+		return "TLS 1.3"
+	default:
+		return ""
+	}
+}
+
+func allowTargetStrategy(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case swarm.TargetStrategyRoundRobin:
+		return swarm.TargetStrategyRoundRobin
+	case swarm.TargetStrategyRandom:
+		return swarm.TargetStrategyRandom
+	case swarm.TargetStrategyStickyLemming:
+		return swarm.TargetStrategyStickyLemming
+	default:
+		return ""
+	}
+}
+
+func allowConnMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case swarm.ConnModeReuse:
+		return swarm.ConnModeReuse
+	case swarm.ConnModeFresh:
+		return swarm.ConnModeFresh
+	case swarm.ConnModeHTTP1:
+		return swarm.ConnModeHTTP1
+	default:
+		return ""
+	}
 }
 
 // DashboardHTML returns the rendered live portal HTML with JSON-escaped config.
+// Only safe, allowlisted non-secret metadata is embedded in #config (S5).
 func DashboardHTML(cfg swarm.Config) string {
-	hit := discovery.SafeURL(cfg.Hit)
+	hit := safeDisplayTarget(cfg.Hit)
 	c := dashboardConfig{
 		Hit: hit, Version: cfg.Version, Terrain: cfg.Terrain, Pack: cfg.Pack,
 		Total: cfg.Terrain * cfg.Pack, Limit: cfg.Limit,
@@ -821,6 +980,24 @@ func DashboardHTML(cfg swarm.Config) string {
 		P95Gate: cfg.P95Budget.Seconds(), MinPlanPassGate: -1, Scouts: cfg.Scouts,
 		Assets: cfg.Assets, AssetsPerPage: cfg.AssetsPerPage,
 		ReviewMode: cfg.ReviewMode, RevealCookies: cfg.RevealSessionCookies,
+		Protocol:       normalizeDisplayProtocol(cfg.Protocol),
+		CapacityMode:   cfg.CapacityMode,
+		TargetStrategy: allowTargetStrategy(cfg.TargetStrategy),
+		ConnMode:       allowConnMode(cfg.ConnMode),
+		TLSMinVersion:  allowTLSMinVersion(cfg.TLSMinVersion),
+		MutualTLS:      cfg.TLSCertFile != "",
+	}
+	if cfg.IsRateMode() {
+		c.RateRPS = finiteFloat(cfg.Rate)
+		if cfg.RateEnd > 0 {
+			c.RateEndRPS = finiteFloat(cfg.RateEnd)
+		}
+		if cfg.RateMaxWorkers > 0 {
+			c.RateMaxWorkers = cfg.RateMaxWorkers
+		}
+	}
+	if cfg.CapacityMode && cfg.CapacityMax > 0 {
+		c.CapacityMax = cfg.CapacityMax
 	}
 	if cfg.Plan != nil {
 		c.Plans = cfg.Plan.Names()

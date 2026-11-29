@@ -1,0 +1,115 @@
+# Advanced Lemmings v2.1.0 workflow against Neon Arcade showcasing:
+#   - CSV data feeders (./data/users.csv, circular mode)
+#   - Built-in {{gen}} template functions ({{uuid}}, {{ulid}}, {{now_rfc3339}})
+#   - Plan lifecycle setup: & teardown: hooks (shared setupVars + cancel-safe cleanup)
+#   - Bounded async job polling (poll-until:)
+#   - Conditional execution (if:) + synthetic multipart/form-data upload (bytes: 1024)
+#   - Bounded exponential-backoff retries (retry:)
+#
+# Start Neon Arcade in terminal 1:
+#   make demo
+#
+# Run in terminal 2:
+#   lemmings \
+#     -hit http://127.0.0.1:8080/ \
+#     -plan examples/plans/feeders-generators-workflow.yaml \
+#     -terrain 2 -pack 4 -until 20s -ramp 2s \
+#     -rogue-rate 0 -lb-header X-Served-By \
+#     -capture=false -save-to ./reports
+#
+# For authenticated targets, pass credentials via mode-0600 files (never in YAML):
+#   chmod 600 ~/.config/lemmings/api.token
+#   lemmings -hit https://staging.example.test/ \
+#     -plan examples/plans/feeders-generators-workflow.yaml \
+#     -auth-bearer-file ~/.config/lemmings/api.token
+
+name: feeders-generators-workflow
+weight: 1
+stop-on-fail: true
+loop: true
+feeders:
+  - name: users
+    file: ./data/users.csv
+    format: csv
+    mode: circular
+setup:
+  - name: seed-arcade
+    path: /api/seed
+    method: POST
+    want-status: 201
+    want-json:
+      - path: status
+        is: seeded
+    extract:
+      - name: seed_id
+        json: seed_id
+plan:
+  - name: create-job
+    path: /api/jobs
+    method: POST
+    with-headers:
+      - key: Content-Type
+        value: application/json
+      - key: X-Request-Id
+        value: "{{uuid}}"
+      - key: X-Seed-Id
+        value: "{{seed_id}}"
+      - key: X-User
+        value: "{{feed.users.username}}"
+    body: '{"user_id":"{{feed.users.user_id}}","email":"{{feed.users.email}}","tier":"{{feed.users.tier}}","trace":"{{ulid}}","sent_at":"{{now_rfc3339}}"}'
+    want-status: 202
+    want-json:
+      - path: status
+        is: pending
+    extract:
+      - name: job_id
+        json: job_id
+
+  - name: wait-job-ready
+    path: "/api/jobs/{{job_id}}"
+    method: GET
+    poll-until:
+      timeout: 5s
+      interval: 50ms
+      want-status: 200
+      want-json:
+        - path: status
+          is: ready
+    want-status: 200
+    want-json:
+      - path: status
+        is: ready
+
+  - name: admin-upload
+    if: "{{feed.users.role}} == 'admin'"
+    path: /api/upload
+    method: POST
+    multipart:
+      - name: user
+        value: "{{feed.users.username}}"
+      - name: payload
+        filename: "report-{{feed.users.user_id}}.bin"
+        content-type: application/octet-stream
+        bytes: 1024
+    want-status: 200
+    want-json:
+      - path: uploaded
+        is: "true"
+
+  - name: browse-home-with-retry
+    path: /
+    method: GET
+    retry:
+      attempts: 3
+      backoff: 50ms
+      max-backoff: 250ms
+      on-status: "429,500-599"
+    want-status: 200
+teardown:
+  - name: cleanup-arcade
+    path: /api/cleanup
+    method: DELETE
+    want-status: 200
+    want-json:
+      - path: cleaned
+        is: "true"

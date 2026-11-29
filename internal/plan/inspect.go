@@ -2,6 +2,7 @@ package plan
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"mime"
 	"net/http"
@@ -46,7 +47,7 @@ func (p PageEvidence) FailedChecks() int {
 	return n
 }
 
-// ResponseInput groups all HTTP response signals evaluated by InspectResponse.
+// ResponseInput groups all HTTP or protocol response signals evaluated by InspectResponse.
 type ResponseInput struct {
 	Method      string
 	Body        []byte
@@ -56,6 +57,8 @@ type ResponseInput struct {
 	Cookies     []*http.Cookie
 	Step        *PlanItem
 	Base        string
+	EventName   string
+	Protocol    string
 }
 
 // InspectPage checks a final response against default rules and optional step
@@ -90,18 +93,27 @@ func InspectResponse(in ResponseInput) (PageEvidence, []string) {
 		})
 	}
 
-	// 1. HTTP status check.
-	var statusOK bool
-	statusDetail := fmt.Sprintf("received %d", in.Status)
-	if in.Step != nil {
-		statusOK = in.Step.WantStatus.Matches(in.Status)
-		if !in.Step.WantStatus.IsEmpty() {
-			statusDetail = fmt.Sprintf("received %d (want %s)", in.Status, in.Step.WantStatus.String())
-		}
-	} else {
-		statusOK = in.Status >= 200 && in.Status < 300
+	// 1. HTTP status check (skipped for non-HTTP protocols when Status == 0
+	// and the step did not configure an explicit want-status).
+	proto := normalizeProtocol(in.Protocol)
+	if proto == "" && in.Step != nil {
+		proto = in.Step.EffectiveProtocol("", "http")
 	}
-	check("status", statusOK, statusDetail)
+	isNonHTTP := proto != "" && proto != "http"
+	skipStatus := isNonHTTP && in.Status == 0 && (in.Step == nil || in.Step.WantStatus.IsEmpty())
+	if !skipStatus {
+		var statusOK bool
+		statusDetail := fmt.Sprintf("received %d", in.Status)
+		if in.Step != nil {
+			statusOK = in.Step.WantStatus.Matches(in.Status)
+			if !in.Step.WantStatus.IsEmpty() {
+				statusDetail = fmt.Sprintf("received %d (want %s)", in.Status, in.Step.WantStatus.String())
+			}
+		} else {
+			statusOK = in.Status >= 200 && in.Status < 300
+		}
+		check("status", statusOK, statusDetail)
+	}
 
 	// 2. Content-Type check.
 	media, _, _ := mime.ParseMediaType(in.ContentType)
@@ -185,7 +197,155 @@ func InspectResponse(in ResponseInput) (PageEvidence, []string) {
 		check("cookie:"+c.Name, passed, detail)
 	}
 
+	// 9. JSON path checks.
+	for _, j := range in.Step.WantJSON {
+		passed, detail := evaluateJSONExpectation(in.Body, j)
+		check("json:"+j.Path, passed, detail)
+	}
+
+	// 10. SSE event name check.
+	if in.Step.WantEvent != "" {
+		check(
+			"event",
+			in.EventName == in.Step.WantEvent,
+			secrets.ScrubText(fmt.Sprintf("received %q (want %q)", discovery.Clip(in.EventName, 80), discovery.Clip(in.Step.WantEvent, 80))),
+		)
+	}
+
+	// 11. WebSocket payload expectation check.
+	if in.Step.WSExpect != "" {
+		check(
+			"ws-expect",
+			bytes.Contains(in.Body, []byte(in.Step.WSExpect)),
+			secrets.ScrubText(fmt.Sprintf("must contain %q", discovery.Clip(in.Step.WSExpect, 80))),
+		)
+	}
+
 	return p, links
+}
+
+// InspectPoll reports whether a polled response satisfies all expectations
+// configured on poll (WantStatus, WantBody, and WantJSON).
+//
+// When WantStatus is empty, non-zero HTTP status codes must match 2xx; when
+// status == 0 (non-HTTP protocols), at least one WantBody or WantJSON check
+// must be configured and pass.
+func InspectPoll(poll *PlanPoll, status int, _ http.Header, body []byte) bool {
+	if poll == nil {
+		return true
+	}
+	if !poll.WantStatus.IsEmpty() {
+		if !poll.WantStatus.Matches(status) {
+			return false
+		}
+	} else if status != 0 {
+		if !poll.WantStatus.Matches(status) {
+			return false
+		}
+	} else if len(poll.WantBody) == 0 && len(poll.WantJSON) == 0 {
+		return false
+	}
+
+	for _, wb := range poll.WantBody {
+		if wb.Contains != "" && !bytes.Contains(body, []byte(wb.Contains)) {
+			return false
+		}
+		if wb.NotContains != "" && bytes.Contains(body, []byte(wb.NotContains)) {
+			return false
+		}
+	}
+
+	for _, ej := range poll.WantJSON {
+		if ok, _ := evaluateJSONExpectation(body, ej); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// InspectGRPCCode compares an observed gRPC status code name against want
+// (defaulting to "OK" when want is empty). Both values are normalized against
+// canonical gRPC code names (supporting both SCREAMING_SNAKE_CASE and Go
+// codes.Code.String() forms).
+func InspectGRPCCode(want, got string) CheckResult {
+	wantTrim := strings.TrimSpace(want)
+	if wantTrim == "" {
+		wantTrim = "OK"
+	}
+	wantCanon, okWant := canonicalGRPCCode(wantTrim)
+	if !okWant {
+		wantCanon = strings.ToUpper(wantTrim)
+	}
+
+	gotTrim := strings.TrimSpace(got)
+	gotCanon, okGot := canonicalGRPCCode(gotTrim)
+	if !okGot {
+		gotCanon = strings.ToUpper(gotTrim)
+	}
+	gotDisplay := gotCanon
+	if gotDisplay == "" {
+		gotDisplay = "(empty)"
+	}
+
+	passed := okWant && okGot && wantCanon == gotCanon
+	return CheckResult{
+		Name:   "grpc-code",
+		Passed: passed,
+		Detail: secrets.ScrubText(fmt.Sprintf("received %s (want %s)", discovery.Clip(gotDisplay, 64), discovery.Clip(wantCanon, 64))),
+	}
+}
+
+func evaluateJSONExpectation(body []byte, j ExpectJSON) (bool, string) {
+	if !json.Valid(body) {
+		return false, "response body is not valid JSON"
+	}
+	val, found := LookupJSONPath(body, j.Path)
+	if j.Exists != nil && !*j.Exists {
+		if !found {
+			return true, "json path absent"
+		}
+		return false, "json path unexpectedly present"
+	}
+	if !found {
+		return false, "json path missing"
+	}
+
+	hasPositive := j.Is != "" || j.Contains != "" || j.BeginsWith != "" || j.EndsWith != "" || len(j.IsOne) > 0
+	hasNotContains := j.NotContains != ""
+	sensitive := isSensitiveJSONPath(j.Path)
+
+	posOK := !hasPositive || matchesPositive(val, j.Is, j.Contains, j.BeginsWith, j.EndsWith, j.IsOne)
+	negOK := !hasNotContains || !strings.Contains(val, j.NotContains)
+	passed := posOK && negOK
+
+	if sensitive {
+		if passed {
+			if !hasPositive && !hasNotContains {
+				return true, "json path present (value redacted)"
+			}
+			return true, "json matched (value redacted)"
+		}
+		return false, "json value did not match expectation (value redacted)"
+	}
+
+	safeVal := discovery.Clip(secrets.ScrubText(val), 160)
+	if passed {
+		if !hasPositive && !hasNotContains {
+			return true, secrets.ScrubText("present: " + safeVal)
+		}
+		return true, secrets.ScrubText("matched: " + safeVal)
+	}
+	return false, secrets.ScrubText(fmt.Sprintf("received %q", safeVal))
+}
+
+func isSensitiveJSONPath(p string) bool {
+	low := strings.ToLower(p)
+	for _, sub := range []string{"token", "secret", "password", "passwd", "api_key", "api-key", "apikey", "cookie", "session", "credential", "private_key", "private-key", "jwt", "authorization"} {
+		if strings.Contains(low, sub) {
+			return true
+		}
+	}
+	return false
 }
 
 func evaluateHeaderExpectation(headers http.Header, h ExpectHeader) (bool, string) {

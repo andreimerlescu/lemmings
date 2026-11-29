@@ -2,9 +2,11 @@ package discovery
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -770,4 +772,147 @@ func TestBuildURLPool_NormalNonConcertHydratesParallelWithChecksums(t *testing.T
 			t.Errorf("checksum mismatch for %s: got %q, want %q", u, got, want)
 		}
 	}
+}
+
+func TestBuildURLPool_CustomCAHTTPS(t *testing.T) {
+	now := time.Now().UTC()
+	pki := newTestPKI(t, "Pool Custom CA", "localhost", "pool-client", now.Add(-time.Hour), now.Add(24*time.Hour))
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/sitemap.xml", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprintf(w, `<urlset><url><loc>https://%[1]s/</loc></url><url><loc>https://%[1]s/docs</loc></url></urlset>`, r.Host)
+	})
+	mux.HandleFunc("/{$}", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "<html><body>https home</body></html>")
+	})
+	mux.HandleFunc("/docs", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "<html><body>https docs</body></html>")
+	})
+
+	srv := newUnstartedTLSServer(t, &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		MinVersion:   tls.VersionTLS12,
+	}, mux.ServeHTTP)
+
+	// Without custom CA, BuildURLPool must fail closed against the self-signed CA.
+	if _, err := BuildURLPool(context.Background(), srv.URL+"/", BuildOptions{}); err == nil {
+		t.Fatal("BuildURLPool without custom CA succeeded against self-signed HTTPS server, want error")
+	}
+
+	// With custom CA via BuildOptions.TLSConfig, discovery succeeds and computes checksums.
+	clientTLS, err := BuildTLSConfig(TLSOptions{CAFile: pki.caCertPath})
+	if err != nil {
+		t.Fatalf("BuildTLSConfig: %v", err)
+	}
+	pool, err := BuildURLPool(context.Background(), srv.URL+"/", BuildOptions{TLSConfig: clientTLS})
+	if err != nil {
+		t.Fatalf("BuildURLPool with custom CA: %v", err)
+	}
+	if len(pool.URLs) != 2 {
+		t.Fatalf("expected 2 HTTPS URLs, got %d: %v", len(pool.URLs), pool.URLs)
+	}
+	wantHome := SHA512Hex([]byte("<html><body>https home</body></html>"))
+	wantDocs := SHA512Hex([]byte("<html><body>https docs</body></html>"))
+	if got := pool.Checksums[srv.URL+"/"]; got != wantHome {
+		t.Errorf("home checksum = %q, want %q", got, wantHome)
+	}
+	if got := pool.Checksums[srv.URL+"/docs"]; got != wantDocs {
+		t.Errorf("docs checksum = %q, want %q", got, wantDocs)
+	}
+}
+
+func TestNewIndexClient_HardensCallerTLSConfig(t *testing.T) {
+	t.Run("clamps_tls10_insecure_and_defaults_ciphers", func(t *testing.T) {
+		callerCfg := &tls.Config{
+			InsecureSkipVerify: true,
+			MinVersion:         tls.VersionTLS10,
+			ServerName:         "example.test",
+		}
+		client := newIndexClient("https://example.test/", callerCfg)
+		tr, ok := client.Transport.(*http.Transport)
+		if !ok || tr.TLSClientConfig == nil {
+			t.Fatalf("newIndexClient Transport/TLSClientConfig = %T", client.Transport)
+		}
+		got := tr.TLSClientConfig
+		if got == callerCfg {
+			t.Fatal("newIndexClient aliased caller TLSConfig instead of cloning")
+		}
+		if !callerCfg.InsecureSkipVerify || callerCfg.MinVersion != tls.VersionTLS10 {
+			t.Fatalf("newIndexClient mutated caller TLSConfig: InsecureSkipVerify=%v MinVersion=%x", callerCfg.InsecureSkipVerify, callerCfg.MinVersion)
+		}
+		if got.InsecureSkipVerify {
+			t.Error("newIndexClient left InsecureSkipVerify=true, want false")
+		}
+		if got.MinVersion != tls.VersionTLS12 {
+			t.Errorf("newIndexClient MinVersion = %x, want TLS 1.2 (%x)", got.MinVersion, tls.VersionTLS12)
+		}
+		if !slices.Equal(got.CipherSuites, modernTLS12CipherSuites()) {
+			t.Errorf("newIndexClient CipherSuites = %v, want modern TLS 1.2 AEAD suites", got.CipherSuites)
+		}
+		if got.ServerName != "example.test" {
+			t.Errorf("newIndexClient ServerName = %q, want example.test", got.ServerName)
+		}
+	})
+
+	t.Run("clamps_zero_and_tls11", func(t *testing.T) {
+		for _, minVer := range []uint16{0, tls.VersionTLS11} {
+			client := newIndexClient("https://example.test/", &tls.Config{MinVersion: minVer})
+			got := client.Transport.(*http.Transport).TLSClientConfig
+			if got.MinVersion != tls.VersionTLS12 {
+				t.Errorf("MinVersion(%x) clamped to %x, want TLS 1.2 (%x)", minVer, got.MinVersion, tls.VersionTLS12)
+			}
+			if !slices.Equal(got.CipherSuites, modernTLS12CipherSuites()) {
+				t.Errorf("MinVersion(%x) CipherSuites = %v, want modern TLS 1.2 AEAD suites", minVer, got.CipherSuites)
+			}
+		}
+	})
+
+	t.Run("preserves_tls13_and_explicit_tls12_ciphers", func(t *testing.T) {
+		c13 := newIndexClient("https://example.test/", &tls.Config{
+			InsecureSkipVerify: true,
+			MinVersion:         tls.VersionTLS13,
+		})
+		got13 := c13.Transport.(*http.Transport).TLSClientConfig
+		if got13.InsecureSkipVerify {
+			t.Error("TLS 1.3 client left InsecureSkipVerify=true")
+		}
+		if got13.MinVersion != tls.VersionTLS13 {
+			t.Errorf("MinVersion = %x, want TLS 1.3 (%x)", got13.MinVersion, tls.VersionTLS13)
+		}
+		if len(got13.CipherSuites) != 0 {
+			t.Errorf("TLS 1.3 CipherSuites = %v, want empty", got13.CipherSuites)
+		}
+
+		customSuites := []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384}
+		c12 := newIndexClient("https://example.test/", &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			CipherSuites: customSuites,
+		})
+		got12 := c12.Transport.(*http.Transport).TLSClientConfig
+		if !slices.Equal(got12.CipherSuites, customSuites) {
+			t.Errorf("explicit TLS 1.2 CipherSuites = %v, want %v", got12.CipherSuites, customSuites)
+		}
+	})
+
+	t.Run("build_url_pool_refuses_insecure_skip_verify_against_untrusted_ca", func(t *testing.T) {
+		now := time.Now().UTC()
+		pki := newTestPKI(t, "Untrusted Pool CA", "localhost", "pool-client", now.Add(-time.Hour), now.Add(24*time.Hour))
+		srv := newUnstartedTLSServer(t, &tls.Config{
+			Certificates: []tls.Certificate{pki.serverCert},
+			MinVersion:   tls.VersionTLS12,
+		}, func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprint(w, "<html><body>ok</body></html>")
+		})
+
+		_, err := BuildURLPool(context.Background(), srv.URL+"/", BuildOptions{
+			TLSConfig: &tls.Config{
+				InsecureSkipVerify: true,
+				MinVersion:         tls.VersionTLS10,
+			},
+		})
+		if err == nil {
+			t.Fatal("BuildURLPool succeeded against untrusted CA despite InsecureSkipVerify clamping")
+		}
+	})
 }

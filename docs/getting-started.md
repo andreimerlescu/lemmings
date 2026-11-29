@@ -143,7 +143,10 @@ Lemmings uses deterministic exit codes for CI pipelines and automation:
 
 ## Next Steps
 
-- [Plans, Personas & Page Checks](plans.md) — full YAML `-plan` specification, multi-persona weights, rogue split, assertions, and 10 ready-to-adapt persona blueprints.
+- [Automated Host Capacity Benchmarking](capacity-benchmarking.md) — doubling → binary-search → confirmation re-run, SVG Capacity Curve, Graphicle MCP recipe, and `-max-capacity-drop` CI gating.
+- [Multi-Protocol Guide (MCP, JSON-RPC, WebSockets & SSE)](protocols-mcp-rpc-ws-sse.md) — MCP transports & read-only auto-discovery, JSON-RPC 2.0, WebSockets, SSE, and `0600` auth files.
+- [Load-Balancer Diagnostics & Multi-Target Testing](load-balancer-testing.md) — `-conn-mode fresh|http1|reuse`, `-lb-header`, multi-target `-hit`, Jain's Fairness Index, Max Skew %, and balance verdicts.
+- [Plans, Personas & Page Checks](plans.md) — full YAML `-plan` specification, v2.1 `extract:`/`{{var}}`, `want-json`, multi-protocol steps, multi-persona weights, rogue split, assertions, and 10 ready-to-adapt persona blueprints.
 - [Agent Skill (`SKILL.md`)](../SKILL.md) — step-by-step runbook for coding agents to inspect any website and author 10+ user-type YAML plans.
 - [Error Forensics & Screenshots](error-forensics-and-screenshots.md) — understand all 4 captured error artifacts, headless CDP replay, and Scouts.
 - [Admin Portal Guide](dashboard-guide.md) — live gallery, 4-panel inspector, triage tags, and `-review` hold mode.

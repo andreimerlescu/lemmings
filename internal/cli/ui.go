@@ -7,14 +7,17 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"regexp"
 	"runtime"
 	"strings"
 	"time"
 
+	"github.com/andreimerlescu/lemmings/v2/internal/capacity"
 	"github.com/andreimerlescu/lemmings/v2/internal/discovery"
 	"github.com/andreimerlescu/lemmings/v2/internal/plan"
+	"github.com/andreimerlescu/lemmings/v2/internal/protocol"
 	"github.com/andreimerlescu/lemmings/v2/internal/report"
 	"github.com/andreimerlescu/lemmings/v2/internal/swarm"
 	"golang.org/x/term"
@@ -146,6 +149,114 @@ func (u *UI) println(args ...any) {
 	_, _ = fmt.Fprintln(u.out, args...)
 }
 
+func safeHitSummary(cfg swarm.Config) string {
+	if len(cfg.Targets) > 1 {
+		return fmt.Sprintf("%s (+%d more)", discovery.SafeURL(cfg.Targets[0]), len(cfg.Targets)-1)
+	}
+	if len(cfg.Targets) == 1 {
+		return discovery.SafeURL(cfg.Targets[0])
+	}
+	if strings.Contains(cfg.Hit, ",") {
+		parts := strings.Split(cfg.Hit, ",")
+		cleaned := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if p = strings.TrimSpace(p); p != "" {
+				cleaned = append(cleaned, discovery.SafeURL(p))
+			}
+		}
+		if len(cleaned) > 1 {
+			return fmt.Sprintf("%s (+%d more)", cleaned[0], len(cleaned)-1)
+		}
+		if len(cleaned) == 1 {
+			return cleaned[0]
+		}
+	}
+	return discovery.SafeURL(cfg.Hit)
+}
+
+func formatProtocolLabel(cfg swarm.Config) string {
+	proto := strings.ToLower(strings.TrimSpace(cfg.Protocol))
+	if proto == "" {
+		return ""
+	}
+	if proto == protocol.MCP {
+		tr := strings.ToLower(strings.TrimSpace(cfg.MCPTransport))
+		if tr != "" {
+			return fmt.Sprintf("%s (%s)", proto, tr)
+		}
+	}
+	if proto == protocol.GRPC {
+		if cfg.GRPCPlaintext {
+			return "grpc (plaintext)"
+		}
+		return "grpc (tls)"
+	}
+	return proto
+}
+
+func formatTLSConfigSummary(cfg swarm.Config) string {
+	if cfg.TLSCertFile == "" && cfg.TLSCAFile == "" && cfg.TLSMinVersion == "" && cfg.TLSServerName == "" {
+		return ""
+	}
+	parts := make([]string, 0, 4)
+	if strings.TrimSpace(cfg.TLSMinVersion) == discovery.TLSVersion13 {
+		parts = append(parts, "TLS >= 1.3")
+	} else {
+		parts = append(parts, "TLS >= 1.2 (AEAD/PFS)")
+	}
+	if cfg.TLSCertFile != "" {
+		parts = append(parts, "mTLS active")
+	}
+	if cfg.TLSCAFile != "" {
+		parts = append(parts, "custom CA")
+	}
+	if sni := strings.TrimSpace(cfg.TLSServerName); sni != "" {
+		parts = append(parts, "SNI "+sni)
+	}
+	return strings.Join(parts, " · ")
+}
+
+func effectiveRateWorkers(cfg swarm.Config) (int, bool) {
+	if cfg.RateMaxWorkers > 0 {
+		return cfg.RateMaxWorkers, false
+	}
+	peakRate := max(cfg.Rate, cfg.RateEnd)
+	n := int(math.Ceil(peakRate * 4))
+	return min(max(n, 64), 4096), true
+}
+
+func formatBoundedList(items []string, limit int) string {
+	if len(items) <= limit {
+		return strings.Join(items, ", ")
+	}
+	return fmt.Sprintf("%s, +%d more", strings.Join(items[:limit], ", "), len(items)-limit)
+}
+
+func formatCountRows(rows []report.CountRow, limit int) string {
+	n := min(len(rows), limit)
+	parts := make([]string, 0, n+1)
+	for _, r := range rows[:n] {
+		parts = append(parts, fmt.Sprintf("%s (%s)", r.Label, report.FormatInt(r.Count)))
+	}
+	if len(rows) > n {
+		parts = append(parts, fmt.Sprintf("+%d more", len(rows)-n))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func mcpToolLabel(tc protocol.MCPToolCall) string {
+	if tc.Tool != "" {
+		return tc.Tool
+	}
+	if tc.ResourceURI != "" {
+		return tc.Method + ":" + tc.ResourceURI
+	}
+	if tc.Method != "" {
+		return tc.Method
+	}
+	return "unknown"
+}
+
 // PrintBootSummary writes the pre-run execution plan to out.
 func (u *UI) PrintBootSummary(cfg swarm.Config, browserStatus string) {
 	total := cfg.Terrain * cfg.Pack
@@ -154,22 +265,86 @@ func (u *UI) PrintBootSummary(cfg swarm.Config, browserStatus string) {
 	u.printf("  %s %s %s   %s\n", u.paint(tonePink, "░▒▓"), u.wordmark(), u.paint(toneOrange, "▓▒░"), u.paint(toneMuted, "v"+cfg.Version))
 	u.println("  " + u.paint(toneMuted, "simulated visitors · real consequences · live forensics"))
 	u.println(u.rule())
-	u.printf("%s%s\n", u.key("target:"), u.paint(toneCyan, discovery.SafeURL(cfg.Hit)))
-	u.println()
-	u.printf("%s%s groups\n", u.key("terrain:"), report.FormatInt(cfg.Terrain))
-	u.printf("%s%s lemmings per terrain\n", u.key("pack:"), report.FormatInt(cfg.Pack))
-	u.printf("%s%s lemmings\n", u.key("total:"), u.bold(report.FormatInt(total)))
-	u.println()
-	u.printf("%s%s per lemming\n", u.key("until:"), cfg.Until)
-	u.printf("%s%s (%s)\n", u.key("ramp:"), cfg.Ramp, cfg.RampShape)
-	u.printf("%s~%s wall clock\n", u.key("est. duration:"), swarm.EstimateWallClock(cfg).Round(time.Second))
-	u.println()
-
-	limitStr := fmt.Sprintf("%d lemmings at once", cfg.Limit)
-	if cfg.Limit == -1 {
-		limitStr = u.paint(toneRed, "UNLIMITED (⚠ danger zone)")
+	u.printf("%s%s\n", u.key("target:"), u.paint(toneCyan, safeHitSummary(cfg)))
+	if protoLabel := formatProtocolLabel(cfg); protoLabel != "" {
+		u.printf("%s%s\n", u.key("protocol:"), u.paint(toneCyan, protoLabel))
 	}
-	u.printf("%s%s\n", u.key("limit:"), limitStr)
+	if len(cfg.Targets) > 1 {
+		strat := cfg.TargetStrategy
+		if strat == "" {
+			strat = swarm.TargetStrategyRoundRobin
+		}
+		u.printf("%s%d targets (%s)\n", u.key("target pool:"), len(cfg.Targets), strat)
+	}
+	if cfg.ConnMode != "" && (cfg.ConnMode != swarm.ConnModeReuse || len(cfg.Targets) > 1 || len(cfg.LBHeaders) > 0) {
+		u.printf("%s%s\n", u.key("conn-mode:"), cfg.ConnMode)
+	}
+	if len(cfg.LBHeaders) > 0 {
+		u.printf("%s%s\n", u.key("lb-headers:"), strings.Join(cfg.LBHeaders, ", "))
+	}
+	if tlsSummary := formatTLSConfigSummary(cfg); tlsSummary != "" {
+		u.printf("%s%s\n", u.key("tls:"), u.paint(toneCyan, tlsSummary))
+	}
+	if cfg.Protocol == protocol.GRPC {
+		if m := strings.TrimSpace(cfg.GRPCMethod); m != "" {
+			u.printf("%s%s\n", u.key("grpc method:"), u.paint(toneCyan, m))
+		}
+		if cfg.GRPCWorkload != nil {
+			u.printf("%s%d %s · %d kept, %d skipped\n",
+				u.key("grpc workload:"),
+				len(cfg.GRPCWorkload.Services),
+				pluralWord(len(cfg.GRPCWorkload.Services), "service", "services"),
+				len(cfg.GRPCWorkload.Kept),
+				len(cfg.GRPCWorkload.Skipped),
+			)
+		}
+	}
+	if cfg.MCPWorkload != nil {
+		srv := strings.TrimSpace(cfg.MCPWorkload.Server.Name)
+		if srv == "" {
+			srv = "unknown"
+		}
+		u.printf("%s%s (%s) · %d kept, %d skipped\n",
+			u.key("mcp workload:"),
+			srv,
+			cfg.MCPWorkload.Transport,
+			len(cfg.MCPWorkload.Kept),
+			len(cfg.MCPWorkload.Skipped),
+		)
+	}
+	u.println()
+	if cfg.IsRateMode() {
+		if cfg.RateEnd > 0 && cfg.RateEnd != cfg.Rate {
+			u.printf("%s%.1f/s → %.1f/s (linear ramp)\n", u.key("rate mode:"), cfg.Rate, cfg.RateEnd)
+		} else {
+			u.printf("%s%.1f/s (constant open-model)\n", u.key("rate mode:"), cfg.Rate)
+		}
+		capWorkers, isAuto := effectiveRateWorkers(cfg)
+		autoSuffix := ""
+		if isAuto {
+			autoSuffix = " (auto)"
+		}
+		u.printf("%s%s max workers%s\n", u.key("worker cap:"), report.FormatInt(int64(capWorkers)), autoSuffix)
+		u.println()
+		u.printf("%s%s arrival window\n", u.key("duration:"), cfg.Until)
+		u.printf("%s~%s wall clock\n", u.key("est. duration:"), swarm.EstimateWallClock(cfg).Round(time.Second))
+		u.println()
+	} else {
+		u.printf("%s%s groups\n", u.key("terrain:"), report.FormatInt(cfg.Terrain))
+		u.printf("%s%s lemmings per terrain\n", u.key("pack:"), report.FormatInt(cfg.Pack))
+		u.printf("%s%s lemmings\n", u.key("total:"), u.bold(report.FormatInt(total)))
+		u.println()
+		u.printf("%s%s per lemming\n", u.key("until:"), cfg.Until)
+		u.printf("%s%s (%s)\n", u.key("ramp:"), cfg.Ramp, cfg.RampShape)
+		u.printf("%s~%s wall clock\n", u.key("est. duration:"), swarm.EstimateWallClock(cfg).Round(time.Second))
+		u.println()
+
+		limitStr := fmt.Sprintf("%d lemmings at once", cfg.Limit)
+		if cfg.Limit == -1 {
+			limitStr = u.paint(toneRed, "UNLIMITED (⚠ danger zone)")
+		}
+		u.printf("%s%s\n", u.key("limit:"), limitStr)
+	}
 	if cfg.Plan != nil && len(cfg.Plan.Plans) > 0 {
 		if len(cfg.Plan.Plans) == 1 {
 			p := cfg.Plan.Plans[0]
@@ -264,14 +439,16 @@ func (u *UI) PrintBootSummary(cfg swarm.Config, browserStatus string) {
 		u.println(u.paint(toneYellow, fmt.Sprintf(format, args...)))
 		warned = true
 	}
-	if total > WarnTotalLemmings {
-		warn("  ⚠  WARNING: %s total lemmings is a large run.\n              ensure your system and target can handle this load.", report.FormatInt(total))
-	}
-	if cfg.Terrain > WarnTotalGoroutines {
-		warn("  ⚠  WARNING: %s terrain groups means %s scheduler goroutines\n              before a single lemming is born.", report.FormatInt(cfg.Terrain), report.FormatInt(cfg.Terrain))
-	}
-	if cfg.Limit == -1 {
-		warn("  ⚠  WARNING: -limit=-1 disables the semaphore entirely.\n              %s lemmings may run simultaneously.", report.FormatInt(total))
+	if !cfg.IsRateMode() {
+		if total > WarnTotalLemmings {
+			warn("  ⚠  WARNING: %s total lemmings is a large run.\n              ensure your system and target can handle this load.", report.FormatInt(total))
+		}
+		if cfg.Terrain > WarnTotalGoroutines {
+			warn("  ⚠  WARNING: %s terrain groups means %s scheduler goroutines\n              before a single lemming is born.", report.FormatInt(cfg.Terrain), report.FormatInt(cfg.Terrain))
+		}
+		if cfg.Limit == -1 {
+			warn("  ⚠  WARNING: -limit=-1 disables the semaphore entirely.\n              %s lemmings may run simultaneously.", report.FormatInt(total))
+		}
 	}
 	if cfg.ThinkMax == 0 {
 		warn("  ⚠  think time is zero: lemmings will not pause between pages.\n              this is a saturation test, not a model of real visitors.")
@@ -321,8 +498,266 @@ func (u *UI) PrintReviewPrompt(port int, artifactCount int64) {
 	u.println(u.rule())
 }
 
+// PrintMCPDiscovery renders auto-discovered MCP server metadata, runnable tools,
+// and any tools skipped for safety or failed probing. Tool arguments are never printed.
+func (u *UI) PrintMCPDiscovery(w *protocol.MCPWorkload) {
+	if w == nil {
+		return
+	}
+	srv := strings.TrimSpace(w.Server.Name)
+	if srv == "" {
+		srv = "unknown"
+	}
+	if ver := strings.TrimSpace(w.Server.Version); ver != "" {
+		srv += " v" + ver
+	}
+	transport := strings.TrimSpace(w.Transport)
+	if transport == "" {
+		transport = protocol.MCPAuto
+	}
+	u.println()
+	u.printf("%s%s %s\n",
+		u.key("mcp server:"),
+		u.paint(toneCyan, srv),
+		u.paint(toneMuted, "["+transport+"]"),
+	)
+	if pv := strings.TrimSpace(w.Server.ProtocolVersion); pv != "" {
+		u.printf("%s%s\n", u.key("mcp protocol:"), pv)
+	}
+
+	keptNames := make([]string, 0, len(w.Kept))
+	for _, tc := range w.Kept {
+		keptNames = append(keptNames, mcpToolLabel(tc))
+	}
+	keptSummary := fmt.Sprintf("%d %s", len(w.Kept), pluralWord(len(w.Kept), "tool", "tools"))
+	if len(keptNames) > 0 {
+		keptSummary += " (" + strings.Join(keptNames, ", ") + ")"
+	}
+	u.printf("%s%s\n", u.key("mcp kept:"), u.paint(toneGreen, keptSummary))
+
+	if len(w.Skipped) > 0 {
+		u.printf("%s%d %s\n",
+			u.key("mcp skipped:"),
+			len(w.Skipped),
+			pluralWord(len(w.Skipped), "tool", "tools"),
+		)
+		for _, sk := range w.Skipped {
+			u.printf("    %s %s: %s\n", u.paint(toneYellow, "·"), sk.Name, sk.Reason)
+		}
+	}
+}
+
+// PrintGRPCDiscovery renders gRPC server reflection services, runnable unary
+// methods, and any methods skipped for safety or streaming.
+func (u *UI) PrintGRPCDiscovery(w *protocol.GRPCWorkload) {
+	if w == nil {
+		return
+	}
+	u.println()
+	svcSummary := fmt.Sprintf("%d %s", len(w.Services), pluralWord(len(w.Services), "service", "services"))
+	if len(w.Services) > 0 {
+		svcSummary += " (" + formatBoundedList(w.Services, 6) + ")"
+	}
+	u.printf("%s%s\n", u.key("grpc services:"), u.paint(toneCyan, svcSummary))
+
+	keptNames := make([]string, 0, len(w.Kept))
+	for _, m := range w.Kept {
+		keptNames = append(keptNames, m.FullMethod)
+	}
+	keptSummary := fmt.Sprintf("%d %s", len(w.Kept), pluralWord(len(w.Kept), "method", "methods"))
+	if len(keptNames) > 0 {
+		keptSummary += " (" + formatBoundedList(keptNames, 8) + ")"
+	}
+	u.printf("%s%s\n", u.key("grpc kept:"), u.paint(toneGreen, keptSummary))
+
+	if len(w.Skipped) > 0 {
+		u.printf("%s%d %s\n",
+			u.key("grpc skipped:"),
+			len(w.Skipped),
+			pluralWord(len(w.Skipped), "method", "methods"),
+		)
+		for _, sk := range w.Skipped {
+			u.printf("    %s %s: %s\n", u.paint(toneYellow, "·"), sk.FullMethod, sk.Reason)
+		}
+	}
+}
+
+// PrintCapacityHeader prints the capacity benchmark search plan and tabular header.
+func (u *UI) PrintCapacityHeader(cfg swarm.Config, opts capacity.Options) {
+	u.println()
+	u.printf("  %s %s %s   %s  %s\n",
+		u.paint(tonePink, "░▒▓"),
+		u.wordmark(),
+		u.paint(toneOrange, "▓▒░"),
+		u.paint(toneMuted, "v"+cfg.Version),
+		u.paint(toneCyan, u.bold("CAPACITY")),
+	)
+	u.println("  " + u.paint(toneMuted, "automated host capacity discovery · doubling → binary search → confirm"))
+	u.println(u.rule())
+	u.printf("%s%s\n", u.key("target:"), u.paint(toneCyan, safeHitSummary(cfg)))
+	if protoLabel := formatProtocolLabel(cfg); protoLabel != "" {
+		u.printf("%s%s\n", u.key("protocol:"), u.paint(toneCyan, protoLabel))
+	}
+	if len(cfg.Targets) > 1 {
+		strat := cfg.TargetStrategy
+		if strat == "" {
+			strat = swarm.TargetStrategyRoundRobin
+		}
+		u.printf("%s%d targets (%s)\n", u.key("target pool:"), len(cfg.Targets), strat)
+	}
+	if cfg.ConnMode != "" && (cfg.ConnMode != swarm.ConnModeReuse || len(cfg.Targets) > 1 || len(cfg.LBHeaders) > 0) {
+		u.printf("%s%s\n", u.key("conn-mode:"), cfg.ConnMode)
+	}
+	if len(cfg.LBHeaders) > 0 {
+		u.printf("%s%s\n", u.key("lb-headers:"), strings.Join(cfg.LBHeaders, ", "))
+	}
+	if tlsSummary := formatTLSConfigSummary(cfg); tlsSummary != "" {
+		u.printf("%s%s\n", u.key("tls:"), u.paint(toneCyan, tlsSummary))
+	}
+	if opts.Terrains > 1 {
+		u.printf("%s%d..%d /terrain × %d terrains = %d..%d total lemmings (precision: %d, confirm: %v)\n",
+			u.key("search range:"), opts.Start, opts.Max, opts.Terrains, opts.Start*opts.Terrains, opts.Max*opts.Terrains, opts.Precision, opts.Confirm)
+	} else {
+		u.printf("%s%d..%d lemmings (precision: %d, confirm: %v)\n",
+			u.key("search range:"), opts.Start, opts.Max, opts.Precision, opts.Confirm)
+	}
+	u.printf("%s%s (cooldown: %s)\n",
+		u.key("level duration:"), opts.LevelDuration, opts.Cooldown)
+	targetP95 := "unlimited"
+	if opts.TargetP95 > 0 {
+		targetP95 = "≤ " + opts.TargetP95.String()
+	}
+	u.printf("%s%s\n", u.key("p95 target:"), targetP95)
+	u.printf("%s≤ %.2f%%\n", u.key("max error rate:"), opts.MaxFailureRate*100)
+	if opts.PlanPassGate {
+		u.printf("%s≥ %.2f%%\n", u.key("plan pass target:"), opts.MinPlanPassRate*100)
+	}
+	u.println(u.rule())
+	if opts.Terrains > 1 {
+		u.println(u.paint(toneMuted, "  LEMMINGS (P × T = N) |   VISITS |  ERRORS |   FAIL% |      P50 |      P95 |      RPS | STATUS | PHASE"))
+	} else {
+		u.println(u.paint(toneMuted, "  LEMMINGS |   VISITS |  ERRORS |   FAIL% |      P50 |      P95 |      RPS | STATUS | PHASE"))
+	}
+	u.println(u.rule())
+}
+
+// PrintCapacityLevel prints one completed concurrency probe level as a tabular row.
+func (u *UI) PrintCapacityLevel(lvl capacity.LevelResult) {
+	statusLabel := u.paint(toneGreen, "PASS  ")
+	if !lvl.Passed {
+		statusLabel = u.paint(toneRed, "FAIL  ")
+	}
+	phase := lvl.Phase
+	if phase == "" {
+		phase = "-"
+	}
+	tail := ""
+	if !lvl.Passed && lvl.Reason != "" {
+		tail = "  " + u.paint(toneMuted, "("+lvl.Reason+")")
+	}
+	if lvl.Terrains > 1 {
+		perTerrain := lvl.PerTerrain
+		if perTerrain <= 0 {
+			perTerrain = max(lvl.Concurrency/lvl.Terrains, 1)
+		}
+		concLabel := fmt.Sprintf("%d × %d = %d", perTerrain, lvl.Terrains, lvl.Concurrency)
+		u.printf("  %20s | %8s | %7s | %6.2f%% | %8s | %8s | %8.1f | %s | %s%s\n",
+			concLabel,
+			report.FormatInt(lvl.Visits),
+			report.FormatInt(lvl.Errors),
+			lvl.FailureRate*100,
+			report.FormatMillis(lvl.P50),
+			report.FormatMillis(lvl.P95),
+			lvl.RPS,
+			statusLabel,
+			phase,
+			tail,
+		)
+		return
+	}
+	u.printf("  %8d | %8s | %7s | %6.2f%% | %8s | %8s | %8.1f | %s | %s%s\n",
+		lvl.Concurrency,
+		report.FormatInt(lvl.Visits),
+		report.FormatInt(lvl.Errors),
+		lvl.FailureRate*100,
+		report.FormatMillis(lvl.P50),
+		report.FormatMillis(lvl.P95),
+		lvl.RPS,
+		statusLabel,
+		phase,
+		tail,
+	)
+}
+
+// PrintCapacityVerdict renders the final bold Synthwave capacity verdict and
+// peak knee / AtMax / fallback callouts.
+func (u *UI) PrintCapacityVerdict(summary capacity.Summary) {
+	u.println(u.rule())
+	u.println()
+	verdictTone := toneGreen
+	switch {
+	case summary.RecommendedMax == 0:
+		verdictTone = toneRed
+	case summary.FellBack || summary.AtMax || summary.Interrupted:
+		verdictTone = toneYellow
+	}
+	u.printf("  %s\n", u.paint(verdictTone, u.bold(summary.Verdict)))
+	if summary.Peak.Concurrency > 0 {
+		if summary.Options.Terrains > 1 && summary.Peak.PerTerrain > 0 {
+			u.printf("%s%d × %d = %d concurrent lemmings (%.1f req/s, p95 %s)\n",
+				u.key("peak knee:"),
+				summary.Peak.PerTerrain,
+				summary.Options.Terrains,
+				summary.Peak.Concurrency,
+				summary.Peak.RPS,
+				report.FormatMillis(summary.Peak.P95),
+			)
+		} else {
+			u.printf("%s%d concurrent lemmings (%.1f req/s, p95 %s)\n",
+				u.key("peak knee:"),
+				summary.Peak.Concurrency,
+				summary.Peak.RPS,
+				report.FormatMillis(summary.Peak.P95),
+			)
+		}
+	}
+	if summary.AtMax {
+		ceiling := summary.Options.Max
+		if summary.Options.Terrains > 1 {
+			ceiling = summary.Options.Max * summary.Options.Terrains
+		}
+		u.println(u.paint(toneYellow, fmt.Sprintf("  ⚠  reached configured ceiling (%d); true capacity may be higher — raise -capacity-max to probe further.", ceiling)))
+	}
+	if summary.FellBack {
+		u.println(u.paint(toneYellow, fmt.Sprintf("  ⚠  confirmation re-run failed at %d concurrent lemmings; fell back to confirmed %d.", summary.Unconfirmed, summary.RecommendedMax)))
+	}
+	if summary.Interrupted {
+		u.println(u.paint(toneYellow, "  ■  search interrupted — partial capacity report saved."))
+	}
+	u.println()
+	u.println(u.rule())
+}
+
 // PrintDryRun prints the validated plan, discovered URL pool, and browser probe.
 func (u *UI) PrintDryRun(cfg swarm.Config, pool *discovery.URLPool, browserStatus string) {
+	u.PrintDryRunWithWorkloads(cfg, pool, browserStatus, cfg.MCPWorkload, cfg.GRPCWorkload)
+}
+
+// PrintDryRunWithMCP prints the validated dry-run summary plus an optional
+// auto-discovered MCP workload breakdown.
+func (u *UI) PrintDryRunWithMCP(cfg swarm.Config, pool *discovery.URLPool, browserStatus string, w *protocol.MCPWorkload) {
+	u.PrintDryRunWithWorkloads(cfg, pool, browserStatus, w, cfg.GRPCWorkload)
+}
+
+// PrintDryRunWithWorkloads prints the validated dry-run summary plus optional
+// auto-discovered MCP and gRPC workload breakdowns.
+func (u *UI) PrintDryRunWithWorkloads(
+	cfg swarm.Config,
+	pool *discovery.URLPool,
+	browserStatus string,
+	mcpW *protocol.MCPWorkload,
+	grpcW *protocol.GRPCWorkload,
+) {
 	u.PrintBootSummary(cfg, browserStatus)
 	u.println(u.bold("  DRY RUN — no swarm traffic sent"))
 	u.println()
@@ -334,6 +769,12 @@ func (u *UI) PrintDryRun(cfg swarm.Config, pool *discovery.URLPool, browserStatu
 	}
 	if len(pool.URLs) > limit {
 		u.printf("    ... and %d more URLs\n", len(pool.URLs)-limit)
+	}
+	if mcpW != nil {
+		u.PrintMCPDiscovery(mcpW)
+	}
+	if grpcW != nil {
+		u.PrintGRPCDiscovery(grpcW)
 	}
 	if cfg.Plan != nil && len(cfg.Plan.Plans) > 0 {
 		for _, p := range cfg.Plan.Plans {
@@ -519,7 +960,7 @@ func (u *UI) PrintFinalSummary(cfg swarm.Config, startedAt time.Time, m *swarm.M
 		unborn = m.LemmingsFailed.Load()
 	}
 
-	u.printf("%s%s\n", u.key("target:"), discovery.SafeURL(cfg.Hit))
+	u.printf("%s%s\n", u.key("target:"), safeHitSummary(cfg))
 	u.printf("%s%s\n", u.key("total lemmings:"), report.FormatInt(cfg.Terrain*cfg.Pack))
 	u.printf("%s%s\n", u.key("started:"), report.FormatInt(started))
 	u.printf("%s%s\n", u.key("completed:"), report.FormatInt(completed))
@@ -538,6 +979,180 @@ func (u *UI) PrintFinalSummary(cfg swarm.Config, startedAt time.Time, m *swarm.M
 	u.printf("%s%s\n", u.key("5xx:"), u.paint(toneRed, report.FormatInt(d.Total5xx)))
 	u.println()
 	u.printf("%sp50 %s · p95 %s · p99 %s\n", u.key("page latency:"), report.FormatMillis(d.P50), report.FormatMillis(d.P95), report.FormatMillis(d.P99))
+
+	if d.Protocol != nil {
+		u.println()
+		protoDesc := d.Protocol.Name
+		if d.Protocol.Transport != "" {
+			protoDesc += " (" + d.Protocol.Transport + ")"
+		}
+		if d.Protocol.ServerName != "" {
+			srv := d.Protocol.ServerName
+			if d.Protocol.ServerVersion != "" {
+				srv += " v" + d.Protocol.ServerVersion
+			}
+			protoDesc += " · " + srv
+		}
+		u.printf("%s%s\n", u.key("protocol:"), u.paint(toneCyan, protoDesc))
+		if len(d.Protocol.GRPCServices) > 0 {
+			u.printf("%s%d (%s)\n",
+				u.key("grpc services:"),
+				len(d.Protocol.GRPCServices),
+				formatBoundedList(d.Protocol.GRPCServices, 6),
+			)
+		}
+		if d.Protocol.GRPCMethodsKept > 0 || d.Protocol.GRPCMethodsSkipped > 0 {
+			u.printf("%s%d kept · %d skipped\n",
+				u.key("grpc methods:"),
+				d.Protocol.GRPCMethodsKept,
+				d.Protocol.GRPCMethodsSkipped,
+			)
+		}
+		if d.Protocol.WSFramesSent > 0 || d.Protocol.WSFramesRecv > 0 {
+			u.printf("%s%s sent · %s recv\n",
+				u.key("ws frames:"),
+				report.FormatInt(d.Protocol.WSFramesSent),
+				report.FormatInt(d.Protocol.WSFramesRecv),
+			)
+		}
+		if d.Protocol.SSEEvents > 0 || d.Protocol.TTFEP50 > 0 || d.Protocol.TTFEP95 > 0 {
+			sseLine := fmt.Sprintf("%s events", report.FormatInt(d.Protocol.SSEEvents))
+			if d.Protocol.TTFEP50 > 0 || d.Protocol.TTFEP95 > 0 {
+				sseLine += fmt.Sprintf(" · ttfe p50 %s · p95 %s",
+					report.FormatMillis(d.Protocol.TTFEP50),
+					report.FormatMillis(d.Protocol.TTFEP95),
+				)
+			}
+			u.printf("%s%s\n", u.key("sse stream:"), sseLine)
+		}
+		if len(d.Protocol.Operations) > 0 {
+			limit := min(len(d.Protocol.Operations), 8)
+			for _, op := range d.Protocol.Operations[:limit] {
+				u.printf("    • %-28s %s hits · %s failed · p50 %s · p95 %s\n",
+					discovery.Clip(op.Operation, 28),
+					report.FormatInt(op.Hits),
+					report.FormatInt(op.Failed),
+					report.FormatMillis(op.P50),
+					report.FormatMillis(op.P95),
+				)
+			}
+			if len(d.Protocol.Operations) > limit {
+				u.printf("    ... and %d more operations\n", len(d.Protocol.Operations)-limit)
+			}
+		}
+	}
+
+	if d.TLS != nil {
+		u.println()
+		tlsParts := make([]string, 0, 4)
+		if d.TLS.MinVersionConfigured != "" {
+			tlsParts = append(tlsParts, "min "+d.TLS.MinVersionConfigured)
+		}
+		if d.TLS.MutualTLS {
+			tlsParts = append(tlsParts, u.paint(toneGreen, "mTLS"))
+		}
+		tlsParts = append(tlsParts, fmt.Sprintf("%s handshakes", report.FormatInt(d.TLS.Handshakes)))
+		if d.TLS.HandshakeErrors > 0 {
+			tlsParts = append(tlsParts, u.paint(toneRed, fmt.Sprintf("%s errors", report.FormatInt(d.TLS.HandshakeErrors))))
+		}
+		u.printf("%s%s\n", u.key("tls:"), strings.Join(tlsParts, " · "))
+		if len(d.TLS.Versions) > 0 {
+			u.printf("%s%s\n", u.key("tls versions:"), formatCountRows(d.TLS.Versions, 4))
+		}
+		if len(d.TLS.Ciphers) > 0 {
+			u.printf("%s%s\n", u.key("tls ciphers:"), formatCountRows(d.TLS.Ciphers, 3))
+		}
+		if len(d.TLS.ALPNs) > 0 {
+			u.printf("%s%s\n", u.key("tls alpn:"), formatCountRows(d.TLS.ALPNs, 4))
+		}
+		if d.TLS.CertSubject != "" || !d.TLS.CertNotAfter.IsZero() {
+			certParts := make([]string, 0, 3)
+			if d.TLS.CertSubject != "" {
+				certParts = append(certParts, d.TLS.CertSubject)
+			}
+			if !d.TLS.CertNotAfter.IsZero() {
+				if d.TLS.CertDaysLeft < 0 {
+					certParts = append(certParts, u.paint(toneRed, fmt.Sprintf("EXPIRED (%dd ago)", -d.TLS.CertDaysLeft)))
+				} else {
+					daysText := fmt.Sprintf("expires in %dd", d.TLS.CertDaysLeft)
+					if d.TLS.ExpiryWarning {
+						daysText = u.paint(toneYellow, daysText+" (⚠ <30d)")
+					}
+					certParts = append(certParts, daysText)
+				}
+			}
+			u.printf("%s%s\n", u.key("tls cert:"), strings.Join(certParts, " · "))
+		}
+	}
+
+	if d.Rate != nil {
+		u.println()
+		targetDesc := fmt.Sprintf("%.1f/s", d.Rate.TargetRPS)
+		if d.Rate.EndRPS > 0 && d.Rate.EndRPS != d.Rate.TargetRPS {
+			targetDesc = fmt.Sprintf("%.1f/s → %.1f/s", d.Rate.TargetRPS, d.Rate.EndRPS)
+		}
+		u.printf("%starget %s · achieved %.1f/s\n", u.key("arrival rate:"), targetDesc, d.Rate.AchievedRPS)
+		droppedText := report.FormatInt(d.Rate.Dropped) + " dropped"
+		if d.Rate.Dropped > 0 {
+			droppedText = u.paint(toneYellow, droppedText)
+		}
+		u.printf("%s%s scheduled · %s completed · %s · peak %s/%d workers\n",
+			u.key("rate dispatch:"),
+			report.FormatInt(d.Rate.Scheduled),
+			report.FormatInt(d.Rate.Completed),
+			droppedText,
+			report.FormatInt(d.Rate.PeakWorkers),
+			d.Rate.MaxWorkers,
+		)
+		u.printf("%sraw p50 %s · p95 %s · p99 %s\n",
+			u.key("service latency:"),
+			report.FormatMillis(d.P50),
+			report.FormatMillis(d.P95),
+			report.FormatMillis(d.P99),
+		)
+		u.printf("%sp50 %s · p95 %s · p99 %s · max queue %s\n",
+			u.key("corrected lat:"),
+			report.FormatMillis(d.Rate.CorrectedP50),
+			report.FormatMillis(d.Rate.CorrectedP95),
+			report.FormatMillis(d.Rate.CorrectedP99),
+			report.FormatMillis(d.Rate.MaxQueueDelay),
+		)
+	}
+
+	if d.LoadBalancer != nil {
+		u.println()
+		lbTone := toneYellow
+		switch d.LoadBalancer.BalanceVerdict {
+		case "balanced":
+			lbTone = toneGreen
+		case "pinned":
+			lbTone = toneRed
+		}
+		u.printf("%s%d %s · jain %.3f · max skew %.1f%% · %s\n",
+			u.key("load balancer:"),
+			d.LoadBalancer.BackendsCount,
+			pluralWord(d.LoadBalancer.BackendsCount, "backend", "backends"),
+			d.LoadBalancer.JainFairness,
+			d.LoadBalancer.MaxSkewPercent,
+			u.paint(lbTone, d.LoadBalancer.BalanceVerdict),
+		)
+		if len(d.LoadBalancer.Backends) > 0 {
+			limit := min(len(d.LoadBalancer.Backends), 8)
+			for _, b := range d.LoadBalancer.Backends[:limit] {
+				u.printf("    • %-24s %s hits (%.1f%%) · %s failed · reused %.0f%% · p95 %s\n",
+					discovery.Clip(b.Backend, 24),
+					report.FormatInt(b.Hits),
+					b.SharePercent,
+					report.FormatInt(b.Failed),
+					b.ReusedPercent,
+					report.FormatMillis(b.P95),
+				)
+			}
+			if len(d.LoadBalancer.Backends) > limit {
+				u.printf("    ... and %d more backends\n", len(d.LoadBalancer.Backends)-limit)
+			}
+		}
+	}
 
 	if d.Plan != nil {
 		u.println()
@@ -757,6 +1372,9 @@ func (u *UI) PrintCompare(res report.CompareResult) {
 	u.printf("%s%.1f ms → %.1f ms\n", u.key("p50 latency:"), res.OldP50MS, res.NewP50MS)
 	u.printf("%s%.1f ms → %.1f ms (%+.1f ms)\n", u.key("p95 latency:"), res.OldP95MS, res.NewP95MS, res.P95DeltaMS)
 	u.printf("%s%.1f ms → %.1f ms\n", u.key("p99 latency:"), res.OldP99MS, res.NewP99MS)
+	if res.OldCapacity > 0 || res.NewCapacity > 0 {
+		u.printf("%s%d → %d (%+d)\n", u.key("capacity:"), res.OldCapacity, res.NewCapacity, res.CapacityDelta)
+	}
 
 	if len(res.NewFingerprints) > 0 {
 		u.println()

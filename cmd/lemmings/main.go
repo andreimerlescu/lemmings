@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/andreimerlescu/figtree/v2"
+	"github.com/andreimerlescu/lemmings/v2/internal/capacity"
 	"github.com/andreimerlescu/lemmings/v2/internal/cli"
 	"github.com/andreimerlescu/lemmings/v2/internal/dashboard"
 	"github.com/andreimerlescu/lemmings/v2/internal/delivery"
@@ -27,6 +28,7 @@ import (
 	"github.com/andreimerlescu/lemmings/v2/internal/forensics"
 	"github.com/andreimerlescu/lemmings/v2/internal/metrics"
 	"github.com/andreimerlescu/lemmings/v2/internal/plan"
+	"github.com/andreimerlescu/lemmings/v2/internal/protocol"
 	"github.com/andreimerlescu/lemmings/v2/internal/report"
 	"github.com/andreimerlescu/lemmings/v2/internal/secrets"
 	"github.com/andreimerlescu/lemmings/v2/internal/swarm"
@@ -96,6 +98,52 @@ const (
 	argReview                                = "review"
 	argDryRun                                = "dry-run"
 
+	// v2.1 multi-protocol, load-balancer, auth-file, and capacity flags.
+	argProtocol, aliasProtocol             = "protocol", "proto"
+	argTargetStrategy, aliasTargetStrategy = "target-strategy", "ts"
+	argConnMode, aliasConnMode             = "conn-mode", "cm"
+	argLBHeader, aliasLBHeader             = "lb-header", "lbh"
+	argAuthBearerFile, aliasAuthBearerFile = "auth-bearer-file", "abf"
+	argAuthBearerStdin                     = "auth-bearer-stdin"
+	argHeaderFile, aliasHeaderFile         = "header-file", "hf"
+	argMCPTransport                        = "mcp-transport"
+	argMCPCmd                              = "mcp-cmd"
+	argMCPEnv                              = "mcp-env"
+	argMCPTools                            = "mcp-tools"
+	argMCPArg                              = "mcp-arg"
+	argMCPAllowWrites                      = "mcp-allow-writes"
+	argMCPIncludeResources                 = "mcp-include-resources"
+	argRPCMethod                           = "rpc-method"
+	argRPCParams                           = "rpc-params"
+	argWSMessage                           = "ws-message"
+	argWSExpect                            = "ws-expect"
+	argSSEMaxEvents                        = "sse-max-events"
+	argSSEDuration                         = "sse-duration"
+	argCapacity, aliasCapacity             = "capacity", "cap"
+	argCapacityStart                       = "capacity-start"
+	argCapacityMax                         = "capacity-max"
+	argCapacityPrecision                   = "capacity-precision"
+	argCapacityLevel                       = "capacity-level"
+	argCapacityCooldown                    = "capacity-cooldown"
+	argCapacityConfirm                     = "capacity-confirm"
+
+	// v2.1 TLS/mTLS, gRPC, open-model arrival rate, and ergonomic alias flags.
+	// Zero -tls-insecure flag (S9); private key is loaded from a 0600 file only (S4/S8).
+	argTLSCert         = "tls-cert"
+	argTLSKey          = "tls-key"
+	argTLSCAFile       = "tls-ca-file"
+	argTLSMinVersion   = "tls-min-version"
+	argTLSServerName   = "tls-server-name"
+	argGRPCMethod      = "grpc-method"
+	argGRPCBody        = "grpc-body"
+	argGRPCPlaintext   = "grpc-plaintext"
+	argGRPCAllowWrites = "grpc-allow-writes"
+	argRate            = "rate"
+	argRateRamp        = "rate-ramp"
+	argRateMaxWorkers  = "rate-max-workers"
+	argVUs             = "vus"
+	argDuration        = "duration"
+
 	// Defaults.
 	defaultHit             = "http://localhost:8080/"
 	defaultTerrain         = int64(50)
@@ -143,6 +191,206 @@ var assureStringInSet = func(set ...string) figtree.FigValidatorFunc {
 	}
 }
 
+var assureHitSchemeOrEmpty = func(value any) error {
+	v := figtree.NewFlesh(value)
+	if !v.IsString() {
+		return figtree.ErrInvalidType{Wanted: "String", Got: value}
+	}
+	s := strings.TrimSpace(v.ToString())
+	if s == "" {
+		return nil // cfg.Validate enforces -hit unless -mcp-cmd is supplied.
+	}
+	first := strings.TrimSpace(strings.Split(s, ",")[0])
+	lower := strings.ToLower(first)
+	for _, prefix := range []string{"http://", "https://", "ws://", "wss://", "grpc://", "grpcs://", "stdio://"} {
+		if strings.HasPrefix(lower, prefix) {
+			return nil
+		}
+	}
+	return errors.New("target URL must start with http://, https://, ws://, wss://, grpc://, grpcs://, or stdio://")
+}
+
+var assureDurationNonNegative = func(value any) error {
+	v := figtree.NewFlesh(value)
+	if !v.IsDuration() {
+		return figtree.ErrInvalidType{Wanted: "Duration", Got: value}
+	}
+	if v.ToDuration() < 0 {
+		return fmt.Errorf("duration must not be negative, got %s", v.ToDuration())
+	}
+	return nil
+}
+
+type explicitFlags struct {
+	hit      bool
+	terrain  bool
+	pack     bool
+	limit    bool
+	until    bool
+	ramp     bool
+	thinkMin bool
+	thinkMax bool
+	capture  bool
+	vus      bool
+	duration bool
+	rate     bool
+	rateRamp bool
+	capacity bool
+}
+
+var boolFlagNames = map[string]bool{
+	argCrawl:                    true,
+	aliasCrawl:                  true,
+	argStrictChecksum:           true,
+	aliasStrictChecksum:         true,
+	argAssets:                   true,
+	argUniqueReport:             true,
+	aliasUniqueReport:           true,
+	argSMTPPassStdin:            true,
+	argSMTPRequireTLS:           true,
+	argAuthBearerStdin:          true,
+	argCapture:                  true,
+	argAllowRemoteCDP:           true,
+	argIncludeRemoteScreenshots: true,
+	argRevealSessionCookies:     true,
+	argReview:                   true,
+	argDryRun:                   true,
+	argObserve:                  true,
+	aliasObserve:                true,
+	argVersion:                  true,
+	aliasVersion:                true,
+	argTTY:                      true,
+	argColor:                    true,
+	argMCPAllowWrites:           true,
+	argMCPIncludeResources:      true,
+	argGRPCPlaintext:            true,
+	argGRPCAllowWrites:          true,
+	argCapacity:                 true,
+	aliasCapacity:               true,
+	argCapacityConfirm:          true,
+}
+
+func normalizeSubcommandArgs(args []string) []string {
+	if len(args) > 1 && args[1] == "capacity" {
+		out := make([]string, 0, len(args)+1)
+		out = append(out, args[0], "-capacity=true")
+		out = append(out, args[2:]...)
+		return out
+	}
+	return args
+}
+
+func scanExplicitFlags(args []string) explicitFlags {
+	var ef explicitFlags
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			continue
+		}
+		trimmed := strings.TrimPrefix(a, "--")
+		if len(trimmed) == len(a) {
+			trimmed = strings.TrimPrefix(a, "-")
+		}
+		name, _, hasEq := strings.Cut(trimmed, "=")
+		switch name {
+		case argHit, aliasHit:
+			ef.hit = true
+		case argTerrain, aliasTerrain:
+			ef.terrain = true
+		case argPack, aliasPack:
+			ef.pack = true
+		case argLimit, aliasLimit:
+			ef.limit = true
+		case argUntil, aliasUntil:
+			ef.until = true
+		case argRamp, aliasRamp:
+			ef.ramp = true
+		case argThinkMin, aliasThinkMin:
+			ef.thinkMin = true
+		case argThinkMax, aliasThinkMax:
+			ef.thinkMax = true
+		case argCapture:
+			ef.capture = true
+		case argVUs:
+			ef.vus = true
+		case argDuration:
+			ef.duration = true
+		case argRate:
+			ef.rate = true
+		case argRateRamp:
+			ef.rateRamp = true
+		case argCapacity, aliasCapacity:
+			ef.capacity = true
+		}
+		if !hasEq && !boolFlagNames[name] {
+			i++ // skip flag value token
+		}
+	}
+	return ef
+}
+
+func parseCSVList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func parseMCPArgs(raw string) (map[string]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make(map[string]string, len(parts))
+	for _, part := range parts {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(entry, "=")
+		k = strings.TrimSpace(k)
+		if !ok || k == "" {
+			return nil, errors.New("-mcp-arg entries must use key=value form")
+		}
+		out[k] = strings.TrimSpace(v)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func configureDeliveryTargets(rep *report.Reporter, cfg swarm.Config, ui *cli.UI) error {
+	for _, uri := range cfg.SaveTo {
+		t, err := delivery.ParseTarget(uri, ui.PrintDelivered)
+		if err != nil {
+			return fmt.Errorf("invalid -save-to target %q: %w", uri, err)
+		}
+		if mt, ok := t.(*delivery.MailTarget); ok {
+			delivery.ApplyFlagSMTPOverrides(mt, cfg)
+			mt.SetIncludeScreenshots(cfg.IncludeRemoteScreenshots)
+		}
+		if st, ok := t.(*delivery.S3Target); ok {
+			st.SetIncludeScreenshots(cfg.IncludeRemoteScreenshots)
+		}
+		rep.AddTarget(t)
+	}
+	return nil
+}
+
 func main() {
 	os.Exit(run())
 }
@@ -151,11 +399,16 @@ func run() int {
 	if len(os.Args) > 1 && os.Args[1] == "compare" {
 		return runCompare(os.Args[2:], os.Stdout, os.Stderr)
 	}
+	if len(os.Args) > 1 && os.Args[1] == "import" {
+		return runImport(os.Args[2:], os.Stdin, os.Stdout, os.Stderr)
+	}
+	os.Args = normalizeSubcommandArgs(os.Args)
+	explicit := scanExplicitFlags(os.Args[1:])
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	cfg, showVersion, err := loadConfig()
+	cfg, showVersion, err := loadConfig(explicit)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "config error:", err)
 		return exitError
@@ -172,26 +425,60 @@ func run() int {
 	ui := cli.New(cfg, os.Stdout)
 
 	// Initialize forensics capturer (pure-Go CDP Chromium or HTTP-only fallback).
-	capturer, browserStatus, err := initCapturer(ctx, cfg)
+	capturer, browserStatus, err := initCapturer(ctx, cfg, explicit.capture)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "forensics error:", err)
 		return exitError
 	}
 
-	// Dry-run validates config, probes Chromium/CDP, indexes origin, prints plan, and exits.
+	// Dry-run validates config, probes Chromium/CDP, indexes origin (or discovers MCP/gRPC), prints plan, and exits.
 	if cfg.DryRun {
 		defer func() { _ = capturer.Close() }()
-		pool, err := discovery.BuildURLPool(ctx, cfg.Hit, discovery.BuildOptions{
-			Crawl:      cfg.Crawl,
-			CrawlDepth: cfg.CrawlDepth,
-			OnProgress: ui.PrintProgress,
-		})
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "dry-run index error: %v\n", err)
-			return exitError
+		var (
+			pool         *discovery.URLPool
+			mcpWorkload  *protocol.MCPWorkload
+			grpcWorkload *protocol.GRPCWorkload
+		)
+		if cfg.IsNonHTTP() {
+			pool = staticPoolFromTargets(cfg)
+			if cfg.Protocol == protocol.MCP && cfg.Plan == nil {
+				mcpWorkload, err = discoverMCPOnce(ctx, cfg, ui.PrintProgress)
+				if err != nil {
+					if mcpWorkload != nil {
+						ui.PrintMCPDiscovery(mcpWorkload)
+					}
+					fmt.Fprintf(os.Stderr, "dry-run mcp discovery error: %v\n", err)
+					return exitError
+				}
+			}
+			if cfg.Protocol == protocol.GRPC && cfg.Plan == nil && strings.TrimSpace(cfg.GRPCMethod) == "" {
+				grpcWorkload, err = discoverGRPCOnce(ctx, cfg, ui.PrintProgress)
+				if err != nil {
+					if grpcWorkload != nil {
+						ui.PrintGRPCDiscovery(grpcWorkload)
+					}
+					fmt.Fprintf(os.Stderr, "dry-run grpc discovery error: %v\n", err)
+					return exitError
+				}
+			}
+		} else {
+			pool, err = discovery.BuildURLPool(ctx, firstTargetURL(cfg), discovery.BuildOptions{
+				Crawl:      cfg.Crawl,
+				CrawlDepth: cfg.CrawlDepth,
+				TLSConfig:  cfg.TLSConfig,
+				OnProgress: ui.PrintProgress,
+			})
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "dry-run index error: %v\n", err)
+				return exitError
+			}
 		}
-		ui.PrintDryRun(cfg, pool, browserStatus)
+		ui.PrintDryRunWithWorkloads(cfg, pool, browserStatus, mcpWorkload, grpcWorkload)
 		return exitOK
+	}
+
+	if cfg.CapacityMode {
+		return runCapacity(ctx, cfg, explicit, ui, capturer, browserStatus)
 	}
 
 	ui.PrintBootSummary(cfg, browserStatus)
@@ -225,20 +512,9 @@ func run() int {
 		rep.SetTrace(tw)
 	}
 
-	for _, uri := range cfg.SaveTo {
-		t, err := delivery.ParseTarget(uri, ui.PrintDelivered)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "invalid -save-to target %q: %v\n", uri, err)
-			return exitError
-		}
-		if mt, ok := t.(*delivery.MailTarget); ok {
-			delivery.ApplyFlagSMTPOverrides(mt, cfg)
-			mt.SetIncludeScreenshots(cfg.IncludeRemoteScreenshots)
-		}
-		if st, ok := t.(*delivery.S3Target); ok {
-			st.SetIncludeScreenshots(cfg.IncludeRemoteScreenshots)
-		}
-		rep.AddTarget(t)
+	if err := configureDeliveryTargets(rep, cfg, ui); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return exitError
 	}
 
 	sw, err := swarm.New(ctx, cfg, swarm.Options{
@@ -250,6 +526,14 @@ func run() int {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "failed to initialize swarm:", err)
 		return exitError
+	}
+	if w := sw.MCPWorkload(); w != nil {
+		rep.SetMCPWorkload(w)
+		ui.PrintMCPDiscovery(w)
+	}
+	if w := sw.GRPCWorkload(); w != nil {
+		rep.SetGRPCWorkload(w)
+		ui.PrintGRPCDiscovery(w)
 	}
 
 	rep.Attach(bus)
@@ -352,12 +636,16 @@ func run() int {
 	return exitOK
 }
 
-func initCapturer(ctx context.Context, cfg swarm.Config) (forensics.Capturer, string, error) {
+func initCapturer(ctx context.Context, cfg swarm.Config, captureExplicit bool) (forensics.Capturer, string, error) {
 	if !cfg.CaptureEnabled && cfg.Scouts == 0 {
 		msg := "disabled (-capture=false; HTTP-only error forensics)"
 		return forensics.NewHTTPFallbackCapturer(msg), msg, nil
 	}
 	explicitBrowser := strings.TrimSpace(cfg.CDPURL) != "" || strings.TrimSpace(cfg.ChromeBin) != ""
+	if cfg.IsNonHTTP() && !captureExplicit && !explicitBrowser && cfg.Scouts == 0 {
+		msg := fmt.Sprintf("HTTP-only error forensics (browser capture skipped for %s)", cfg.Protocol)
+		return forensics.NewHTTPFallbackCapturer(msg), msg, nil
+	}
 	capCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
@@ -385,6 +673,7 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 	maxFailDelta := fs.Float64("max-failure-delta", -1, "fail (exit 2) if failure rate increased by more than this share (0..1); negative disables")
 	maxP95Delta := fs.Duration("max-p95-delta", 0, "fail (exit 2) if p95 latency increased by more than this duration; 0 disables")
 	maxRescuedDrop := fs.Float64("max-rescued-drop", -1, "fail (exit 2) if rescued percentage dropped by more than this many points (0..100); negative disables")
+	maxCapacityDrop := fs.Int("max-capacity-drop", -1, "fail (exit 2) if recommended max concurrency dropped by more than this many lemmings (>=0 enables; negative disables)")
 	asJSON := fs.Bool("json", false, "output comparison as JSON")
 	tty := fs.Bool("tty", true, "enable TTY formatting")
 	color := fs.Bool("color", true, "enable color output")
@@ -410,6 +699,10 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 		MaxP95DeltaMS:   report.Millis(*maxP95Delta),
 		MaxRescuedDrop:  *maxRescuedDrop,
 	}
+	if *maxCapacityDrop >= 0 {
+		opts.CapacityDropGate = true
+		opts.MaxCapacityDrop = *maxCapacityDrop
+	}
 	res, err := report.CompareFiles(fs.Arg(0), fs.Arg(1), opts)
 	if err != nil {
 		fmt.Fprintln(stderr, "compare error:", err)
@@ -434,13 +727,12 @@ func runCompare(args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-func loadConfig() (swarm.Config, bool, error) {
+func loadConfig(explicit explicitFlags) (swarm.Config, bool, error) {
 	figs := figtree.Grow()
 
-	figs.NewString(argHit, defaultHit, "Origin URL for lemmings to traverse").
+	figs.NewString(argHit, defaultHit, "Origin URL (or comma-separated pool: http(s)://, ws(s)://, grpc(s)://, or stdio://)").
 		WithAlias(argHit, aliasHit).
-		WithValidator(argHit, figtree.AssureStringNotEmpty).
-		WithValidator(argHit, figtree.AssureStringHasPrefix("http"))
+		WithValidator(argHit, assureHitSchemeOrEmpty)
 
 	figs.NewInt64(argTerrain, defaultTerrain, "Number of terrain goroutine groups").
 		WithAlias(argTerrain, aliasTerrain).
@@ -622,6 +914,98 @@ func loadConfig() (swarm.Config, bool, error) {
 		WithAlias(argMetricsURLLabel, aliasMetricsURLLabel).
 		WithValidator(argMetricsURLLabel, assureStringInSet("full", "path", "none"))
 
+	// v2.1 multi-protocol, load-balancer, auth-file, TLS/mTLS, gRPC, arrival-rate, and capacity flags (S4: never raw secret flags).
+	figs.NewString(argProtocol, protocol.Auto, "Target protocol: auto, http, mcp, jsonrpc, ws, sse, or grpc").
+		WithAlias(argProtocol, aliasProtocol).
+		WithValidator(argProtocol, assureStringInSet(protocol.Auto, protocol.HTTP, protocol.MCP, protocol.JSONRPC, protocol.WS, protocol.SSE, protocol.GRPC))
+
+	figs.NewString(argTargetStrategy, swarm.TargetStrategyRoundRobin, "Multi-target selection strategy: round-robin, random, or sticky-lemming").
+		WithAlias(argTargetStrategy, aliasTargetStrategy).
+		WithValidator(argTargetStrategy, assureStringInSet(swarm.TargetStrategyRoundRobin, swarm.TargetStrategyRandom, swarm.TargetStrategyStickyLemming))
+
+	figs.NewString(argConnMode, swarm.ConnModeReuse, "HTTP connection mode: reuse (keep-alive/H2), fresh (new TCP per request), or http1").
+		WithAlias(argConnMode, aliasConnMode).
+		WithValidator(argConnMode, assureStringInSet(swarm.ConnModeReuse, swarm.ConnModeFresh, swarm.ConnModeHTTP1))
+
+	figs.NewString(argLBHeader, "", "Comma-separated response headers identifying load-balancer backends (e.g. X-Served-By,Fly-Machine-ID)").
+		WithAlias(argLBHeader, aliasLBHeader)
+
+	figs.NewString(argAuthBearerFile, "", "Path to 0600 file containing Bearer auth token (or set LEMMINGS_AUTH_BEARER_FILE / LEMMINGS_AUTH_BEARER)").
+		WithAlias(argAuthBearerFile, aliasAuthBearerFile)
+
+	figs.NewBool(argAuthBearerStdin, false, "Read Bearer auth token from stdin (cannot be combined with -smtp-pass-stdin)")
+
+	figs.NewString(argHeaderFile, "", "Path to 0600 file containing extra Key: Value request headers (or set LEMMINGS_HEADER_FILE)").
+		WithAlias(argHeaderFile, aliasHeaderFile)
+
+	figs.NewString(argMCPTransport, protocol.MCPAuto, "MCP transport: auto, streamable-http, legacy-sse, or stdio").
+		WithValidator(argMCPTransport, assureStringInSet(protocol.MCPAuto, protocol.MCPStreamableHTTP, protocol.MCPLegacySSE, protocol.MCPStdio))
+
+	figs.NewString(argMCPCmd, "", "Command line for stdio MCP server subprocess (parsed directly without a shell)")
+	figs.NewString(argMCPEnv, "", "Comma-separated host environment variable names allowed into stdio MCP child process")
+	figs.NewString(argMCPTools, "", "Comma-separated MCP tool allowlist for auto-discovery")
+	figs.NewString(argMCPArg, "", "Comma-separated key=value argument hints for MCP auto-discovery")
+	figs.NewBool(argMCPAllowWrites, false, "Allow mutating/destructive MCP tools during auto-discovery (default read-only safe mode)")
+	figs.NewBool(argMCPIncludeResources, false, "Also discover and exercise MCP resources/read endpoints during auto-discovery")
+
+	figs.NewString(argRPCMethod, "", "JSON-RPC 2.0 method name for quick -protocol jsonrpc runs")
+	figs.NewString(argRPCParams, "", "JSON-encoded params payload for quick -protocol jsonrpc runs")
+	figs.NewString(argWSMessage, "", "Message payload to send per exchange in quick -protocol ws runs")
+	figs.NewString(argWSExpect, "", "Expected response substring in quick -protocol ws runs")
+
+	figs.NewInt(argSSEMaxEvents, 0, "Maximum SSE events to read per visit (0..1000000)").
+		WithValidator(argSSEMaxEvents, figtree.AssureIntInRange(0, 1_000_000))
+
+	figs.NewDuration(argSSEDuration, 0, "Maximum duration to hold an SSE stream per visit (0 disables)").
+		WithValidator(argSSEDuration, assureDurationNonNegative)
+
+	// Strict TLS 1.2/1.3 & mTLS flags (zero -tls-insecure flag by design; S4/S8/S9).
+	figs.NewString(argTLSCert, "", "Path to client certificate PEM file for mutual TLS (requires -tls-key)")
+	figs.NewString(argTLSKey, "", "Path to mode-0600 client private key PEM file for mutual TLS (requires -tls-cert)")
+	figs.NewString(argTLSCAFile, "", "Path to custom PEM CA bundle appended to system roots")
+	figs.NewString(argTLSMinVersion, "", "Minimum TLS protocol version enforced on outbound handshakes: 1.2 (default) or 1.3").
+		WithValidator(argTLSMinVersion, assureStringInSet("", discovery.TLSVersion12, discovery.TLSVersion13))
+	figs.NewString(argTLSServerName, "", "Override TLS SNI and server certificate hostname verification")
+
+	// Native gRPC flags (Server Reflection v1/v1alpha; grpcs:// TLS default).
+	figs.NewString(argGRPCMethod, "", "gRPC RPC method in pkg.Service/Method format for quick -protocol grpc runs")
+	figs.NewString(argGRPCBody, "", "JSON request payload for quick -grpc-method runs (defaults to {})")
+	figs.NewBool(argGRPCPlaintext, false, "Explicit opt-in required to dial plaintext grpc:// targets (default fails closed; prefer grpcs://)")
+	figs.NewBool(argGRPCAllowWrites, false, "Include non-read-only unary gRPC methods during reflection auto-discovery")
+
+	// Open-model arrival-rate pacing flags.
+	figs.NewString(argRate, "", "Open-model constant arrival rate (e.g. 200/s, 120/m, 3600/h, or 50; cannot combine with -rate-ramp)")
+	figs.NewString(argRateRamp, "", "Open-model linear arrival-rate ramp <start>:<end> over -until/-duration (e.g. 50/s:500/s)")
+	figs.NewInt(argRateMaxWorkers, 0, "Worker pool cap for open-model arrival-rate mode (0=auto, 1..32768)").
+		WithValidator(argRateMaxWorkers, figtree.AssureIntInRange(0, 32768))
+
+	// Ergonomic shorthand aliases for closed-loop VUs and duration.
+	figs.NewInt64(argVUs, 0, "Virtual users shorthand: maps to -terrain 1 -pack N -limit N -ramp 0s (1..100000)").
+		WithValidator(argVUs, figtree.AssureInt64InRange(0, 100_000))
+	figs.NewDuration(argDuration, 0, "Alias for -until (lifespan or open-model arrival window duration; < 24h)").
+		WithValidator(argDuration, assureDurationNonNegative).
+		WithValidator(argDuration, figtree.AssureDurationLessThan(24*time.Hour))
+
+	figs.NewBool(argCapacity, false, "Enable automated host capacity search mode (equivalent to 'lemmings capacity')").
+		WithAlias(argCapacity, aliasCapacity)
+
+	figs.NewInt(argCapacityStart, capacity.DefaultStart, "Starting concurrency level for capacity search (1..100000)").
+		WithValidator(argCapacityStart, figtree.AssureIntInRange(1, 100_000))
+
+	figs.NewInt(argCapacityMax, capacity.DefaultMax, "Maximum concurrency ceiling for capacity search (1..100000)").
+		WithValidator(argCapacityMax, figtree.AssureIntInRange(1, 100_000))
+
+	figs.NewInt(argCapacityPrecision, capacity.DefaultPrecision, "Binary-search stopping precision for capacity mode (1..1000)").
+		WithValidator(argCapacityPrecision, figtree.AssureIntInRange(1, 1_000))
+
+	figs.NewDuration(argCapacityLevel, capacity.DefaultLevelDuration, "Probe duration per concurrency level in capacity mode").
+		WithValidator(argCapacityLevel, figtree.AssureDurationGreaterThan(0))
+
+	figs.NewDuration(argCapacityCooldown, capacity.DefaultCooldown, "Cooldown pause between consecutive capacity probe levels").
+		WithValidator(argCapacityCooldown, assureDurationNonNegative)
+
+	figs.NewBool(argCapacityConfirm, true, "Re-run the winning concurrency level once to confirm stability in capacity mode")
+
 	figs.NewBool(argVersion, false, "Show version").WithAlias(argVersion, aliasVersion)
 	figs.NewBool(argTTY, defaultTTY, "Use carriage return for live STDOUT updates (set false for CI)")
 	figs.NewBool(argColor, true, "Color terminal output (also disabled by NO_COLOR or -tty=false)")
@@ -636,6 +1020,10 @@ func loadConfig() (swarm.Config, bool, error) {
 		return swarm.Config{}, true, nil
 	}
 
+	if *figs.Bool(argAuthBearerStdin) && *figs.Bool(argSMTPPassStdin) {
+		return swarm.Config{}, false, errors.New("-auth-bearer-stdin and -smtp-pass-stdin cannot both be enabled")
+	}
+
 	smtpPass, _, err := secrets.ResolveOptional(
 		*figs.String(argSMTPPassFile),
 		"LEMMINGS_SMTP_PASS",
@@ -646,10 +1034,43 @@ func loadConfig() (swarm.Config, bool, error) {
 		return swarm.Config{}, false, fmt.Errorf("smtp password: %w", err)
 	}
 
+	authBearer, _, err := secrets.ResolveOptional(
+		*figs.String(argAuthBearerFile),
+		"LEMMINGS_AUTH_BEARER",
+		*figs.Bool(argAuthBearerStdin),
+		os.Stdin,
+	)
+	if err != nil {
+		return swarm.Config{}, false, fmt.Errorf("auth bearer: %w", err)
+	}
+
+	var extraHeaders []secrets.Header
+	headerFile := strings.TrimSpace(*figs.String(argHeaderFile))
+	if headerFile == "" {
+		headerFile = strings.TrimSpace(os.Getenv("LEMMINGS_HEADER_FILE"))
+	}
+	if headerFile != "" {
+		extraHeaders, err = secrets.LoadHeadersFile(headerFile)
+		if err != nil {
+			return swarm.Config{}, false, fmt.Errorf("header file: %w", err)
+		}
+	}
+
+	mcpArgs, err := parseMCPArgs(*figs.String(argMCPArg))
+	if err != nil {
+		return swarm.Config{}, false, err
+	}
+
+	hit := *figs.String(argHit)
+	mcpCmd := *figs.String(argMCPCmd)
+	if !explicit.hit && strings.TrimSpace(mcpCmd) != "" && hit == defaultHit && os.Getenv("HIT") == "" {
+		hit = "stdio://local"
+	}
+
 	failureRate := *figs.Float64(argMaxFailureRate)
 	minPlanPass := *figs.Float64(argMinPlanPassRate)
 	cfg := swarm.Config{
-		Hit:                      *figs.String(argHit),
+		Hit:                      hit,
 		Terrain:                  *figs.Int64(argTerrain),
 		Pack:                     *figs.Int64(argPack),
 		Limit:                    *figs.Int(argLimit),
@@ -708,9 +1129,138 @@ func loadConfig() (swarm.Config, bool, error) {
 		MinPlanPassRate:          max(minPlanPass, 0),
 		MinQueueHeld:             *figs.Int64(argMinQueueHeld),
 		MaxQueueWait:             *figs.Duration(argMaxQueueWait),
+		TargetStrategy:           *figs.String(argTargetStrategy),
+		ConnMode:                 *figs.String(argConnMode),
+		LBHeaders:                parseCSVList(*figs.String(argLBHeader)),
+		AuthBearer:               authBearer,
+		ExtraHeaders:             extraHeaders,
+		TLSCertFile:              *figs.String(argTLSCert),
+		TLSKeyFile:               *figs.String(argTLSKey),
+		TLSCAFile:                *figs.String(argTLSCAFile),
+		TLSMinVersion:            *figs.String(argTLSMinVersion),
+		TLSServerName:            *figs.String(argTLSServerName),
+		Protocol:                 *figs.String(argProtocol),
+		MCPTransport:             *figs.String(argMCPTransport),
+		MCPCmd:                   mcpCmd,
+		MCPEnv:                   parseCSVList(*figs.String(argMCPEnv)),
+		MCPTools:                 parseCSVList(*figs.String(argMCPTools)),
+		MCPArgs:                  mcpArgs,
+		MCPAllowWrites:           *figs.Bool(argMCPAllowWrites),
+		MCPIncludeResources:      *figs.Bool(argMCPIncludeResources),
+		RPCMethod:                *figs.String(argRPCMethod),
+		RPCParams:                *figs.String(argRPCParams),
+		WSMessage:                *figs.String(argWSMessage),
+		WSExpect:                 *figs.String(argWSExpect),
+		SSEMaxEvents:             *figs.Int(argSSEMaxEvents),
+		SSEDuration:              *figs.Duration(argSSEDuration),
+		GRPCMethod:               *figs.String(argGRPCMethod),
+		GRPCBody:                 *figs.String(argGRPCBody),
+		GRPCPlaintext:            *figs.Bool(argGRPCPlaintext),
+		GRPCAllowWrites:          *figs.Bool(argGRPCAllowWrites),
+		RateMaxWorkers:           *figs.Int(argRateMaxWorkers),
+		CapacityMode:             *figs.Bool(argCapacity),
+		CapacityStart:            *figs.Int(argCapacityStart),
+		CapacityMax:              *figs.Int(argCapacityMax),
+		CapacityPrecision:        *figs.Int(argCapacityPrecision),
+		CapacityLevel:            *figs.Duration(argCapacityLevel),
+		CapacityCooldown:         *figs.Duration(argCapacityCooldown),
+		CapacityConfirm:          *figs.Bool(argCapacityConfirm),
+	}
+	if err := applyCLIExtensions(
+		&cfg,
+		explicit,
+		*figs.Int64(argVUs),
+		*figs.Duration(argDuration),
+		*figs.String(argRate),
+		*figs.String(argRateRamp),
+	); err != nil {
+		return swarm.Config{}, false, err
 	}
 	if cfg.Assets && (cfg.AssetsPerPage < 1 || cfg.AssetsPerPage > 64) {
 		return swarm.Config{}, false, fmt.Errorf("-assets-per-page must be 1..64 when -assets is enabled, got %d", cfg.AssetsPerPage)
 	}
 	return cfg, false, nil
+}
+
+// applyCLIExtensions parses open-model arrival-rate specs (-rate / -rate-ramp)
+// and resolves the ergonomic -vus and -duration aliases while failing closed on
+// conflicting flag combinations.
+func applyCLIExtensions(
+	cfg *swarm.Config,
+	explicit explicitFlags,
+	vus int64,
+	duration time.Duration,
+	rateRaw string,
+	rateRampRaw string,
+) error {
+	rateRaw = strings.TrimSpace(rateRaw)
+	rateRampRaw = strings.TrimSpace(rateRampRaw)
+	hasRate := explicit.rate || rateRaw != ""
+	hasRateRamp := explicit.rateRamp || rateRampRaw != ""
+
+	if hasRate && hasRateRamp {
+		return errors.New("-rate and -rate-ramp cannot both be specified")
+	}
+	if hasRate {
+		rps, err := swarm.ParseRateSpec(rateRaw)
+		if err != nil {
+			return fmt.Errorf("-rate: %w", err)
+		}
+		cfg.Rate = rps
+	}
+	if hasRateRamp {
+		startRPS, endRPS, err := swarm.ParseRateRampSpec(rateRampRaw)
+		if err != nil {
+			return fmt.Errorf("-rate-ramp: %w", err)
+		}
+		cfg.Rate = startRPS
+		cfg.RateEnd = endRPS
+	}
+
+	hasDuration := explicit.duration || duration > 0
+	if hasDuration {
+		if explicit.until {
+			return errors.New("-duration cannot be combined with -until")
+		}
+		if duration <= 0 {
+			return fmt.Errorf("-duration must be positive, got %s", duration)
+		}
+		if duration >= 24*time.Hour {
+			return fmt.Errorf("-duration must be less than 24h, got %s", duration)
+		}
+		cfg.Until = duration
+	}
+
+	hasVUs := explicit.vus || vus > 0
+	if hasVUs {
+		if vus < 1 || vus > 100_000 {
+			return fmt.Errorf("-vus must be 1..100000, got %d", vus)
+		}
+		if explicit.terrain {
+			return errors.New("-vus cannot be combined with -terrain")
+		}
+		if explicit.pack {
+			return errors.New("-vus cannot be combined with -pack")
+		}
+		if explicit.limit {
+			return errors.New("-vus cannot be combined with -limit")
+		}
+		if hasRate {
+			return errors.New("-vus cannot be combined with -rate")
+		}
+		if hasRateRamp {
+			return errors.New("-vus cannot be combined with -rate-ramp")
+		}
+		if explicit.capacity || cfg.CapacityMode {
+			return errors.New("-vus cannot be combined with -capacity")
+		}
+		cfg.Terrain = 1
+		cfg.Pack = vus
+		cfg.Limit = int(vus)
+		if !explicit.ramp {
+			cfg.Ramp = 0
+		}
+	}
+
+	return nil
 }

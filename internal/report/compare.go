@@ -13,9 +13,11 @@ const maxCompareFileBytes = 32 << 20
 
 // CompareOptions defines optional regression thresholds for lemmings compare.
 type CompareOptions struct {
-	MaxFailureDelta float64 // max allowed increase in failure rate (0..1), <0 disables
-	MaxP95DeltaMS   float64 // max allowed increase in p95 latency (ms), <=0 disables
-	MaxRescuedDrop  float64 // max allowed drop in rescued % (0..100), <0 disables
+	MaxFailureDelta  float64 // max allowed increase in failure rate (0..1), <0 disables
+	MaxP95DeltaMS    float64 // max allowed increase in p95 latency (ms), <=0 disables
+	MaxRescuedDrop   float64 // max allowed drop in rescued % (0..100), <0 disables
+	MaxCapacityDrop  int     // max allowed drop in recommended max concurrency; <0 disables; 0 requires CapacityDropGate
+	CapacityDropGate bool    // enables the capacity drop gate when MaxCapacityDrop >= 0 (including 0)
 }
 
 // PathDiff compares one path's latency and failure rate across two runs.
@@ -55,6 +57,9 @@ type CompareResult struct {
 	OldQueueHeld         int64        `json:"old_queue_held,omitempty"`
 	NewQueueHeld         int64        `json:"new_queue_held,omitempty"`
 	QueueHeldDelta       int64        `json:"queue_held_delta,omitempty"`
+	OldCapacity          int          `json:"old_capacity,omitempty"`
+	NewCapacity          int          `json:"new_capacity,omitempty"`
+	CapacityDelta        int          `json:"capacity_delta,omitempty"`
 	NewFingerprints      []string     `json:"new_error_fingerprints,omitempty"`
 	ResolvedFingerprints []string     `json:"resolved_error_fingerprints,omitempty"`
 	Paths                []PathDiff   `json:"paths,omitempty"`
@@ -122,6 +127,15 @@ func Compare(oldData, newData Data, opts CompareOptions) CompareResult {
 		OldQueueHeld:     oldData.Room.Held,
 		NewQueueHeld:     newData.Room.Held,
 		QueueHeldDelta:   newData.Room.Held - oldData.Room.Held,
+	}
+	if oldData.Capacity != nil {
+		res.OldCapacity = oldData.Capacity.RecommendedMax
+	}
+	if newData.Capacity != nil {
+		res.NewCapacity = newData.Capacity.RecommendedMax
+	}
+	if oldData.Capacity != nil || newData.Capacity != nil {
+		res.CapacityDelta = res.NewCapacity - res.OldCapacity
 	}
 
 	// Per-path comparison.
@@ -213,6 +227,17 @@ func Compare(oldData, newData Data, opts CompareOptions) CompareResult {
 			Name:     "rescued drop",
 			Limit:    fmt.Sprintf("≤ %.1f%%", opts.MaxRescuedDrop),
 			Observed: fmt.Sprintf("%+.1f%%", res.RescuedDeltaPct),
+			Passed:   passed,
+		})
+	}
+	capacityGateEnabled := opts.MaxCapacityDrop > 0 || (opts.CapacityDropGate && opts.MaxCapacityDrop >= 0)
+	if capacityGateEnabled && res.OldCapacity > 0 {
+		drop := res.OldCapacity - res.NewCapacity
+		passed := drop <= opts.MaxCapacityDrop
+		res.Gates = append(res.Gates, GateResult{
+			Name:     "capacity drop",
+			Limit:    fmt.Sprintf("≤ %d lemmings", opts.MaxCapacityDrop),
+			Observed: fmt.Sprintf("%+d lemmings (%d → %d)", res.CapacityDelta, res.OldCapacity, res.NewCapacity),
 			Passed:   passed,
 		})
 	}
