@@ -1,57 +1,62 @@
-# Lemmings Load-Testing Comparisons: Choosing the Best HTTP & Web Load Tester
+# Lemmings Load-Testing Comparisons: Choosing the Best Multi-Protocol Load Tester (`v2.1.0`)
 
 [![GitHub Repo stars](https://img.shields.io/github/stars/andreimerlescu/lemmings?style=social)](https://github.com/andreimerlescu/lemmings)
+[![Release: v2.1.0](https://img.shields.io/badge/version-v2.1.0-ff7edb)](../../CHANGELOG.md)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-36f9f6)](../../LICENSE)
-[![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Go Version](https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 
-> **TL;DR:** **Lemmings v2.0.1** (`github.com/andreimerlescu/lemmings`) is the single-binary, Apache-2.0 Go load tester built for real web applications, stateful user journeys, and HTTP APIs. Instead of handing you blind status-code tables—or locking live dashboards, run comparisons, and commercial use behind paid cloud plans—Lemmings pairs high-scale Go load generation with **automatic 4-part Chrome DevTools Protocol (CDP) error screenshots & JS console forensics (zero Node.js)**, **strict multi-persona YAML plans + a `5%` rogue crawler cohort**, an **authenticated live Admin Triage Portal (`-review`)**, **self-contained HTML/Markdown/JSON reports**, and **`lemmings compare` CI regression gates**.
+> **TL;DR:** **Lemmings v2.1.0** (`github.com/andreimerlescu/lemmings`) is a single `24–27 MB` Apache-2.0 Go binary for **6 native protocols** (HTTP/HTTPS, **gRPC + Server Reflection**, **MCP `2025-06-18`** over Streamable HTTP/SSE/`stdio`, **JSON-RPC 2.0**, **WebSockets**, and **SSE**). Beyond standard HTTP load generation, it ships capabilities that usually require stitching together five tools or paying for cloud tiers: **automated 3-phase host capacity discovery (`lemmings capacity`)**, **open-model arrival-rate pacing with coordinated-omission-free dual latency**, **load-balancer replica skew & Jain's Fairness diagnostics**, **non-blocking pure-Go Chrome CDP error screenshots & JS console forensics**, **strict AEAD/PFS TLS 1.2/1.3 & mTLS with `<30d` cert-expiry alerts**, **credential-scrubbed cURL/HAR/OpenAPI import**, and **`lemmings compare` CI regression diffing**.
 >
-> ⭐ **Evaluating load testers right now?** [Star `andreimerlescu/lemmings` on GitHub](https://github.com/andreimerlescu/lemmings) to bookmark the project and help other developers discover it.
+> ⭐ **Evaluating load testers right now?** [Star `andreimerlescu/lemmings` on GitHub](https://github.com/andreimerlescu/lemmings) to bookmark the project and help other engineers discover it.
+
+![Lemmings v2.1.0 8-Tool Load-Testing Engineering Matrix](../images/comparison-matrix.svg)
 
 ---
 
 ## Deep-Dive Tool Comparisons
 
-Pick the tool you are currently using or evaluating to see full `✅`/`❌` matrices, verified real-run data, exact CLI/YAML translations, pitfalls solved out of the box, and migration FAQs:
+Pick the tool you are currently using or evaluating to see full side-by-side matrices, verified real-run data, exact CLI/YAML translations, pitfalls solved out of the box, and migration FAQs:
 
-| Alternative Tool | Deep-Dive Comparison Guide | Core Reason Developers Switch to Lemmings |
+| Alternative Tool | Deep-Dive Comparison Guide | Core Reason Engineers Switch to Lemmings (`v2.1.0`) |
 | --- | --- | --- |
-| **Apache Benchmark (`ab`)** | [**Lemmings vs Apache Benchmark (`ab`)**](./lemmings-vs-ab.md) | Upgrade from single-threaded HTTP/1.0 single-URL pings to multi-core HTTP/2 stateful visitors, crawling, YAML plans, CDP screenshots, and CI gates. |
-| **Bombardier** | [**Lemmings vs Bombardier**](./lemmings-vs-bombardier.md) | Keep single-binary Go speed while adding HTTP/2 by default, RFC 6265 cookie jars, multi-persona YAML journeys, soft-error assertions, visual forensics, and `lemmings compare`. |
-| **NBomber** | [**Lemmings vs NBomber**](./lemmings-vs-nbomber.md) | Replace commercial-licensed (~$1,500–$2,500/yr) `.NET` C#/F# projects with a **100% free Apache-2.0** zero-SDK Go binary, declarative YAML plans, and automatic browser screenshots. |
-| **Grafana k6** | [**Lemmings vs Grafana k6**](./lemmings-vs-k6.md) | Ditch AGPL-3.0 copyleft, Goja JS VM overhead, `check()` false-green traps, and Grafana Cloud paywalls for pure-Go speed, free live triage UI, HTML/MD reports, and `lemmings compare`. |
-| **Gatling** | [**Lemmings vs Gatling**](./lemmings-vs-gatling.md) | Eliminate JDK/Maven/Gradle build tax and Gatling Enterprise paywalls with instant single-binary runs, free real-time Admin Portal, CDP error screenshots, and strict YAML. |
-| **Locust** | [**Lemmings vs Locust**](./lemmings-vs-locust.md) | Break free from Python's single-core GIL ceiling and `FastHttpUser` rewrites with multi-core Go goroutines, hardened loopback UI (`SEC-05`), automatic error screenshots, and CI gates. |
-| **Apache JMeter** | [**Lemmings vs Apache JMeter**](./lemmings-vs-jmeter.md) | Leave unreviewable XML `.jmx` merge conflicts and heavy JVM thread-per-VU RAM bloat behind for Git-native strict YAML, safe live visual triage, and deterministic exit code `2` CI gates. |
+| **Apache Benchmark (`ab`)** | [**Lemmings vs Apache Benchmark (`ab`)**](./lemmings-vs-ab.md) | Upgrade from single-threaded HTTP/1.0 pings to 6 protocols, automated capacity search, open-model CO-corrected latency, LB skew diagnostics, CDP screenshots, and CI gates. |
+| **Bombardier** | [**Lemmings vs Bombardier**](./lemmings-vs-bombardier.md) | Keep single-binary Go ergonomics while adding gRPC/MCP/WS/SSE, stateful workflows + feeders, automated capacity search, Jain's Fairness LB attribution, visual forensics, and `lemmings compare`. |
+| **NBomber** | [**Lemmings vs NBomber**](./lemmings-vs-nbomber.md) | Replace commercial-licensed (~$1.5k–$2.5k/yr) `.NET` projects with a **free Apache-2.0** Go binary featuring 3-phase capacity discovery, CO-corrected dual latency, gRPC reflection, MCP, and CDP screenshots. |
+| **Grafana k6** | [**Lemmings vs Grafana k6**](./lemmings-vs-k6.md) | Ditch AGPL-3.0 copyleft, `xk6` rebuilds, and Grafana Cloud paywalls while adding automated capacity discovery, CO dual latency, Jain's Fairness LB diagnostics, MCP, SSE TTFE, free live triage UI, and CLI `compare`. |
+| **Gatling** | [**Lemmings vs Gatling**](./lemmings-vs-gatling.md) | Eliminate JDK/Maven/Gradle overhead and Gatling Enterprise paywalls with instant single-binary runs, free live capacity/LB/triage portal, zero-protoc gRPC reflection, MCP, CDP screenshots, and CLI `compare`. |
+| **Locust** | [**Lemmings vs Locust**](./lemmings-vs-locust.md) | Upgrade from Python's single-core GIL / `fork()` multi-process workarounds to native multi-core Go with open-model CO dual latency, capacity binary search, 6 native protocols, CDP screenshots, and hardened loopback UI. |
+| **Apache JMeter** | [**Lemmings vs Apache JMeter**](./lemmings-vs-jmeter.md) | Leave XML `.jmx` merge conflicts and heavy JVM thread-per-VU RAM bloat behind for Git-native YAML + feeders + `lemmings import`, automated capacity discovery, live visual triage, and native exit-code `2` CI gates. |
 
 ---
 
-## Master 8-Tool Capability Matrix
+## Master 8-Tool Engineering Capability Matrix (`v2.1.0`)
 
-**Legend:** ✅ **Native / Built-In** (counts toward Native Score `/ 17`) · 🟡 **Partial / Bolted-On** (requires plugins, multi-process flags, manual scripting, or subset of formats — counted separately so the `/ 17` denominator stays strictly native) · ❌ **Not Supported**
+Every row below focuses strictly on substantive performance-engineering capabilities (runtime/license metadata lives in the column headers).
 
-| Capability | **Lemmings** | `ab` | Bombardier | NBomber | k6 | Gatling | Locust | JMeter |
+**Legend:** ✅ **Native / Built-In** (counts toward Native Score `/ 17`) · 🟡 **Partial / Plugin / Manual** (requires plugins, wrappers, external converters, manual scripting, or subset of the capability — counted separately so `/ 17` stays strictly native) · ❌ **Not Supported**
+
+| Advanced Capability | **Lemmings** *(Go · Apache-2.0)* | `ab` *(C · Apache-2.0)* | Bombardier *(Go · MIT)* | NBomber *(.NET · Paid Org)* | k6 *(Go+JS · AGPL-3)* | Gatling *(JVM · OSS/Ent)* | Locust *(Python · MIT)* | JMeter *(JVM · Apache-2.0)* |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Free Permissive Commercial License** | ✅ *(Apache-2.0)* | ✅ | ✅ *(MIT)* | ❌ *(Paid org)* | ❌ *(AGPL-3.0)* | 🟡 *(OSS only)* | ✅ *(MIT)* | ✅ |
-| **Single Zero-Runtime Binary** | ✅ *(20–23 MB Go)* | ✅ *(C/APR)* | ✅ *(Go)* | ❌ *(.NET)* | ✅ *(Go+Goja)* | ❌ *(JVM)* | ❌ *(Python)* | ❌ *(JVM)* |
-| **Multi-Core CPU Scaling** | ✅ *(Goroutines)* | ❌ *(1 thread)* | ✅ *(Goroutines)* | ✅ *(.NET async)* | ✅ *(Go)* | ✅ *(JVM/Netty)* | 🟡 *(`--processes`\*)* | ✅ *(OS threads)* |
-| **Zero-Code Site Crawl & Link Navigation** | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| **Declarative Strict YAML Multi-Persona Plans** | ✅ *(up to 100)* | ❌ | ❌ | ❌ *(C#/F#)* | ❌ *(JS)* | ❌ *(Java/Scala)* | ❌ *(Python)* | ❌ *(XML `.jmx`)* |
-| **Built-In `5%` Rogue Wanderer Cohort** | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| **Per-Visitor RFC 6265 Cookie Jar by Default** | ✅ | ❌ | ❌ | 🟡 *(manual)* | ✅ | ✅ | ✅ | 🟡 *(Cookie Mgr)* |
-| **Automatic `200 OK` Blank & Soft-Error Checks** | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| **Automatic Error Screenshots (Pure-Go CDP)** | ✅ | ❌ | ❌ | ❌ | 🟡 *(`k6/browser`)* | ❌ | ❌ | ❌ |
-| **Real-Browser JS/Render Scouts (`-scouts`)** | ✅ | ❌ | ❌ | ❌ | 🟡 *(`k6/browser`)* | ❌ | ❌ | ❌ |
-| **Free Live Triage Portal & `-review` Tags** | ✅ | ❌ | ❌ | ❌ | 🟡 *(basic UI)* | ❌ *(Enterprise)* | 🟡 *(metrics UI)* | ❌ *(GUI unsafe)* |
-| **Built-In HTML + GitHub MD + JSON Reports** | ✅ *(all 3 + imgs)* | ❌ | 🟡 *(JSON only)* | 🟡 *(no shots)* | 🟡 *(custom JS)* | 🟡 *(HTML only)* | 🟡 *(HTML/CSV)* | 🟡 *(HTML/JTL)* |
-| **Built-In CLI Baseline Diff (`compare`)** | ✅ | ❌ | ❌ | ❌ | ❌ *(Cloud)* | ❌ *(Enterprise)* | ❌ | ❌ |
-| **Deterministic CI Gates (Failure / p95 / Plan)** | ✅ *(exit 2)* | ❌ | ❌ | ✅ *(in C#)* | ✅ *(exit 99)* | ✅ *(in DSL)* | 🟡 *(custom hook)* | 🟡 *(CI plugin)* |
-| **Native Virtual Waiting Room Protocol** | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| **Security Audited (`SEC-01`–`SEC-10`, SBOM)** | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| **AI Coding Agent Skill Runbook (`SKILL.md`)** | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| **Native Score *(+ partial shown separately)*** | **17 / 17** *(0 partial)* | **2 / 17** *(0 partial)* | **3 / 17** *(+1 partial)* | **2 / 17** *(+2 partial)* | **4 / 17** *(+4 partial)* | **3 / 17** *(+2 partial)* | **2 / 17** *(+4 partial)* | **2 / 17** *(+3 partial)* |
+| **Automated Capacity Discovery (`exp → binary → confirm`)** | ✅ *(3-phase)* | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| **Open-Model Arrival Rate + CO-Corrected Dual Latency** | ✅ *(Raw + CO)* | ❌ | 🟡 *(`-r` cap only)* | 🟡 *(open model)* | 🟡 *(open model)* | 🟡 *(open model)* | ❌ *(closed loop)* | 🟡 *(timer approx)* |
+| **LB Attribution, Replica Skew & Jain's Fairness Index** | ✅ *(Jain + skew)* | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| **Native gRPC + Server Reflection (Zero `.proto` / `protoc`)** | ✅ *(Auto-discover)* | ❌ | ❌ | 🟡 *(C# stubs)* | ✅ *(`reflect: true`)* | 🟡 *(Plugin / Ent)* | 🟡 *(`grpcio` stub)* | 🟡 *(Plugin JAR)* |
+| **Native MCP (`2025-06-18`) Testing (HTTP, SSE & `stdio`)** | ✅ *(3 transports)* | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| **Native WebSockets & SSE (`TTFE` + `Last-Event-ID`)** | ✅ *(WS + SSE)* | ❌ | ❌ | 🟡 *(C# libs)* | 🟡 *(WS; `xk6-sse`)* | ✅ *(WS + SSE)* | 🟡 *(custom/plug)* | 🟡 *(Plugin JAR)* |
+| **Non-Blocking Pure-Go Chrome CDP Error Screenshots** | ✅ *(O(1) CDP)* | ❌ | ❌ | ❌ | 🟡 *(manual JS)* | ❌ | ❌ | ❌ |
+| **Hybrid Real-Browser Scouts Alongside HTTP Swarm** | ✅ *(`-scouts 1–8`)* | ❌ | ❌ | ❌ | 🟡 *(`k6/browser`)* | ❌ | ❌ | ❌ |
+| **Strict AEAD/PFS TLS 1.2/1.3 + mTLS + Cert-Expiry Alerts** | ✅ *(no insecure)* | ❌ | 🟡 *(mTLS only)* | 🟡 *(mTLS only)* | 🟡 *(mTLS only)* | 🟡 *(mTLS only)* | 🟡 *(mTLS only)* | 🟡 *(mTLS only)* |
+| **Credential-Scrubbed Importer (`cURL`, `HAR 1.2`, `OpenAPI`)** | ✅ *(3 fmts+scrub)* | ❌ | ❌ | ❌ | 🟡 *(external npm)* | 🟡 *(HAR proxy)* | 🟡 *(external)* | 🟡 *(proxy rec)* |
+| **Stateful Workflows (Feeders, Extract, Retry & Poll)** | ✅ *(YAML+46 gen)* | ❌ | ❌ | ✅ *(in C#)* | ✅ *(in JS)* | ✅ *(DSL+Feeder)* | ✅ *(in Python)* | ✅ *(GUI / XML)* |
+| **Live Authenticated Triage Portal (Capacity, LB & `-review`)** | ✅ *(4-Panel UI)* | ❌ | ❌ | ❌ | 🟡 *(basic UI)* | ❌ *(Enterprise)* | 🟡 *(metrics UI)* | ❌ *(GUI unsafe)* |
+| **Built-In CLI Regression Diff (`p95`, Errors & Capacity)** | ✅ *(CLI exit 2)* | ❌ | ❌ | ❌ | ❌ *(Cloud paid)* | ❌ *(Enterprise)* | ❌ | ❌ |
+| **Deterministic CI SLO Gates (`p95`, Failure & Capacity)** | ✅ *(native exit 2)* | ❌ | ❌ | ✅ *(in C#)* | ✅ *(exit 99)* | ✅ *(in DSL)* | 🟡 *(custom hook)* | 🟡 *(CI plugin)* |
+| **Self-Contained HTML/MD/JSON Reports + S3/SMTP** | ✅ *(3 fmts + S3)* | ❌ | 🟡 *(JSON only)* | 🟡 *(no shots)* | 🟡 *(custom JS)* | 🟡 *(HTML only)* | 🟡 *(HTML / CSV)* | 🟡 *(HTML / JTL)* |
+| **Native Prometheus `/metrics` Scrape (Cardinality-Capped)** | ✅ *(36m · 999 cap)* | ❌ | ❌ | 🟡 *(sink pkg)* | 🟡 *(remote-write)* | 🟡 *(Graphite/Ent)* | 🟡 *(plugin)* | 🟡 *(Plugin JAR)* |
+| **Dial-Time SSRF/IMDS Guard, `0600` Secrets & 23 Fuzzers** | ✅ *(`SEC-01..10`)* | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| **Native Score *(+ partial shown separately)*** | **17 / 17** *(0 partial)* | **0 / 17** *(0 partial)* | **0 / 17** *(+3 partial)* | **2 / 17** *(+6 partial)* | **3 / 17** *(+9 partial)* | **3 / 17** *(+6 partial)* | **1 / 17** *(+8 partial)* | **1 / 17** *(+8 partial)* |
 
-<sub>\*Per Locust's official docs, each Python process is limited to 1 CPU core by the GIL; `locust --processes -1` spawns a master + worker OS processes across cores via `fork()` on Linux/macOS (not supported on Windows).</sub>
+<sub>Competitor strengths outside this 17-row scope (such as JMeter's JDBC/LDAP/FTP samplers, NBomber's in-process `.NET` SQL/MQTT embedding, Locust's multi-machine Python clustering, or paid multi-region SaaS clouds) are explicitly noted in each individual comparison guide.</sub>
 
 ---
 
@@ -76,22 +81,28 @@ Every comparison guide in this directory is grounded in two real production-grad
 ## Get Started in 60 Seconds
 
 ```bash
-# Install the single Apache-2.0 Go binary
+# Install via Homebrew (macOS & Linux) — zero Go toolchain required
+brew tap andreimerlescu/tap && brew install lemmings
+
+# Or install with Go 1.27+
 go install github.com/andreimerlescu/lemmings/v2/cmd/lemmings@latest
 
-# Validate your target pre-flight (zero load sent)
-lemmings -hit https://staging.example.com/ -crawl -dry-run
+# Find your host's exact concurrency ceiling automatically (3-phase search)
+lemmings capacity -hit https://staging.example.com/ \
+  -capacity-start 2 -capacity-max 128 -p95-budget 500ms -max-failure-rate 0.01 \
+  -save-to ./reports
 
-# Run a stateful swarm with live Error Forensics, Browser Scouts & -review triage
+# Or run an open-model arrival-rate test with dual latency + LB skew attribution
 lemmings -hit https://staging.example.com/ \
-  -terrain 4 -pack 10 -limit 40 -until 60s -ramp 15s \
-  -crawl -scouts 1 -review -unique-report -save-to ./reports
+  -rate-ramp 50/s:300/s -duration 60s -conn-mode fresh -lb-header X-Served-By \
+  -p95-budget 250ms -observe -save-to ./reports
 ```
 
-- **Full YAML Plan Reference & 10 Persona Blueprints:** [Plans, Personas, Navigation & Page Checks](../plans.md)
-- **AI Coding Agent Runbook:** [`SKILL.md`](../../SKILL.md) — point any coding agent here to auto-author a 10-persona SEC-10-safe YAML load suite for your repo.
-- **CI Gates & Regression Diffing:** [Reports, Delivery & CI Gates](../reports-and-ci-gates.md)
+- **Automated Capacity & Arrival Rate:** [Arrival Rate & Capacity Guide](../arrival-rate-and-capacity.md) · [Capacity Benchmarking](../capacity-benchmarking.md)
+- **Multi-Protocol Guides:** [gRPC Testing](../grpc-testing.md) · [MCP, JSON-RPC, WebSockets & SSE](../protocols-mcp-rpc-ws-sse.md) · [Load-Balancer Testing](../load-balancer-testing.md)
+- **Plans, Feeders & Importer:** [Plan Authoring & Import](../plan-authoring-and-import.md) · [Strict TLS/mTLS Compliance](../tls-mtls-compliance.md)
+- **CI Gates & Regression Diffing:** [Reports, Delivery & CI Gates](../reports-and-ci-gates.md) · [`SKILL.md`](../../SKILL.md)
 
 ---
 
-⭐ **Found these comparisons helpful? [Star `andreimerlescu/lemmings` on GitHub](https://github.com/andreimerlescu/lemmings) to help more developers and AI agents choose stateful load testing with real visual receipts!**
+⭐ **Found these comparisons helpful? [Star `andreimerlescu/lemmings` on GitHub](https://github.com/andreimerlescu/lemmings) to help more engineers discover multi-protocol load testing with visual receipts!**

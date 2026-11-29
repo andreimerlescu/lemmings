@@ -4,9 +4,75 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
-  <meta name="description" content="Lemmings v2.1.0 — Stateful Multi-Protocol Load Testing, Automated Host Capacity Benchmarking & Agent-Ready Scenario Engine in One Go Binary.">
+  <meta name="description" content="Lemmings v2.1.0 — Stateful Multi-Protocol Load Testing (HTTP, gRPC Reflection, MCP, JSON-RPC 2.0, WebSockets, SSE), Automated 3-Phase Capacity Benchmarking, Open-Model CO-Corrected Dual Latency, LB Jain's Fairness & Pure-Go Chrome CDP Error Forensics in One Apache-2.0 Go Binary.">
+  <meta name="keywords" content="lemmings, load testing, k6 alternative, jmeter alternative, locust alternative, gatling alternative, grpc load testing, mcp benchmark, open model arrival rate, coordinated omission, capacity benchmarking, golang">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Lemmings v2.1.0 — Stateful Multi-Protocol Load Testing &amp; Automated Capacity Benchmarking">
+  <meta property="og:description" content="6 native protocols (HTTP, gRPC Reflection, MCP, JSON-RPC, WebSockets, SSE), 3-phase capacity binary search, CO-corrected dual latency, LB Jain's Fairness, and non-blocking pure-Go Chrome CDP screenshots in one Apache-2.0 Go binary.">
+  <meta property="og:url" content="https://github.com/andreimerlescu/lemmings">
+  <meta property="og:image" content="https://raw.githubusercontent.com/andreimerlescu/lemmings/main/docs/images/comparison-matrix.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Lemmings v2.1.0 — 6-Protocol Load Testing, Capacity Search &amp; Visual Forensics">
+  <meta name="twitter:description" content="One Apache-2.0 Go binary: HTTP, gRPC Reflection, MCP, JSON-RPC 2.0, WS, SSE, automated capacity discovery, CO dual latency, LB skew &amp; Chrome CDP screenshots.">
+  <meta name="twitter:image" content="https://raw.githubusercontent.com/andreimerlescu/lemmings/main/docs/images/comparison-matrix.png">
   <title>Lemmings v2.1.0 — Stateful Multi-Protocol Load Testing &amp; Capacity Benchmarking</title>
   <link rel="icon" type="image/svg+xml" href="assets/lemmings-mark.svg">
+  <link rel="alternate" type="text/plain" title="LLMs Index" href="llms.txt">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "Lemmings",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "Linux, macOS, Windows",
+        "softwareVersion": "2.1.0",
+        "license": "https://www.apache.org/licenses/LICENSE-2.0",
+        "url": "https://github.com/andreimerlescu/lemmings",
+        "codeRepository": "https://github.com/andreimerlescu/lemmings",
+        "programmingLanguage": "Go",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "description": "Single-binary Apache-2.0 Go load tester supporting HTTP/HTTPS (GET through OPTIONS), gRPC with Server Reflection (zero protoc), MCP (Streamable HTTP, Legacy SSE, stdio), JSON-RPC 2.0, WebSockets, and SSE, with 3-phase automated capacity discovery, open-model arrival-rate pacing with coordinated-omission-corrected dual latency, load-balancer Jain's Fairness attribution, strict AEAD/PFS TLS 1.2/1.3 & mTLS, feeders + 46 generators, credential-scrubbed cURL/HAR/OpenAPI import, non-blocking pure-Go Chrome CDP error screenshots, a live Admin Triage Portal, 36 Prometheus metrics, and CLI regression diffing.",
+        "featureList": [
+          "6 native protocols: HTTP/HTTPS, gRPC with Server Reflection, MCP (HTTP/SSE/stdio), JSON-RPC 2.0, WebSockets, SSE (TTFE + Last-Event-ID)",
+          "Automated 3-phase capacity discovery (exponential doubling, binary search, confirmation re-run)",
+          "Open-model arrival-rate pacing (-rate / -rate-ramp) with side-by-side raw and coordinated-omission-corrected dual latency",
+          "Load-balancer attribution, replica skew & Jain's Fairness Index across HTTP, WS, and gRPC",
+          "Non-blocking O(1) pure-Go Chrome CDP error screenshots, JS console forensics & real-browser Scouts",
+          "Strict AEAD/PFS TLS 1.2/1.3, mTLS, cert-expiry alerts & zero -tls-insecure bypass",
+          "CSV/TSV/JSONL feeders, 46 built-in generators, extract/if/retry/poll-until/multipart & credential-scrubbed cURL/HAR/OpenAPI importer",
+          "Free authenticated live Admin Triage Portal, HTML/Markdown/JSON reports, 36 Prometheus metrics & lemmings compare CI gates"
+        ]
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "Does Lemmings v2.1.0 support POST/mutations, gRPC, WebSockets, SSE, and open-model arrival rates?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. While v1.0 only supported GET-only journeys, Lemmings v2.1.0 supports GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, multipart uploads, CSV/TSV/JSONL feeders, 46 generators, dynamic extract-to-variable chaining, setup/teardown, if/retry/poll-until, open-model arrival rates (-rate/-rate-ramp) with coordinated-omission-corrected dual latency, automated 3-phase capacity search, and 6 native protocols: HTTP/HTTPS, gRPC with Server Reflection (zero protoc), MCP (HTTP/SSE/stdio), JSON-RPC 2.0, WebSockets, and SSE."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How does Lemmings v2.1.0 compare to Grafana k6, Gatling, Locust, and JMeter?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Lemmings v2.1.0 is a single Apache-2.0 Go binary (no AGPL copyleft, JVM, Python GIL, or JS VM overhead) that matches modern protocol and workflow breadth while adding native 3-phase host capacity discovery (lemmings capacity), coordinated-omission-corrected dual latency, load-balancer Jain's Fairness diagnostics, native 3-transport MCP testing, credential-scrubbed cURL/HAR/OpenAPI import, non-blocking pure-Go Chrome CDP error screenshots, a free live Admin Triage Portal, 36 cardinality-capped Prometheus metrics, and CLI regression diffing (lemmings compare)."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
   <script>
     (function () {
       var theme = "dark";
@@ -36,6 +102,7 @@
         <a href="#install">Install</a>
         <a href="#builder">CLI Builder</a>
         <a href="#features">Capabilities</a>
+        <a href="https://github.com/andreimerlescu/lemmings/tree/main/docs/comparisons" rel="noreferrer noopener" target="_blank">Comparisons</a>
         <a href="https://github.com/andreimerlescu/lemmings/tree/main/docs" rel="noreferrer noopener" target="_blank">Docs</a>
       </nav>
 
@@ -831,7 +898,7 @@ shasum -a 256 -c SHA256SUMS</code></pre>
             <ul class="feature-bullets">
               <li>Pure-Go ephemeral incognito Chrome CDP captures &amp; Browser Scouts (<code>-scouts</code>)</li>
               <li>Loopback Admin Portal with HMAC auth, CSP, triage tags &amp; <code>-review</code> hold mode</li>
-              <li>Synthwave HTML, Markdown, JSON reports &amp; <strong>32</strong> Prometheus metrics</li>
+              <li>Synthwave HTML, Markdown, JSON reports &amp; <strong>36</strong> Prometheus metrics</li>
             </ul>
           </article>
         </div>
@@ -847,7 +914,9 @@ shasum -a 256 -c SHA256SUMS</code></pre>
       </div>
       <div class="footer-links">
         <a href="https://github.com/andreimerlescu/lemmings" rel="noreferrer noopener" target="_blank">GitHub</a>
+        <a href="https://github.com/andreimerlescu/lemmings/tree/main/docs/comparisons" rel="noreferrer noopener" target="_blank">Comparisons</a>
         <a href="https://github.com/andreimerlescu/lemmings/releases" rel="noreferrer noopener" target="_blank">Releases</a>
+        <a href="llms.txt">llms.txt</a>
         <a href="https://github.com/andreimerlescu/igo" rel="noreferrer noopener" target="_blank">igo</a>
         <a href="https://github.com/andreimerlescu/sovereign" rel="noreferrer noopener" target="_blank">Sovereign</a>
       </div>
