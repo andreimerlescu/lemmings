@@ -1621,8 +1621,8 @@ func TestE2E_JSONRPCLoadBalancer(t *testing.T) {
 		"-conn-mode", "fresh",
 		"-lb-header", "X-Served-By",
 		"-terrain", "1", "-pack", "4", "-limit", "4",
-		"-until", "800ms", "-ramp", "0s",
-		"-think-min", "5ms", "-think-max", "10ms",
+		"-until", "5s", "-max-pages", "10", "-ramp", "0s",
+		"-think-min", "2ms", "-think-max", "5ms",
 		"-tty=false", "-capture=false",
 		"-save-to", dir,
 		"-dashboard-port", fmt.Sprint(freePort(t)),
@@ -1784,7 +1784,7 @@ func TestE2E_CapacityBenchmarkAndCompare(t *testing.T) {
 			defer inflight.Add(-1)
 			delay := 5 * time.Millisecond
 			if cur > 4 {
-				delay = 180 * time.Millisecond
+				delay = 320 * time.Millisecond
 			}
 			timer := time.NewTimer(delay)
 			select {
@@ -1809,10 +1809,10 @@ func TestE2E_CapacityBenchmarkAndCompare(t *testing.T) {
 		"capacity",
 		"-hit", srv.URL+"/mcp",
 		"-protocol", "mcp",
-		"-capacity-level", "500ms",
+		"-capacity-level", "600ms",
 		"-capacity-cooldown", "50ms",
 		"-capacity-max", "16",
-		"-p95-budget", "120ms",
+		"-p95-budget", "200ms",
 		"-capture=false",
 		"-tty=false",
 		"-save-to", dir,

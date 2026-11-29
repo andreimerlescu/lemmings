@@ -672,7 +672,7 @@ func (l *Lemming) hitMCP(ctx context.Context, targetURL string, step *plan.PlanI
 	}
 
 	visit.Operation = op
-	applyOutcomeToVisit(&visit, out, start, ctx)
+	applyOutcomeToVisit(&visit, out, start, ctx, l.cfg.RequestTimeout)
 
 	body := outcomeBody(out)
 	l.inspectProtocolVisit(&visit, out, body, out.LastEvent, step, targetURL, protocol.MCP)
@@ -767,7 +767,7 @@ func (l *Lemming) hitJSONRPC(ctx context.Context, targetURL string, step *plan.P
 		out = rpcClient.Call(ctx, rpcMethod, rpcParams)
 	}
 
-	applyOutcomeToVisit(&visit, out, start, ctx)
+	applyOutcomeToVisit(&visit, out, start, ctx, l.cfg.RequestTimeout)
 	body := outcomeBody(out)
 	l.inspectProtocolVisit(&visit, out, body, "", step, targetURL, protocol.JSONRPC)
 	return visit, nil, body, out.Headers, out.ContentType
@@ -890,7 +890,7 @@ func (l *Lemming) hitWS(ctx context.Context, targetURL string, step *plan.PlanIt
 		l.closeWS()
 	}
 
-	applyOutcomeToVisit(&visit, out, start, ctx)
+	applyOutcomeToVisit(&visit, out, start, ctx, l.cfg.RequestTimeout)
 	l.inspectProtocolVisit(&visit, out, out.Body, "", step, targetURL, protocol.WS)
 	return visit, nil, out.Body, out.Headers, out.ContentType
 }
@@ -948,7 +948,7 @@ func (l *Lemming) hitSSE(ctx context.Context, targetURL string, step *plan.PlanI
 		}
 	}
 
-	applyOutcomeToVisit(&visit, out, start, ctx)
+	applyOutcomeToVisit(&visit, out, start, ctx, l.cfg.RequestTimeout)
 
 	eventName := out.LastEvent
 	if wantEvent != "" {
@@ -1102,7 +1102,7 @@ func (l *Lemming) executeGRPC(ctx context.Context, targetURL string, step *plan.
 		l.closeGRPCTarget(targetURL)
 	}
 
-	applyOutcomeToVisit(&visit, out, start, ctx)
+	applyOutcomeToVisit(&visit, out, start, ctx, l.cfg.RequestTimeout)
 	body := outcomeBody(out)
 	l.inspectGRPCVisit(&visit, out, body, step, targetURL)
 	return visit, nil, body, out.Headers, out.ContentType
@@ -1187,7 +1187,32 @@ func outcomeBody(out protocol.CallOutcome) []byte {
 	return nil
 }
 
-func applyOutcomeToVisit(v *Visit, out protocol.CallOutcome, start time.Time, ctx context.Context) {
+func isLifespanCancelled(ctx context.Context, out protocol.CallOutcome, start time.Time, reqTimeout time.Duration) bool {
+	if ctx == nil {
+		return false
+	}
+	if ctx.Err() != nil {
+		return true
+	}
+	// gRPC encodes ctx.Deadline() into the wire grpc-timeout header, so a server
+	// can return DEADLINE_EXCEEDED slightly before the client's local runtime
+	// timer flips ctx.Err(). Treat that as a lifespan cancellation when the
+	// active deadline came from the lemming lifespan (earlier than the
+	// per-request timeout) and is at/near expiry.
+	if out.Protocol == protocol.GRPC && out.GRPCCode == "DeadlineExceeded" {
+		if dl, ok := ctx.Deadline(); ok {
+			if reqTimeout <= 0 {
+				reqTimeout = DefaultRequestTimeout
+			}
+			if dl.Before(start.Add(reqTimeout)) && time.Until(dl) <= 50*time.Millisecond {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func applyOutcomeToVisit(v *Visit, out protocol.CallOutcome, start time.Time, ctx context.Context, reqTimeout ...time.Duration) {
 	v.StatusCode = out.StatusCode
 	v.GRPCCode = out.GRPCCode
 	v.BytesIn = out.BytesIn
@@ -1218,7 +1243,11 @@ func applyOutcomeToVisit(v *Visit, out protocol.CallOutcome, start time.Time, ct
 	} else if out.Err != nil {
 		v.ErrorKind = ErrorKind(out.Err)
 	}
-	v.Cancelled = v.Error != nil && ctx.Err() != nil
+	var timeout time.Duration
+	if len(reqTimeout) > 0 {
+		timeout = reqTimeout[0]
+	}
+	v.Cancelled = v.Error != nil && isLifespanCancelled(ctx, out, start, timeout)
 	if !v.Cancelled && (v.StatusCode == http.StatusForbidden || v.StatusCode == http.StatusTooManyRequests) {
 		v.Banned = true
 	}
